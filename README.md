@@ -2,9 +2,7 @@
   <img src="./assets/flint-logo.png" alt="Flint" width="720">
 </p>
 
-# Flint
-
-Flint is an agent-native command language and governed execution runtime.
+**An agent-native command language and governed execution runtime.**
 
 It provides Bash-like command ergonomics without forwarding submitted scripts to Bash,
 PowerShell, `cmd.exe`, or another host shell. Flint parses commands itself, evaluates
