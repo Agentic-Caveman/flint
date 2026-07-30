@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/flint-logo.png" alt="Flint" width="720">
+</p>
+
 # Flint
 
 Flint is an agent-native command language and governed execution runtime.
