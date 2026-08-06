@@ -1078,7 +1078,51 @@ A path is represented with:
 - normalized lexical form;
 - canonical host path when resolution is authorized;
 - workspace-relative form when applicable;
-- symlink/junction resolution state.
+- symlink/junction resolution state;
+- host-execution form: the spelling handed to the operating system.
+
+#### 14.1.1 Canonical form is for deciding, not for executing
+
+The canonical host path exists to answer identity questions — is this the same
+path, does it resolve inside the workspace, did the target change between the
+authorization and the operation. It is not automatically the spelling an
+operating system accepts.
+
+Two rules follow, and they are separate:
+
+1. **Identity and authorization use the canonical form, always.** Containment
+   comparisons, grant keys, effect fingerprints, and re-checks at operation time
+   all read the canonical path. Nothing may weaken canonicalization to make a
+   downstream consumer happy.
+
+2. **Anything handed to the operating system uses the host-execution form.**
+   Working directory, `argv`, and process arguments that name a path
+   (`git -C <dir>`, `--config <file>`) are converted at the boundary, at the
+   moment of the call, after every authorization decision has already been made
+   on the canonical form.
+
+On Windows the two differ: canonicalization returns the extended-length
+`\\?\` form, and a process launched with that as its working directory
+inherits a string many runtimes cannot resolve relative paths against. The
+failure is silent — the process starts normally and then misreports the fault
+as a missing file or a corrupt dependency tree, never as a bad working
+directory. A conversion that is skipped therefore does not surface as a spawn
+error; it surfaces as an unrelated bug in the child.
+
+Two consequences that are easy to get backwards:
+
+- Converting early — canonicalizing less, or storing the execution form —
+  breaks identity. Two spellings of one directory stop comparing equal, and
+  containment silently weakens. The conversion belongs at the boundary and
+  nowhere else.
+- Mixing forms in a single comparison fails closed on some platforms and open
+  on others. A containment check must normalize both sides to the canonical
+  form before comparing; it may never compare a canonical root against an
+  unnormalized candidate.
+
+A host is conformant only if a process it launches never observes a working
+directory in canonical extended-length form. This is a testable property and
+must be asserted, not documented.
 
 ### 14.2 Authorization points
 
