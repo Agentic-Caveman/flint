@@ -1,11 +1,21 @@
 # Flint Standalone
 
-## Canonical Specification and Foundation Implementation Plan
+## Canonical Standalone Contract and Foundation Implementation Plan
 
 **Status:** Canonical public source of truth
 **Version:** 1
-**Scope:** Complete standalone target contract plus the first executable foundation milestone
-**Authority:** When another document, implementation note, or historical behavior conflicts with this file, this file wins.
+**Scope:** Complete standalone target contract plus the first executable foundation milestone.
+Detailed later milestones are delegated only by the explicit authority rule below.
+**Authority:** This file is the canonical standalone product contract and the sole
+authority for the Foundation milestone. It delegates the detailed Symbol Intelligence
+milestone to `docs/specs/flint-symbol-intelligence-spec.md`, and its exact component
+identities to `docs/specs/flint-symbol-intelligence-v1-component-matrix.md`. For that
+milestone, those local documents are normative alongside this file: this file governs
+cross-cutting Flint invariants and public independence; the Symbol Intelligence
+specification governs semantic-symbol behavior; the component matrix governs exact
+versions, artifacts, verification, and notices. Historical notes and untracked material
+are never normative. A conflict is resolved by the more specific delegated local document
+unless this file is explicitly amended to supersede it.
 **Time estimates:** Intentionally omitted. Build order is dependency-driven, not calendar-driven.
 
 This repository begins from one public contract. A developer must be able to understand,
@@ -258,6 +268,7 @@ flint/
 ├── crates/
 │   ├── flint-core/
 │   ├── flint-runtime/
+│   ├── flint-symbols/
 │   ├── flint-protocol/
 │   ├── flint-cli/
 │   ├── flint-oracle/
@@ -333,6 +344,22 @@ Execution and governance:
 - evidence bundles;
 - platform adapters;
 - default local host implementation.
+
+### 6.2.1 `flint-symbols` (optional later milestone)
+
+The optional, host-neutral semantic-symbol engine delegated to
+`docs/specs/flint-symbol-intelligence-spec.md`:
+
+- normalized symbol types, name paths, stable symbol errors, and symbol evidence;
+- LSP framing, client correlation, managed language sessions, and language adapters;
+- bounded detection, catalog types, component-state verification, and semantic caches;
+- symbol-specific narrow host traits and workspace-edit preparation;
+- fake language-server fixtures and conformance helpers through `flint-testkit`.
+
+`flint-symbols` may depend on host-neutral `flint-core` primitives but must not depend on
+`flint-runtime`, `flint-protocol`, `flint-cli`, an embedding host, or an application
+framework. `flint-runtime` optionally depends on and adapts it behind a Symbol
+Intelligence feature. This direction prevents a Cargo dependency cycle.
 
 ### 6.3 `flint-protocol`
 
@@ -410,6 +437,20 @@ stdio / MCP / language clients
 Embedding hosts
     ↓
 public Flint APIs only
+```
+
+For the delegated Symbol Intelligence milestone, the required refinement is:
+
+```text
+flint-core
+  |\
+  | \--> flint-symbols
+  |          ^
+  \--> flint-runtime -- optional feature dependency
+              \
+flint-symbols + flint-runtime --> flint-protocol --> flint-cli / flint-mcp / clients
+
+Embedding hosts --> public Flint APIs only
 ```
 
 No circular dependencies. No feature flag may reverse this direction.
@@ -2967,8 +3008,13 @@ The first milestone produces a relocatable Rust workspace with:
 
 The milestone deliberately defers `agent-shell-1` control flow, named sessions,
 approval suspension, secrets, JSON-RPC, MCP, language clients, installers, signing,
-SBOM generation, telemetry exporters, and Symbol Intelligence. Those remain governed
-by Part I and must be added through later milestones.
+SBOM generation, telemetry exporters, and Symbol Intelligence implementation. Those
+remain governed by Part I and must be added through later milestones. The Symbol
+Intelligence milestone's detailed normative contract is
+`docs/specs/flint-symbol-intelligence-spec.md`; its v1 component pins and provider
+verification rules are in `docs/specs/flint-symbol-intelligence-v1-component-matrix.md`.
+Neither document changes the Foundation completion gate or makes this repository depend on
+another product or repository.
 
 The milestone is complete only when Task F1 through Task F8 pass in order. A worker may
 use private local notes for orientation, but every implementation decision must be
