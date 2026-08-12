@@ -1,0 +1,23 @@
+#![allow(
+    clippy::result_large_err,
+    reason = "FlintError's exact public fields are fixed by the foundation API contract"
+)]
+
+pub mod api;
+pub mod archive;
+pub mod builtins;
+pub mod capability;
+pub mod evidence;
+pub mod executor;
+pub mod fetch;
+pub mod filesystem;
+pub mod host;
+pub mod local_host;
+pub mod policy;
+pub mod process;
+pub mod registry;
+pub mod search;
+
+pub use api::*;
+pub use host::*;
+pub use local_host::*;

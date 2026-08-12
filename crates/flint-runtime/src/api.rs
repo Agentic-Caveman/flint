@@ -1,0 +1,1370 @@
+use crate::builtins::{plan_xargs, run_builtin, BuiltinOutput, FOUNDATION_BUILTINS};
+use crate::evidence::EvidenceEvent;
+use crate::host::{
+    AuthorizationRequest, CapabilityRequest, CapabilityResolution, CapabilityResolver, EventSink,
+    EvidenceSink, HostError, PolicyDecision, PolicyEngine, RuntimeEvent, WorkspaceMutationSink,
+};
+use async_trait::async_trait;
+use flint_core::{check, expand_word, parse, ErrorCode, ExpansionContext, FlintError, RedirectionKind, Steer};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, oneshot};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionRequest {
+    pub script: String,
+    pub cwd: PathBuf,
+    pub state_root: PathBuf,
+    pub environment: BTreeMap<String, String>,
+    pub limits: ExecutionLimits,
+    pub correlation: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionLimits {
+    pub timeout: Duration,
+    pub stdout_retained_bytes: usize,
+    pub stderr_retained_bytes: usize,
+    pub combined_observed_bytes: u64,
+    pub network_response_bytes: u64,
+    pub archive_entries: u64,
+    pub archive_expanded_bytes: u64,
+    pub process_count: u32,
+}
+
+impl Default for ExecutionLimits {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(30),
+            stdout_retained_bytes: 1024 * 1024,
+            stderr_retained_bytes: 1024 * 1024,
+            combined_observed_bytes: 64 * 1024 * 1024,
+            network_response_bytes: 16 * 1024 * 1024,
+            archive_entries: 10_000,
+            archive_expanded_bytes: 512 * 1024 * 1024,
+            process_count: 32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ExecutionOutcome {
+    Completed,
+    Denied,
+    TimedOut,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputDescriptor {
+    pub retained: Vec<u8>,
+    pub observed_bytes: u64,
+    pub sha256: String,
+    pub truncated: bool,
+}
+
+impl OutputDescriptor {
+    pub fn from_bytes(bytes: &[u8], retained_limit: usize) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        Self {
+            retained: bytes[..bytes.len().min(retained_limit)].to_vec(),
+            observed_bytes: bytes.len() as u64,
+            sha256: format!("{:x}", hasher.finalize()),
+            truncated: bytes.len() > retained_limit,
+        }
+    }
+}
+
+// Not `Eq`: evidence fields carry `serde_json::Value`, which is only `PartialEq`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionResult {
+    pub execution_id: String,
+    pub outcome: ExecutionOutcome,
+    pub shell_exit_code: Option<i32>,
+    pub stdout: OutputDescriptor,
+    pub stderr: OutputDescriptor,
+    pub evidence: Vec<EvidenceEvent>,
+    pub runtime_error: Option<FlintError>,
+}
+
+pub struct FlintRuntimeBuilder {
+    policy: Option<Arc<dyn PolicyEngine>>,
+    capabilities: Option<Arc<dyn CapabilityResolver>>,
+    evidence: Option<Arc<dyn EvidenceSink>>,
+    events: Option<Arc<dyn EventSink>>,
+    mutations: Option<Arc<dyn WorkspaceMutationSink>>,
+}
+
+impl Default for FlintRuntimeBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl FlintRuntimeBuilder {
+    pub fn new() -> Self {
+        Self {
+            policy: None,
+            capabilities: None,
+            evidence: None,
+            events: None,
+            mutations: None,
+        }
+    }
+    pub fn policy_engine(mut self, value: Arc<dyn PolicyEngine>) -> Self {
+        self.policy = Some(value);
+        self
+    }
+    pub fn capability_resolver(mut self, value: Arc<dyn CapabilityResolver>) -> Self {
+        self.capabilities = Some(value);
+        self
+    }
+    pub fn evidence_sink(mut self, value: Arc<dyn EvidenceSink>) -> Self {
+        self.evidence = Some(value);
+        self
+    }
+    pub fn event_sink(mut self, value: Arc<dyn EventSink>) -> Self {
+        self.events = Some(value);
+        self
+    }
+    pub fn mutation_sink(mut self, value: Arc<dyn WorkspaceMutationSink>) -> Self {
+        self.mutations = Some(value);
+        self
+    }
+    pub fn build(self) -> Result<FlintRuntime, crate::host::BuilderError> {
+        let mut missing = Vec::new();
+        if self.policy.is_none() {
+            missing.push("policy");
+        }
+        if self.capabilities.is_none() {
+            missing.push("capabilities");
+        }
+        if self.evidence.is_none() {
+            missing.push("evidence");
+        }
+        if self.events.is_none() {
+            missing.push("events");
+        }
+        if self.mutations.is_none() {
+            missing.push("mutations");
+        }
+        if !missing.is_empty() {
+            return Err(crate::host::BuilderError { missing });
+        }
+        Ok(FlintRuntime {
+            services: RuntimeServices {
+                policy: self.policy.unwrap(),
+                capabilities: self.capabilities.unwrap(),
+                evidence: self.evidence.unwrap(),
+                events: self.events.unwrap(),
+                mutations: self.mutations.unwrap(),
+            },
+        })
+    }
+}
+
+struct RuntimeServices {
+    policy: Arc<dyn PolicyEngine>,
+    capabilities: Arc<dyn CapabilityResolver>,
+    evidence: Arc<dyn EvidenceSink>,
+    events: Arc<dyn EventSink>,
+    mutations: Arc<dyn WorkspaceMutationSink>,
+}
+impl Clone for RuntimeServices {
+    fn clone(&self) -> Self {
+        Self {
+            policy: self.policy.clone(),
+            capabilities: self.capabilities.clone(),
+            evidence: self.evidence.clone(),
+            events: self.events.clone(),
+            mutations: self.mutations.clone(),
+        }
+    }
+}
+
+pub struct FlintRuntime {
+    services: RuntimeServices,
+}
+impl FlintRuntime {
+    pub fn builder() -> FlintRuntimeBuilder {
+        FlintRuntimeBuilder::new()
+    }
+
+    pub async fn start(&self, request: ExecutionRequest) -> Result<ExecutionHandle, FlintError> {
+        let _ = check(&request.script)?;
+        let id = execution_id(&request);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let (events_tx, _) = broadcast::channel(64);
+        let services = self.services.clone();
+        let public_events = events_tx.clone();
+        let task_id = id.clone();
+        tokio::spawn(async move {
+            let host_events = services.events.clone();
+            let started = RuntimeEvent::Started {
+                execution_id: task_id.clone(),
+            };
+            let _ = public_events.send(started.clone());
+            if let Err(error) = host_events.emit(started).await {
+                let _ = result_tx.send(Err(host_error(error)));
+                return;
+            }
+            let limits = request.limits.clone();
+            let timeout = limits.timeout;
+            let cancel_reason = Arc::new(AtomicU8::new(0));
+            let coordinator_reason = cancel_reason.clone();
+            let (execution_cancel_tx, execution_cancel_rx) = oneshot::channel();
+            let coordinator = tokio::spawn(async move {
+                let deadline = tokio::time::sleep(timeout);
+                tokio::pin!(deadline);
+                tokio::select! {
+                    cancellation = cancel_rx => {
+                        if cancellation.is_ok() {
+                            coordinator_reason.store(1, Ordering::Release);
+                        } else {
+                            deadline.await;
+                            coordinator_reason.store(2, Ordering::Release);
+                        }
+                    }
+                    _ = &mut deadline => coordinator_reason.store(2, Ordering::Release),
+                }
+                let _ = execution_cancel_tx.send(());
+            });
+            let result = execute_request(
+                request,
+                task_id.clone(),
+                services,
+                execution_cancel_rx,
+                cancel_reason,
+                public_events.clone(),
+            )
+            .await;
+            coordinator.abort();
+            let final_result = match result {
+                Ok(result) => Ok(result),
+                Err(error) => {
+                    let outcome = match error.code {
+                        ErrorCode::PolicyDenied
+                        | ErrorCode::ApprovalRequired
+                        | ErrorCode::CapabilityRequired
+                        | ErrorCode::CapabilityUnknown
+                        | ErrorCode::NetworkDenied
+                        | ErrorCode::SecretEgressDenied => ExecutionOutcome::Denied,
+                        ErrorCode::TimedOut => ExecutionOutcome::TimedOut,
+                        ErrorCode::Cancelled => ExecutionOutcome::Cancelled,
+                        _ => ExecutionOutcome::Failed,
+                    };
+                    Ok(failed_result(task_id.clone(), outcome, error, &limits))
+                }
+            };
+            if let Ok(ref value) = final_result {
+                let finished = RuntimeEvent::Finished {
+                    execution_id: value.execution_id.clone(),
+                    outcome: value.outcome.clone(),
+                };
+                let _ = public_events.send(finished.clone());
+                // A terminal host-event failure cannot change an already-complete execution result.
+                let _ = host_events.emit(finished).await;
+            }
+            let _ = result_tx.send(final_result);
+        });
+        Ok(ExecutionHandle {
+            id,
+            cancel: Arc::new(Mutex::new(Some(cancel_tx))),
+            result: Some(result_rx),
+            events: events_tx,
+        })
+    }
+
+    pub async fn execute(&self, request: ExecutionRequest) -> Result<ExecutionResult, FlintError> {
+        self.start(request).await?.wait().await
+    }
+}
+
+pub struct ExecutionHandle {
+    id: String,
+    cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    result: Option<oneshot::Receiver<Result<ExecutionResult, FlintError>>>,
+    events: broadcast::Sender<RuntimeEvent>,
+}
+impl ExecutionHandle {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn cancel(&self) {
+        if let Ok(mut sender) = self.cancel.lock() {
+            if let Some(sender) = sender.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
+        self.events.subscribe()
+    }
+    pub async fn wait(mut self) -> Result<ExecutionResult, FlintError> {
+        self.result
+            .take()
+            .expect("result receiver")
+            .await
+            .map_err(|_| {
+                FlintError::new(
+                    ErrorCode::InternalError,
+                    "runtime task ended without a result",
+                )
+            })?
+    }
+}
+
+async fn execute_request(
+    request: ExecutionRequest,
+    id: String,
+    services: RuntimeServices,
+    mut cancel: oneshot::Receiver<()>,
+    cancel_reason: Arc<AtomicU8>,
+    events: broadcast::Sender<RuntimeEvent>,
+) -> Result<ExecutionResult, FlintError> {
+    let ast = parse(&request.script)?;
+    let filesystem = crate::filesystem::FileSystem::new(&request.cwd)?;
+    let variables = request.environment.clone();
+    let context = ExpansionContext {
+        variables: &variables,
+        home: variables.get("HOME").map(String::as_str),
+    };
+    let mut cwd = request.cwd.clone();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut last_code = 0;
+    let mut evidence = Vec::new();
+    let mut evidence_sequence = 0;
+    let mut mutation_epoch = 0;
+    let mut process_count = 0u32;
+
+    for list in ast.lists {
+        for (index, pipeline) in std::iter::once(&list.first)
+            .chain(list.rest.iter().map(|(_, p)| p))
+            .enumerate()
+        {
+            let should_run = if index == 0 {
+                true
+            } else {
+                match list.rest[index - 1].0 {
+                    flint_core::AndOrOp::And => last_code == 0,
+                    flint_core::AndOrOp::Or => last_code != 0,
+                }
+            };
+            if !should_run {
+                continue;
+            }
+            if cancel.try_recv().is_ok() {
+                return Ok(cancellation_result(id, &request.limits, &cancel_reason, Vec::new(), Vec::new(), evidence));
+            }
+            let mut pipeline_input = Vec::new();
+            let pipeline_cwd = cwd.clone();
+            let mut pipeline_code = 0;
+            for command in &pipeline.commands {
+                let mut words: Vec<String> = Vec::new();
+                for word in &command.words {
+                    let expanded = expand_word(word, &context)?;
+                    for field in expanded.fields {
+                        if expanded.requests_glob && !words.is_empty() {
+                            let parent = std::path::Path::new(&field)
+                                .parent()
+                                .filter(|path| !path.as_os_str().is_empty())
+                                .unwrap_or_else(|| std::path::Path::new("."));
+                            let decision = services
+                                .policy
+                                .evaluate(AuthorizationRequest::FileRead {
+                                    execution_id: id.clone(),
+                                    path: filesystem.lexical(&pipeline_cwd, parent),
+                                })
+                                .await
+                                .map_err(host_error)?;
+                            evidence_sequence += 1;
+                            record_evidence(&services, &events, &mut evidence, EvidenceEvent {
+                                execution_id: id.clone(), sequence: evidence_sequence, kind: "authorization_decision".into(),
+                                fields: BTreeMap::from([("command".into(), serde_json::Value::String(words[0].clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into())), ("effect".into(), serde_json::Value::String("glob".into()))]),
+                            }).await?;
+                            if let PolicyDecision::Deny { code, reason, steer } = decision {
+                                let mut error = FlintError::new(code, reason).construct("glob");
+                                if let Some(steer) = steer { error = error.with_steer(steer); }
+                                return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence));
+                            }
+                            words.extend(filesystem.glob(&pipeline_cwd, &field)?);
+                        } else {
+                            words.push(field);
+                        }
+                    }
+                }
+                let name = words.first().cloned().unwrap_or_default();
+                let args = words.into_iter().skip(1).collect::<Vec<_>>();
+                let redirections = prepare_redirections(command, &context, &pipeline_cwd, &filesystem)?;
+                for authorization in redirection_authorizations(&id, &redirections) {
+                    let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
+                    evidence_sequence += 1;
+                    record_evidence(&services, &events, &mut evidence, EvidenceEvent {
+                        execution_id: id.clone(), sequence: evidence_sequence, kind: "authorization_decision".into(),
+                        fields: BTreeMap::from([("command".into(), serde_json::Value::String(name.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
+                    }).await?;
+                    if let PolicyDecision::Deny { code, reason, steer } = decision {
+                        let mut error = FlintError::new(code, reason).construct("redirection"); if let Some(steer) = steer { error = error.with_steer(steer); }
+                        return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence));
+                    }
+                }
+                let (command_input, routes) = apply_input_redirections(&pipeline_input, &redirections, &filesystem, &pipeline_cwd)?;
+                let (result, command_kind) = if !FOUNDATION_BUILTINS.contains(&name.as_str()) {
+                    let resolution = services
+                        .capabilities
+                        .resolve(CapabilityRequest {
+                            execution_id: id.clone(),
+                            command: name.clone(),
+                        })
+                        .await
+                        .map_err(host_error)?;
+                    evidence_sequence += 1;
+                    record_evidence(
+                        &services,
+                        &events,
+                        &mut evidence,
+                        EvidenceEvent {
+                            execution_id: id.clone(),
+                            sequence: evidence_sequence,
+                            kind: "capability_resolution".into(),
+                            fields: BTreeMap::from([
+                                ("command".into(), serde_json::Value::String(name.clone())),
+                                (
+                                    "resolution".into(),
+                                    serde_json::Value::String(
+                                        capability_resolution_name(&resolution).into(),
+                                    ),
+                                ),
+                            ]),
+                        },
+                    )
+                    .await?;
+
+                    let grant = match resolution {
+                        CapabilityResolution::Granted(grant) => grant,
+                        CapabilityResolution::KnownUnavailable(_) => {
+                            let error = FlintError::new(
+                                ErrorCode::CapabilityRequired,
+                                format!("{name} requires a capability grant"),
+                            )
+                            .construct("command")
+                            .with_steer(Steer::new("request_capability").detail("command", &name));
+                            return Ok(failed_result_with_evidence(
+                                id,
+                                ExecutionOutcome::Denied,
+                                error,
+                                &request.limits,
+                                evidence,
+                            ));
+                        }
+                        CapabilityResolution::Denied { reason } => {
+                            let error = FlintError::new(ErrorCode::PolicyDenied, reason)
+                                .construct("command");
+                            return Ok(failed_result_with_evidence(
+                                id,
+                                ExecutionOutcome::Denied,
+                                error,
+                                &request.limits,
+                                evidence,
+                            ));
+                        }
+                        CapabilityResolution::Unknown => {
+                            let error = FlintError::new(
+                                ErrorCode::CapabilityUnknown,
+                                format!("{name} is not a known Flint capability"),
+                            )
+                            .construct("command")
+                            .with_steer(Steer::new("request_capability").detail("command", &name));
+                            return Ok(failed_result_with_evidence(
+                                id,
+                                ExecutionOutcome::Denied,
+                                error,
+                                &request.limits,
+                                evidence,
+                            ));
+                        }
+                    };
+
+                    let decision = services
+                        .policy
+                        .evaluate(AuthorizationRequest::ExternalProcess {
+                            execution_id: id.clone(),
+                            command: name.clone(),
+                            executable: grant.executable.clone(),
+                            cwd: pipeline_cwd.clone(),
+                        })
+                        .await
+                        .map_err(host_error)?;
+                    evidence_sequence += 1;
+                    record_evidence(
+                        &services,
+                        &events,
+                        &mut evidence,
+                        EvidenceEvent {
+                            execution_id: id.clone(),
+                            sequence: evidence_sequence,
+                            kind: "authorization_decision".into(),
+                            fields: BTreeMap::from([
+                                ("command".into(), serde_json::Value::String(name.clone())),
+                                (
+                                    "decision".into(),
+                                    serde_json::Value::String(
+                                        policy_decision_name(&decision).into(),
+                                    ),
+                                ),
+                            ]),
+                        },
+                    )
+                    .await?;
+
+                    match decision {
+                        PolicyDecision::Allow => {}
+                        PolicyDecision::Deny {
+                            code,
+                            reason,
+                            steer,
+                        } => {
+                            let mut error = FlintError::new(code, reason).construct("command");
+                            if let Some(steer) = steer {
+                                error = error.with_steer(steer);
+                            }
+                            return Ok(failed_result_with_evidence(
+                                id,
+                                ExecutionOutcome::Denied,
+                                error,
+                                &request.limits,
+                                evidence,
+                            ));
+                        }
+                    }
+                    if let Err(error) = verify_capability_digest(&grant) {
+                        return Ok(failed_result_with_evidence(
+                            id,
+                            ExecutionOutcome::Failed,
+                            error,
+                            &request.limits,
+                            evidence,
+                        ));
+                    }
+                    let mut environment: BTreeMap<OsString, OsString> = request
+                        .environment
+                        .iter()
+                        .map(|(key, value)| (key.into(), value.into()))
+                        .collect();
+                    environment.extend(
+                        grant
+                            .environment
+                            .iter()
+                            .map(|(key, value)| (key.into(), value.into())),
+                    );
+                    if process_count >= request.limits.process_count {
+                        return Ok(failed_result_with_evidence(
+                            id,
+                            ExecutionOutcome::Failed,
+                            FlintError::new(
+                                ErrorCode::CapabilitySpawnFailed,
+                                format!("process count limit exceeded: {}", request.limits.process_count),
+                            )
+                            .construct("process_count"),
+                            &request.limits,
+                            evidence,
+                        ));
+                    }
+                    process_count += 1;
+                    let process = match crate::process::run(
+                        crate::process::ProcessSpec {
+                            executable: grant.executable,
+                            args: args.iter().map(OsString::from).collect(),
+                            cwd: crate::process::host_execution_form(&pipeline_cwd),
+                            environment,
+                            stdin: if command_input.is_empty() {
+                                crate::process::ProcessStdin::Closed
+                            } else {
+                                crate::process::ProcessStdin::Bytes(command_input.clone())
+                            },
+                        },
+                        &mut cancel,
+                        request.limits.combined_observed_bytes,
+                    )
+                    .await
+                    {
+                        Ok(process) => process,
+                        Err(error) => {
+                            return Ok(failed_result_with_evidence(
+                                id,
+                                ExecutionOutcome::Failed,
+                                error,
+                                &request.limits,
+                                evidence,
+                            ))
+                        }
+                    };
+                    if process.cancelled {
+                        return Ok(cancellation_result(
+                            id,
+                            &request.limits,
+                            &cancel_reason,
+                            process.stdout,
+                            process.stderr,
+                            evidence,
+                        ));
+                    }
+                    if process.output_limit_exceeded {
+                        return Ok(failed_result_with_output_evidence(
+                            id,
+                            ExecutionOutcome::Failed,
+                            FlintError::new(
+                                ErrorCode::OutputLimitExceeded,
+                                "combined output limit exceeded",
+                            ),
+                            &request.limits,
+                            process.stdout,
+                            process.stderr,
+                            evidence,
+                        ));
+                    }
+                    (
+                        BuiltinOutput {
+                            stdout: process.stdout,
+                            stderr: process.stderr,
+                            code: process.exit_code,
+                            cwd: pipeline_cwd.clone(),
+                            mutations: Vec::new(),
+                        },
+                        "external",
+                    )
+                } else {
+                    for authorization in builtin_authorizations(&id, &name, &args, &pipeline_cwd, &filesystem)? {
+                        let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
+                        evidence_sequence += 1;
+                        record_evidence(&services, &events, &mut evidence, EvidenceEvent {
+                            execution_id: id.clone(), sequence: evidence_sequence, kind: "authorization_decision".into(),
+                            fields: BTreeMap::from([("command".into(), serde_json::Value::String(name.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
+                        }).await?;
+                        if let PolicyDecision::Deny { code, reason, steer } = decision {
+                            let mut error = FlintError::new(code, reason).construct("builtin");
+                            if let Some(steer) = steer { error = error.with_steer(steer); }
+                            return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence));
+                        }
+                    }
+                    let result = if name == "fetch" {
+                        let fetch = run_fetch_builtin(&id, &args, &pipeline_cwd, &request.limits, &services, &filesystem);
+                        let fetched = tokio::select! {
+                            result = fetch => result,
+                            _ = &mut cancel => {
+                                return Ok(cancellation_result(
+                                    id,
+                                    &request.limits,
+                                    &cancel_reason,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    evidence,
+                                ));
+                            }
+                        };
+                        match fetched {
+                            Ok((result, authorized_urls)) => {
+                                for url in authorized_urls {
+                                    evidence_sequence += 1;
+                                    record_evidence(
+                                        &services,
+                                        &events,
+                                        &mut evidence,
+                                        EvidenceEvent {
+                                            execution_id: id.clone(),
+                                            sequence: evidence_sequence,
+                                            kind: "authorization_decision".into(),
+                                            fields: BTreeMap::from([
+                                                ("command".into(), serde_json::Value::String("fetch".into())),
+                                                ("decision".into(), serde_json::Value::String("allow".into())),
+                                                ("url".into(), serde_json::Value::String(url)),
+                                            ]),
+                                        },
+                                    )
+                                    .await?;
+                                }
+                                result
+                            }
+                            Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied | ErrorCode::NetworkDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence)),
+                        }
+                    } else if matches!(name.as_str(), "tar" | "zip" | "unzip") {
+                        match run_archive_builtin(&name, &args, &pipeline_cwd, &request.limits, &filesystem) {
+                            Ok(result) => result,
+                            Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence)),
+                        }
+                    } else if name == "xargs" {
+                        let plan = match plan_xargs(&args, &command_input) {
+                            Ok(plan) => plan,
+                            Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence)),
+                        };
+                        if FOUNDATION_BUILTINS.contains(&plan.command.as_str()) {
+                            let mut combined = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
+                            for invocation in plan.invocations {
+                                for authorization in builtin_authorizations(&id, &plan.command, &invocation, &pipeline_cwd, &filesystem)? {
+                                    let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
+                                    evidence_sequence += 1;
+                                    record_evidence(&services, &events, &mut evidence, EvidenceEvent {
+                                        execution_id: id.clone(), sequence: evidence_sequence, kind: "authorization_decision".into(),
+                                        fields: BTreeMap::from([("command".into(), serde_json::Value::String(plan.command.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
+                                    }).await?;
+                                    if let PolicyDecision::Deny { code, reason, steer } = decision {
+                                        let mut error = FlintError::new(code, reason).construct("builtin");
+                                        if let Some(steer) = steer { error = error.with_steer(steer); }
+                                        return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence));
+                                    }
+                                }
+                                let result = match run_builtin(&plan.command, &invocation, &[], &pipeline_cwd, &filesystem) {
+                                    Ok(result) => result,
+                                    Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence)),
+                                };
+                                combined.stdout.extend(result.stdout);
+                                combined.stderr.extend(result.stderr);
+                                combined.mutations.extend(result.mutations);
+                                combined.code = result.code;
+                                if result.code != 0 { break; }
+                            }
+                            combined
+                        } else {
+                            let mut combined = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
+                            for invocation in plan.invocations {
+                                let result = match run_xargs_capability(
+                                    &id,
+                                    &plan.command,
+                                    &invocation,
+                                    &pipeline_cwd,
+                                    &request,
+                                    &services,
+                                    &mut cancel,
+                                    &cancel_reason,
+                                    &mut process_count,
+                                ).await {
+                                    Ok(result) => result,
+                                    Err(error) => {
+                                        let outcome = if matches!(error.code, ErrorCode::CapabilityRequired | ErrorCode::CapabilityUnknown | ErrorCode::PolicyDenied) { ExecutionOutcome::Denied }
+                                            else if error.code == ErrorCode::TimedOut { ExecutionOutcome::TimedOut }
+                                            else if error.code == ErrorCode::Cancelled { ExecutionOutcome::Cancelled }
+                                            else { ExecutionOutcome::Failed };
+                                        return Ok(failed_result_with_evidence(id, outcome, error, &request.limits, evidence));
+                                    }
+                                };
+                                evidence_sequence += 1;
+                                record_evidence(&services, &events, &mut evidence, EvidenceEvent {
+                                    execution_id: id.clone(), sequence: evidence_sequence, kind: "capability_resolution".into(),
+                                    fields: BTreeMap::from([("command".into(), serde_json::Value::String(plan.command.clone())), ("resolution".into(), serde_json::Value::String("granted".into()))]),
+                                }).await?;
+                                evidence_sequence += 1;
+                                record_evidence(&services, &events, &mut evidence, EvidenceEvent {
+                                    execution_id: id.clone(), sequence: evidence_sequence, kind: "authorization_decision".into(),
+                                    fields: BTreeMap::from([("command".into(), serde_json::Value::String(plan.command.clone())), ("decision".into(), serde_json::Value::String("allow".into()))]),
+                                }).await?;
+                                combined.stdout.extend(result.stdout);
+                                combined.stderr.extend(result.stderr);
+                                combined.code = result.code;
+                                if result.code != 0 { break; }
+                            }
+                            combined
+                        }
+                    } else { match run_builtin(&name, &args, &command_input, &pipeline_cwd, &filesystem) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            return Ok(failed_result_with_evidence(
+                                id,
+                                ExecutionOutcome::Failed,
+                                error,
+                                &request.limits,
+                                evidence,
+                            ))
+                        }
+                    }};
+                    (result, "builtin")
+                };
+                let mut result = result;
+                let (routed_stdout, routed_stderr, redirected_paths) = route_outputs(result.stdout, result.stderr, routes, &filesystem, &pipeline_cwd)?;
+                result.stdout = routed_stdout; result.stderr = routed_stderr; result.mutations.extend(redirected_paths);
+                evidence_sequence += 1;
+                record_evidence(
+                    &services,
+                    &events,
+                    &mut evidence,
+                    EvidenceEvent {
+                        execution_id: id.clone(),
+                        sequence: evidence_sequence,
+                        kind: "command_finished".into(),
+                        fields: BTreeMap::from([
+                            ("command".into(), serde_json::Value::String(name)),
+                            (
+                                "kind".into(),
+                                serde_json::Value::String(command_kind.into()),
+                            ),
+                            ("exitCode".into(), serde_json::Value::from(result.code)),
+                        ]),
+                    },
+                )
+                .await?;
+                result.mutations.retain(|path| !crate::filesystem::is_null(path));
+                if !result.mutations.is_empty() {
+                    mutation_epoch += 1;
+                    services.mutations.append(crate::host::WorkspaceMutationEvent {
+                        project_root: filesystem.root().to_path_buf(), epoch: mutation_epoch,
+                        operation_id: format!("{id}:{mutation_epoch}"), paths: result.mutations.clone(), complete: true,
+                    }).await.map_err(host_error)?;
+                }
+                pipeline_input = result.stdout;
+                stderr.extend(result.stderr);
+                pipeline_code = result.code;
+                if pipeline.commands.len() == 1 {
+                    cwd = result.cwd;
+                }
+            }
+            stdout.extend(pipeline_input);
+            last_code = pipeline_code;
+        }
+    }
+    let observed = stdout.len() as u64 + stderr.len() as u64;
+    if observed > request.limits.combined_observed_bytes {
+        return Ok(failed_result_with_output_evidence(
+            id,
+            ExecutionOutcome::Failed,
+            FlintError::new(
+                ErrorCode::OutputLimitExceeded,
+                "combined output limit exceeded",
+            ),
+            &request.limits,
+            stdout,
+            stderr,
+            evidence,
+        ));
+    }
+    let result = ExecutionResult {
+        execution_id: id.clone(),
+        outcome: ExecutionOutcome::Completed,
+        shell_exit_code: Some(last_code),
+        stdout: OutputDescriptor::from_bytes(&stdout, request.limits.stdout_retained_bytes),
+        stderr: OutputDescriptor::from_bytes(&stderr, request.limits.stderr_retained_bytes),
+        evidence,
+        runtime_error: None,
+    };
+    let _ = events.send(RuntimeEvent::Stdout {
+        execution_id: id.clone(),
+        bytes: result.stdout.retained.clone(),
+    });
+    let _ = services
+        .events
+        .emit(RuntimeEvent::Stdout {
+            execution_id: id.clone(),
+            bytes: result.stdout.retained.clone(),
+        })
+        .await;
+    let _ = events.send(RuntimeEvent::Stderr {
+        execution_id: id.clone(),
+        bytes: result.stderr.retained.clone(),
+    });
+    let _ = services
+        .events
+        .emit(RuntimeEvent::Stderr {
+            execution_id: id.clone(),
+            bytes: result.stderr.retained.clone(),
+        })
+        .await;
+    Ok(result)
+}
+
+fn failed_result(
+    id: String,
+    outcome: ExecutionOutcome,
+    error: FlintError,
+    limits: &ExecutionLimits,
+) -> ExecutionResult {
+    ExecutionResult {
+        execution_id: id,
+        outcome,
+        shell_exit_code: None,
+        stdout: OutputDescriptor::from_bytes(&[], limits.stdout_retained_bytes),
+        stderr: OutputDescriptor::from_bytes(&[], limits.stderr_retained_bytes),
+        evidence: Vec::new(),
+        runtime_error: Some(error),
+    }
+}
+
+fn failed_result_with_evidence(
+    id: String,
+    outcome: ExecutionOutcome,
+    error: FlintError,
+    limits: &ExecutionLimits,
+    evidence: Vec<EvidenceEvent>,
+) -> ExecutionResult {
+    ExecutionResult {
+        evidence,
+        ..failed_result(id, outcome, error, limits)
+    }
+}
+
+fn failed_result_with_output_evidence(
+    id: String,
+    outcome: ExecutionOutcome,
+    error: FlintError,
+    limits: &ExecutionLimits,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    evidence: Vec<EvidenceEvent>,
+) -> ExecutionResult {
+    ExecutionResult {
+        stdout: OutputDescriptor::from_bytes(&stdout, limits.stdout_retained_bytes),
+        stderr: OutputDescriptor::from_bytes(&stderr, limits.stderr_retained_bytes),
+        evidence,
+        ..failed_result(id, outcome, error, limits)
+    }
+}
+
+fn cancellation_result(
+    id: String,
+    limits: &ExecutionLimits,
+    reason: &AtomicU8,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    evidence: Vec<EvidenceEvent>,
+) -> ExecutionResult {
+    let (outcome, error) = if reason.load(Ordering::Acquire) == 2 {
+        (
+            ExecutionOutcome::TimedOut,
+            FlintError::new(ErrorCode::TimedOut, "execution timed out").cleanup(true),
+        )
+    } else {
+        (
+            ExecutionOutcome::Cancelled,
+            FlintError::new(ErrorCode::Cancelled, "execution cancelled").cleanup(true),
+        )
+    };
+    failed_result_with_output_evidence(id, outcome, error, limits, stdout, stderr, evidence)
+}
+
+async fn record_evidence(
+    services: &RuntimeServices,
+    events: &broadcast::Sender<RuntimeEvent>,
+    evidence: &mut Vec<EvidenceEvent>,
+    event: EvidenceEvent,
+) -> Result<(), FlintError> {
+    services
+        .evidence
+        .append(event.clone())
+        .await
+        .map_err(host_error)?;
+    let runtime_event = RuntimeEvent::Evidence(event.clone());
+    let _ = events.send(runtime_event.clone());
+    services
+        .events
+        .emit(runtime_event)
+        .await
+        .map_err(host_error)?;
+    evidence.push(event);
+    Ok(())
+}
+
+fn capability_resolution_name(resolution: &CapabilityResolution) -> &'static str {
+    match resolution {
+        CapabilityResolution::Granted(_) => "granted",
+        CapabilityResolution::KnownUnavailable(_) => "known_unavailable",
+        CapabilityResolution::Denied { .. } => "denied",
+        CapabilityResolution::Unknown => "unknown",
+    }
+}
+
+fn policy_decision_name(decision: &PolicyDecision) -> &'static str {
+    match decision {
+        PolicyDecision::Allow => "allow",
+        PolicyDecision::Deny { .. } => "deny",
+    }
+}
+
+fn host_error(error: HostError) -> FlintError {
+    FlintError::new(
+        ErrorCode::InternalError,
+        format!("host service {}: {}", error.code, error.message),
+    )
+}
+
+fn builtin_authorizations(
+    execution_id: &str,
+    name: &str,
+    args: &[String],
+    cwd: &std::path::Path,
+    filesystem: &crate::filesystem::FileSystem,
+) -> Result<Vec<AuthorizationRequest>, FlintError> {
+    let read = |path: &str| Ok(AuthorizationRequest::FileRead { execution_id: execution_id.to_string(), path: filesystem.lexical(cwd, std::path::Path::new(path)) });
+    let write = |path: &str| Ok(AuthorizationRequest::FileWrite { execution_id: execution_id.to_string(), path: filesystem.lexical(cwd, std::path::Path::new(path)) });
+    let delete = |path: &str| {
+        let path = std::path::Path::new(path);
+        Ok(AuthorizationRequest::FileDelete {
+            execution_id: execution_id.to_string(),
+            path: filesystem.lexical(cwd, path),
+        })
+    };
+    let positional = || args.iter().filter(|arg| !arg.starts_with('-')).map(String::as_str).collect::<Vec<_>>();
+    let mut requests = Vec::new();
+    match name {
+        "cd" if args.first().map(|value| !value.starts_with('-')).unwrap_or(true) => requests.push(read(args.first().map(String::as_str).unwrap_or("."))?),
+        "cat" => for path in positional() { requests.push(read(path)?); },
+        "head" | "tail" => {
+            let mut index = 0;
+            let mut path = None;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "-n" | "-c" => index += 1,
+                    value if !value.starts_with('-') => path = Some(value),
+                    _ => {}
+                }
+                index += 1;
+            }
+            if let Some(path) = path { requests.push(read(path)?); }
+        }
+        "wc" | "sort" => if let Some(path) = positional().last() { requests.push(read(path)?); },
+        "sha256sum" => if let Some(path) = args.first().filter(|path| !path.starts_with('-')) { requests.push(read(path)?); },
+        "grep" => for path in positional().into_iter().skip(1) { requests.push(read(path)?); },
+        "ls" => {
+            let paths = positional();
+            if paths.is_empty() { requests.push(read(".")?); } else { for path in paths { requests.push(read(path)?); } }
+        }
+        "find" => {
+            let roots = args.iter().take_while(|arg| !arg.starts_with('-')).collect::<Vec<_>>();
+            if roots.is_empty() { requests.push(read(".")?); } else { for root in roots { requests.push(read(root)?); } }
+        }
+        "test" if args.first().map(|arg| matches!(arg.as_str(), "-e" | "-f" | "-d" | "-s")).unwrap_or(false) => if let Some(path) = args.get(1) { requests.push(read(path)?); },
+        "mkdir" | "touch" => for path in positional() { requests.push(write(path)?); },
+        "rm" => for path in positional() { requests.push(delete(path)?); },
+        "cp" if positional().len() == 2 => { let paths = positional(); requests.push(read(paths[0])?); requests.push(write(paths[1])?); }
+        "mv" if positional().len() == 2 => { let paths = positional(); requests.push(read(paths[0])?); requests.push(delete(paths[0])?); requests.push(write(paths[1])?); }
+        "fetch" => if let Some(index) = args.iter().position(|arg| arg == "-o") { if let Some(path) = args.get(index + 1) { requests.push(write(path)?); } }
+        "zip" if args.len() >= 2 && !args[0].starts_with('-') && args[1..].iter().all(|value| !value.starts_with('-')) => { requests.push(write(&args[0])?); for path in &args[1..] { requests.push(read(path)?); } }
+        "unzip" if !args.is_empty() && !args[0].starts_with('-') => {
+            requests.push(read(&args[0])?);
+            let destination = args.iter().position(|arg| arg == "-d").and_then(|index| args.get(index + 1)).map(String::as_str).unwrap_or(".");
+            requests.push(write(destination)?);
+            requests.push(AuthorizationRequest::ArchiveExpand {
+                execution_id: execution_id.to_string(),
+                source: filesystem.lexical(cwd, std::path::Path::new(&args[0])),
+                destination: filesystem.lexical(cwd, std::path::Path::new(destination)),
+            });
+        }
+        "tar" if args.len() >= 2 && matches!(args[0].as_str(), "-cf" | "-czf") => { requests.push(write(&args[1])?); for path in &args[2..] { requests.push(read(path)?); } }
+        "tar" if args.len() >= 2 && matches!(args[0].as_str(), "-xf" | "-xzf") => {
+            requests.push(read(&args[1])?);
+            let destination = args.iter().position(|arg| arg == "-C").and_then(|index| args.get(index + 1)).map(String::as_str).unwrap_or(".");
+            requests.push(write(destination)?);
+            requests.push(AuthorizationRequest::ArchiveExpand {
+                execution_id: execution_id.to_string(),
+                source: filesystem.lexical(cwd, std::path::Path::new(&args[1])),
+                destination: filesystem.lexical(cwd, std::path::Path::new(destination)),
+            });
+        }
+        _ => {}
+    }
+    Ok(requests)
+}
+
+async fn run_fetch_builtin(execution_id: &str, args: &[String], cwd: &std::path::Path, limits: &ExecutionLimits, services: &RuntimeServices, filesystem: &crate::filesystem::FileSystem) -> Result<(BuiltinOutput, Vec<String>), FlintError> {
+    let mut output_path = None; let mut url = None; let mut index = 0;
+    while index < args.len() { match args[index].as_str() {
+        "-o" => { index += 1; output_path = Some(args.get(index).ok_or_else(|| FlintError::new(ErrorCode::ParseError, "fetch -o requires a path"))?.clone()); }
+        value if value.starts_with('-') => return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {value}"))),
+        value if url.is_none() => url = Some(value.to_string()),
+        _ => return Err(FlintError::new(ErrorCode::ParseError, "fetch accepts one URL")),
+    } index += 1; }
+    let response = crate::fetch::get(execution_id, url.as_deref().ok_or_else(|| FlintError::new(ErrorCode::ParseError, "fetch requires a URL"))?, limits.network_response_bytes, services.policy.as_ref()).await?;
+    let mut result = BuiltinOutput { stdout: response.bytes.clone(), stderr: Vec::new(), code: 0, cwd: cwd.to_path_buf(), mutations: Vec::new() };
+    if let Some(path) = output_path { result.mutations.push(filesystem.write(cwd, std::path::Path::new(&path), &response.bytes, false)?); result.stdout.clear(); }
+    Ok((result, response.authorized_urls))
+}
+
+fn run_archive_builtin(name: &str, args: &[String], cwd: &std::path::Path, limits: &ExecutionLimits, filesystem: &crate::filesystem::FileSystem) -> Result<BuiltinOutput, FlintError> {
+    let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: cwd.to_path_buf(), mutations: Vec::new() };
+    match name {
+        "zip" => {
+            if args.len() < 2 { return Err(FlintError::new(ErrorCode::ParseError, "zip requires an archive and paths")); }
+            if args[0].starts_with('-') { return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {}", args[0]))); }
+            if let Some(option) = args[1..].iter().find(|value| value.starts_with('-')) { return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {option}"))); }
+            let bytes = crate::archive::create_zip(filesystem, cwd, &args[1..])?;
+            result.mutations.push(filesystem.write(cwd, std::path::Path::new(&args[0]), &bytes, false)?);
+        }
+        "unzip" => {
+            let source = args.first().ok_or_else(|| FlintError::new(ErrorCode::ParseError, "unzip requires an archive"))?;
+            if source.starts_with('-') { return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {source}"))); }
+            let destination = match args.get(1).map(String::as_str) { None => ".", Some("-d") => args.get(2).ok_or_else(|| FlintError::new(ErrorCode::ParseError, "unzip -d requires a directory"))?, Some(option) => return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {option}"))) };
+            let entries = crate::archive::extract_zip(&filesystem.read(cwd, std::path::Path::new(source))?, limits.archive_entries, limits.archive_expanded_bytes)?;
+            result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?;
+        }
+        "tar" => {
+            if args.len() < 2 { return Err(FlintError::new(ErrorCode::ParseError, "tar requires a mode and archive")); }
+            match args[0].as_str() {
+                "-cf" | "-czf" => { if args.len() < 3 { return Err(FlintError::new(ErrorCode::ParseError, "tar creation requires paths")); } let bytes = crate::archive::create_tar(filesystem, cwd, &args[2..], args[0] == "-czf")?; result.mutations.push(filesystem.write(cwd, std::path::Path::new(&args[1]), &bytes, false)?); }
+                "-xf" | "-xzf" => { let destination = match args.get(2).map(String::as_str) { None => ".", Some("-C") => args.get(3).ok_or_else(|| FlintError::new(ErrorCode::ParseError, "tar -C requires a directory"))?, Some(option) => return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {option}"))) }; let bytes = filesystem.read(cwd, std::path::Path::new(&args[1]))?; let entries = crate::archive::extract_tar(&bytes, args[0] == "-xzf", limits.archive_entries, limits.archive_expanded_bytes)?; result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?; }
+                option => return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {option}"))),
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(result)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the capability boundary keeps cancellation and process-budget inputs explicit"
+)]
+async fn run_xargs_capability(
+    execution_id: &str,
+    command: &str,
+    args: &[String],
+    cwd: &std::path::Path,
+    request: &ExecutionRequest,
+    services: &RuntimeServices,
+    cancel: &mut oneshot::Receiver<()>,
+    cancel_reason: &AtomicU8,
+    process_count: &mut u32,
+) -> Result<BuiltinOutput, FlintError> {
+    let resolution = services
+        .capabilities
+        .resolve(CapabilityRequest {
+            execution_id: execution_id.to_string(),
+            command: command.to_string(),
+        })
+        .await
+        .map_err(host_error)?;
+    let grant = match resolution {
+        CapabilityResolution::Granted(grant) => grant,
+        CapabilityResolution::KnownUnavailable(_) => {
+            return Err(FlintError::new(
+                ErrorCode::CapabilityRequired,
+                format!("{command} requires a capability grant"),
+            )
+            .construct("command")
+            .with_steer(Steer::new("request_capability").detail("command", command)))
+        }
+        CapabilityResolution::Denied { reason } => {
+            return Err(FlintError::new(ErrorCode::PolicyDenied, reason).construct("command"))
+        }
+        CapabilityResolution::Unknown => {
+            return Err(FlintError::new(
+                ErrorCode::CapabilityUnknown,
+                format!("{command} is not a known Flint capability"),
+            )
+            .construct("command")
+            .with_steer(Steer::new("request_capability").detail("command", command)))
+        }
+    };
+    match services
+        .policy
+        .evaluate(AuthorizationRequest::ExternalProcess {
+            execution_id: execution_id.to_string(),
+            command: command.to_string(),
+            executable: grant.executable.clone(),
+            cwd: cwd.to_path_buf(),
+        })
+        .await
+        .map_err(host_error)?
+    {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { code, reason, steer } => {
+            let mut error = FlintError::new(code, reason).construct("command");
+            if let Some(steer) = steer { error = error.with_steer(steer); }
+            return Err(error);
+        }
+    }
+    verify_capability_digest(&grant)?;
+    if *process_count >= request.limits.process_count {
+        return Err(FlintError::new(
+            ErrorCode::CapabilitySpawnFailed,
+            format!("process count limit exceeded: {}", request.limits.process_count),
+        )
+        .construct("process_count"));
+    }
+    *process_count += 1;
+    let mut environment: BTreeMap<OsString, OsString> = request
+        .environment
+        .iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+    environment.extend(grant.environment.iter().map(|(key, value)| (key.into(), value.into())));
+    let process = crate::process::run(
+        crate::process::ProcessSpec {
+            executable: grant.executable,
+            args: args.iter().map(OsString::from).collect(),
+            cwd: crate::process::host_execution_form(cwd),
+            environment,
+            stdin: crate::process::ProcessStdin::Closed,
+        },
+        cancel,
+        request.limits.combined_observed_bytes,
+    )
+    .await?;
+    if process.cancelled {
+        return Err(if cancel_reason.load(Ordering::Acquire) == 2 {
+            FlintError::new(ErrorCode::TimedOut, "execution timed out").cleanup(true)
+        } else {
+            FlintError::new(ErrorCode::Cancelled, "execution cancelled").cleanup(true)
+        });
+    }
+    if process.output_limit_exceeded {
+        return Err(FlintError::new(ErrorCode::OutputLimitExceeded, "combined output limit exceeded"));
+    }
+    Ok(BuiltinOutput {
+        stdout: process.stdout,
+        stderr: process.stderr,
+        code: process.exit_code,
+        cwd: cwd.to_path_buf(),
+        mutations: Vec::new(),
+    })
+}
+
+#[derive(Clone)]
+struct PreparedRedirection { fd: u32, kind: RedirectionKind, target: String, path: Option<PathBuf> }
+
+#[derive(Clone)]
+enum OutputSink { Stdout, Stderr, File { path: PathBuf, append: bool }, Closed }
+
+struct OutputRoutes { stdout: OutputSink, stderr: OutputSink }
+
+fn prepare_redirections(command: &flint_core::SimpleCommand, context: &ExpansionContext<'_>, cwd: &std::path::Path, filesystem: &crate::filesystem::FileSystem) -> Result<Vec<PreparedRedirection>, FlintError> {
+    command.redirections.iter().map(|redirection| {
+        let expanded = expand_word(&redirection.target, context)?;
+        if expanded.fields.len() != 1 { return Err(FlintError::new(ErrorCode::InvalidExpansion, "redirection target must expand to one field").construct("redirection")); }
+        let target = expanded.fields[0].clone();
+        let fd = redirection.fd.unwrap_or(match redirection.kind { RedirectionKind::Read | RedirectionKind::DuplicateInput => 0, _ => 1 });
+        let path = match redirection.kind {
+            RedirectionKind::Read | RedirectionKind::Write | RedirectionKind::Append => Some(filesystem.lexical(cwd, std::path::Path::new(&target))),
+            _ => None,
+        };
+        Ok(PreparedRedirection { fd, kind: redirection.kind.clone(), target, path })
+    }).collect()
+}
+
+fn redirection_authorizations(execution_id: &str, redirections: &[PreparedRedirection]) -> Vec<AuthorizationRequest> {
+    redirections.iter().filter_map(|redirection| match (&redirection.kind, &redirection.path) {
+        (RedirectionKind::Read, Some(path)) => Some(AuthorizationRequest::FileRead { execution_id: execution_id.to_string(), path: path.clone() }),
+        (RedirectionKind::Write | RedirectionKind::Append, Some(path)) => Some(AuthorizationRequest::FileWrite { execution_id: execution_id.to_string(), path: path.clone() }),
+        _ => None,
+    }).collect()
+}
+
+fn apply_input_redirections(input: &[u8], redirections: &[PreparedRedirection], filesystem: &crate::filesystem::FileSystem, cwd: &std::path::Path) -> Result<(Vec<u8>, OutputRoutes), FlintError> {
+    let mut input = input.to_vec();
+    let mut routes = OutputRoutes { stdout: OutputSink::Stdout, stderr: OutputSink::Stderr };
+    for redirection in redirections {
+        match redirection.kind {
+            RedirectionKind::Read if redirection.fd == 0 => input = filesystem.read(cwd, redirection.path.as_ref().unwrap())?,
+            RedirectionKind::DuplicateInput if redirection.fd == 0 && redirection.target == "-" => input.clear(),
+            RedirectionKind::DuplicateInput if redirection.fd == 0 && redirection.target == "0" => {}
+            RedirectionKind::Write | RedirectionKind::Append => {
+                let sink = OutputSink::File { path: redirection.path.clone().unwrap(), append: matches!(redirection.kind, RedirectionKind::Append) };
+                match redirection.fd { 1 => routes.stdout = sink, 2 => routes.stderr = sink, _ => return Err(FlintError::new(ErrorCode::UnsupportedConstruct, "only descriptors 0, 1, and 2 are supported")) }
+            }
+            RedirectionKind::DuplicateOutput => {
+                let sink = match redirection.target.as_str() { "-" => OutputSink::Closed, "1" => routes.stdout.clone(), "2" => routes.stderr.clone(), _ => return Err(FlintError::new(ErrorCode::ParseError, "invalid output descriptor")) };
+                match redirection.fd { 1 => routes.stdout = sink, 2 => routes.stderr = sink, _ => return Err(FlintError::new(ErrorCode::UnsupportedConstruct, "only descriptors 1 and 2 are supported")) }
+            }
+            RedirectionKind::Read | RedirectionKind::DuplicateInput => return Err(FlintError::new(ErrorCode::UnsupportedConstruct, "unsupported input descriptor")),
+        }
+    }
+    Ok((input, routes))
+}
+
+type RoutedOutput = (Vec<u8>, Vec<u8>, Vec<PathBuf>);
+
+fn route_outputs(stdout: Vec<u8>, stderr: Vec<u8>, routes: OutputRoutes, filesystem: &crate::filesystem::FileSystem, cwd: &std::path::Path) -> Result<RoutedOutput, FlintError> {
+    let mut captured_stdout = Vec::new(); let mut captured_stderr = Vec::new(); let mut mutations = Vec::new();
+    route_stream(stdout, routes.stdout, filesystem, cwd, &mut captured_stdout, &mut captured_stderr, &mut mutations)?;
+    route_stream(stderr, routes.stderr, filesystem, cwd, &mut captured_stdout, &mut captured_stderr, &mut mutations)?;
+    Ok((captured_stdout, captured_stderr, mutations))
+}
+
+fn route_stream(bytes: Vec<u8>, sink: OutputSink, filesystem: &crate::filesystem::FileSystem, cwd: &std::path::Path, stdout: &mut Vec<u8>, stderr: &mut Vec<u8>, mutations: &mut Vec<PathBuf>) -> Result<(), FlintError> {
+    match sink {
+        OutputSink::Stdout => stdout.extend(bytes), OutputSink::Stderr => stderr.extend(bytes), OutputSink::Closed => {}
+        OutputSink::File { path, append } => mutations.push(filesystem.write(cwd, &path, &bytes, append)?),
+    }
+    Ok(())
+}
+
+fn verify_capability_digest(grant: &crate::host::CapabilityGrant) -> Result<(), FlintError> {
+    crate::capability::require_absolute(&grant.executable)?;
+    let mut file = std::fs::File::open(&grant.executable).map_err(|error| {
+        FlintError::new(
+            ErrorCode::CapabilitySpawnFailed,
+            format!("{}: {error}", grant.executable.display()),
+        )
+        .construct("executable")
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|error| {
+            FlintError::new(ErrorCode::CapabilitySpawnFailed, error.to_string())
+                .construct("executable")
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let observed = format!("{:x}", hasher.finalize());
+    if observed != grant.sha256 {
+        return Err(FlintError::new(
+            ErrorCode::CapabilityDrift,
+            format!("capability digest drift for {}", grant.command),
+        )
+        .construct("executable")
+        .with_steer(Steer::new("reverify_capability").detail("command", &grant.command)));
+    }
+    Ok(())
+}
+
+fn execution_id(request: &ExecutionRequest) -> String {
+    static PROCESS_START: OnceLock<u128> = OnceLock::new();
+    static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let process_start = PROCESS_START.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    });
+    let counter = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let cwd = std::fs::canonicalize(&request.cwd).unwrap_or_else(|_| request.cwd.clone());
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(process_start.to_le_bytes());
+    hasher.update(counter.to_le_bytes());
+    hasher.update(cwd.to_string_lossy().as_bytes());
+    hasher.update(request.script.as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "flint-{}",
+        digest[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
+#[async_trait]
+impl PolicyEngine for () {
+    async fn evaluate(
+        &self,
+        _request: crate::host::AuthorizationRequest,
+    ) -> Result<crate::host::PolicyDecision, crate::host::HostError> {
+        Ok(crate::host::PolicyDecision::Allow)
+    }
+}

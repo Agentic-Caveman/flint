@@ -1,0 +1,208 @@
+use flint_core::ErrorCode;
+use flint_runtime::{
+    ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions,
+};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+fn install_capability(state: &Path, executable: &Path, digest: &str) {
+    let registry = serde_json::json!({
+        "schemaVersion": 1,
+        "commands": {
+            "fixture": {
+                "executable": executable,
+                "sha256": digest,
+                "environment": {}
+            }
+        }
+    });
+    std::fs::write(
+        state.join("capabilities-v1.json"),
+        serde_json::to_vec(&registry).unwrap(),
+    )
+    .unwrap();
+}
+
+fn digest(path: &Path) -> String {
+    format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
+}
+
+fn request(script: &str, cwd: &Path, state: &Path) -> ExecutionRequest {
+    ExecutionRequest {
+        script: script.into(),
+        cwd: cwd.into(),
+        state_root: state.into(),
+        environment: BTreeMap::new(),
+        limits: ExecutionLimits::default(),
+        correlation: BTreeMap::new(),
+    }
+}
+
+async fn host(workspace: &Path, state: &Path) -> LocalHost {
+    LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.into(),
+        state_root: state.into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn registry_is_explicit_and_never_falls_through_to_path() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = host(workspace.path(), state.path()).await;
+    let mut execution = request("definitely-not-a-flint-command", workspace.path(), state.path());
+    execution.environment.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
+
+    let result = host.runtime().execute(execution).await.unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Denied);
+    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::CapabilityRequired);
+}
+
+#[tokio::test]
+async fn pinned_capability_preserves_exit_and_bounded_output() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = flint_testkit::fixture_child!();
+    install_capability(state.path(), &executable, &digest(&executable));
+    let host = host(workspace.path(), state.path()).await;
+
+    let exit = host
+        .runtime()
+        .execute(request("fixture exit 7", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(exit.outcome, ExecutionOutcome::Completed);
+    assert_eq!(exit.shell_exit_code, Some(7));
+
+    let mut execution = request("fixture repeat abc 10", workspace.path(), state.path());
+    execution.limits.stdout_retained_bytes = 5;
+    let output = host.runtime().execute(execution).await.unwrap();
+    assert_eq!(output.stdout.retained, b"abcab");
+    assert_eq!(output.stdout.observed_bytes, 30);
+    assert!(output.stdout.truncated);
+    assert_eq!(output.stdout.sha256, format!("{:x}", Sha256::digest(b"abc".repeat(10))));
+}
+
+#[tokio::test]
+async fn digest_drift_fails_before_spawn() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let source = flint_testkit::fixture_child!();
+    let executable = state.path().join(if cfg!(windows) { "fixture.exe" } else { "fixture" });
+    std::fs::copy(&source, &executable).unwrap();
+    install_capability(state.path(), &executable, &digest(&executable));
+    let host = host(workspace.path(), state.path()).await;
+    let mut bytes = std::fs::read(&executable).unwrap();
+    bytes.push(0);
+    std::fs::write(&executable, bytes).unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request("fixture echo no", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::CapabilityDrift);
+}
+
+#[tokio::test]
+async fn process_count_and_timeout_are_enforced_after_cleanup() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = flint_testkit::fixture_child!();
+    install_capability(state.path(), &executable, &digest(&executable));
+    let host = host(workspace.path(), state.path()).await;
+
+    let mut limited = request(
+        "fixture echo first; fixture echo second",
+        workspace.path(),
+        state.path(),
+    );
+    limited.limits.process_count = 1;
+    let result = host.runtime().execute(limited).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::CapabilitySpawnFailed);
+
+    let mut timed = request("fixture sleep-ms 60000", workspace.path(), state.path());
+    timed.limits.timeout = Duration::from_millis(100);
+    let result = host.runtime().execute(timed).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::TimedOut);
+    assert_eq!(result.runtime_error.unwrap().cleanup_complete, Some(true));
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "printf 'one two' | xargs -n 1 fixture echo",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.stdout.retained, b"one\ntwo\n");
+
+    let mut xargs_limited = request(
+        "printf 'one two' | xargs -n 1 fixture echo",
+        workspace.path(),
+        state.path(),
+    );
+    xargs_limited.limits.process_count = 1;
+    let result = host.runtime().execute(xargs_limited).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::CapabilitySpawnFailed);
+}
+
+#[tokio::test]
+async fn cancellation_and_ordered_descriptor_duplication_are_owned() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = flint_testkit::fixture_child!();
+    install_capability(state.path(), &executable, &digest(&executable));
+    let host = host(workspace.path(), state.path()).await;
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "fixture stderr error > combined.txt 2>&1",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(std::fs::read(workspace.path().join("combined.txt")).unwrap(), b"error\n");
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "fixture stderr captured 2>&1 > stdout.txt",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.stdout.retained, b"captured\n");
+    assert_eq!(std::fs::read(workspace.path().join("stdout.txt")).unwrap(), b"");
+
+    let handle = host
+        .runtime()
+        .start(request(
+            "fixture spawn-child",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    handle.cancel();
+    let result = handle.wait().await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Cancelled);
+    assert_eq!(result.runtime_error.unwrap().cleanup_complete, Some(true));
+}

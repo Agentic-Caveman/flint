@@ -1,0 +1,116 @@
+use flint_runtime::{
+    ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions,
+};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+fn request(
+    script: &str,
+    cwd: std::path::PathBuf,
+    state_root: std::path::PathBuf,
+) -> ExecutionRequest {
+    ExecutionRequest {
+        script: script.into(),
+        cwd,
+        state_root,
+        environment: BTreeMap::new(),
+        limits: ExecutionLimits {
+            timeout: Duration::from_secs(2),
+            ..ExecutionLimits::default()
+        },
+        correlation: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn local_host_executes_builtin_pipeline_and_short_circuit() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+    let result = host
+        .runtime()
+        .execute(request(
+            "printf '%s\\n' z a | sort",
+            workspace.path().into(),
+            state.path().into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert_eq!(result.stdout.retained, b"a\nz\n");
+    let result = host
+        .runtime()
+        .execute(request(
+            "false && echo no || echo yes",
+            workspace.path().into(),
+            state.path().into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.stdout.retained, b"yes\n");
+}
+
+#[tokio::test]
+async fn cancellation_is_structured_and_idempotent() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+    let handle = host
+        .runtime()
+        .start(request(
+            "echo pending",
+            workspace.path().into(),
+            state.path().into(),
+        ))
+        .await
+        .unwrap();
+    handle.cancel();
+    handle.cancel();
+    let result = handle.wait().await.unwrap();
+    assert!(matches!(
+        result.outcome,
+        ExecutionOutcome::Cancelled | ExecutionOutcome::Completed
+    ));
+}
+
+#[tokio::test]
+async fn dropping_a_handle_does_not_cancel_the_execution() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+    let handle = host
+        .runtime()
+        .start(request(
+            "echo completed > marker.txt",
+            workspace.path().into(),
+            state.path().into(),
+        ))
+        .await
+        .unwrap();
+
+    drop(handle);
+    for _ in 0..100 {
+        if workspace.path().join("marker.txt").exists() { break; }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(std::fs::read(workspace.path().join("marker.txt")).unwrap(), b"completed\n");
+}

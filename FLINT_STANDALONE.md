@@ -3140,13 +3140,18 @@ ws           := one or more space or tab characters
 ```
 
 An empty script is valid and produces an empty `Script`. Comments begin with `#` only
-at an unquoted word boundary. Backticks normalize to the same command-substitution AST
-shape as `$()`, but command substitution execution is rejected in this milestone with
-`unsupported_construct`. Here-documents, functions, loops, conditionals, background
+at an unquoted word boundary. Foundation words retain their raw spelling; quote-aware
+static preflight recognizes both backticks and `$()` as command substitution and rejects
+them in this milestone with `unsupported_construct`. Single-quoted or escaped spellings
+remain literal. Normalization to a shared command-substitution AST shape belongs to the
+later profile that executes substitution. Here-documents, functions, loops, conditionals, background
 execution, grouping, subshell execution, and shell options are rejected before effects.
 
-Windows drive paths retain backslashes when unquoted. Inside double quotes, only `\"`,
-`\\`, `\$`, and ``\` `` consume the backslash. Single quotes are literal.
+Windows drive paths retain backslashes when unquoted. Outside quotes, a backslash is
+consumed only before whitespace or a Flint syntax metacharacter: ``| & ; < > ' " \\ $ `
+~ * ? [ ] #``. Before every other character, including letters in a Windows path, the
+backslash remains literal. Inside double quotes, only `\"`, `\\`, `\$`, and ``\` ``
+consume the backslash. Single quotes are literal.
 
 Redirections without an explicit descriptor use `0` for input and `1` for output.
 Foundation descriptor duplication supports descriptors `0`, `1`, and `2`; the expanded
@@ -3412,7 +3417,7 @@ pub enum AuthorizationRequest {
     FileWrite { execution_id: String, path: PathBuf },
     FileDelete { execution_id: String, path: PathBuf },
     NetworkConnect { execution_id: String, url: String },
-    ExternalProcess { execution_id: String, command: String, executable: PathBuf },
+    ExternalProcess { execution_id: String, command: String, executable: PathBuf, cwd: PathBuf },
     ArchiveExpand { execution_id: String, source: PathBuf, destination: PathBuf },
 }
 
@@ -3618,7 +3623,9 @@ The fixture child has exact modes `echo`, `stderr`, `repeat`, `exit`, `sleep-ms`
 # Part III — Foundation Implementation Plan
 
 > Agentic workers execute Tasks F1–F8 in order, preserve the checkboxes, use
-> test-driven development, and commit only after each task's complete gate passes.
+> test-driven development, and commit only complete states. The task-level commit lines
+> are suggested checkpoints, not required history: a clean public history may consolidate
+> F1–F8 into one foundation commit after the complete Task F8 gate passes.
 
 ## Task F1 — Workspace, errors, AST, lexer, and parser
 
@@ -3674,6 +3681,8 @@ cargo test -p flint-core
       symlink escapes fail, state cannot nest inside the workspace, absent capability
       files mean an empty registry, malformed registries fail closed, and evidence JSONL
       is append-only.
+- [ ] Add an end-to-end filesystem/search regression covering a canonical workspace root,
+      native Windows input, mixed slash forms, and reuse of paths returned by `find`.
 - [ ] Implement API types, JSON naming, default limits, and builder missing-service errors.
 - [ ] Implement the filesystem broker with canonical operation-time boundary checks,
       atomic replacement, sorted enumeration, virtual null, and mutation events.
@@ -3822,6 +3831,7 @@ cargo test --workspace
 cargo metadata --no-deps --format-version 1
 cargo build --workspace
 cargo test --workspace
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo run -p flint-cli -- version
 cargo run -p flint-cli -- --json check "find src -name *.rs | xargs grep -n Flint"
 git status --short
@@ -3835,8 +3845,11 @@ git status --short
 
 The foundation is complete when:
 
-1. Tasks F1–F8 have separate passing commits.
-2. Every command in Task F8 passes from a clean checkout.
+1. Tasks F1–F8 pass in the final tracked state. They may be separate passing commits or
+   one clean-history foundation commit created only after the complete gate passes.
+2. Every command in Task F8, including Clippy with unmodified `-D warnings`, passes from
+   a clean checkout. Any lint exception is scoped, justified next to the code, and retains
+   enforcement for the rest of the workspace.
 3. Windows and Unix process lifecycle suites pass twice without orphan processes.
 4. No untracked or ignored local research file is needed.
 5. The CLI executes a builtin pipeline and a digest-pinned fixture capability.
@@ -3844,6 +3857,11 @@ The foundation is complete when:
 7. Relocation proves the workspace has no drive, username, repository, or product coupling.
 8. Public behavior matches this file; deviations require updating this canonical contract
    before implementation.
+
+This gate completes the `foundation-1` implementation milestone; it is not the stable
+release gate. Item 3 requires Windows and at least one Unix host. The Tier 1 matrix in
+Section 5 still requires real macOS ARM64 CI, installer verification, and clean-machine
+acceptance before any stable release or all-Tier-1 completion claim.
 
 Later plans may split this document by section ID. Until a commit explicitly transfers
 authority, this file remains the single canonical public source of truth.

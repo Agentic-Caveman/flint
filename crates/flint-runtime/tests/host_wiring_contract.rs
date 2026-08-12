@@ -1,0 +1,602 @@
+use async_trait::async_trait;
+use flint_core::{ErrorCode, Steer};
+use flint_runtime::evidence::EvidenceEvent;
+use flint_runtime::{
+    AuthorizationRequest, CapabilityGrant, CapabilityRequest, CapabilityResolution,
+    CapabilityResolver, EventSink, EvidenceSink, ExecutionLimits, ExecutionOutcome,
+    ExecutionRequest, FlintRuntime, HostError, LocalHost, LocalHostOptions, PolicyDecision,
+    PolicyEngine, RuntimeEvent, WorkspaceMutationEvent, WorkspaceMutationSink,
+};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+fn request(script: &str, cwd: &Path, state_root: &Path) -> ExecutionRequest {
+    ExecutionRequest {
+        script: script.into(),
+        cwd: cwd.into(),
+        state_root: state_root.into(),
+        environment: BTreeMap::new(),
+        limits: ExecutionLimits::default(),
+        correlation: BTreeMap::new(),
+    }
+}
+
+struct RecordingResolver {
+    requests: Arc<Mutex<Vec<CapabilityRequest>>>,
+    resolution: CapabilityResolution,
+}
+
+#[async_trait]
+impl CapabilityResolver for RecordingResolver {
+    async fn resolve(&self, request: CapabilityRequest) -> Result<CapabilityResolution, HostError> {
+        self.requests.lock().unwrap().push(request);
+        Ok(self.resolution.clone())
+    }
+}
+
+struct RecordingPolicy {
+    requests: Arc<Mutex<Vec<AuthorizationRequest>>>,
+    decision: PolicyDecision,
+}
+
+#[async_trait]
+impl PolicyEngine for RecordingPolicy {
+    async fn evaluate(&self, request: AuthorizationRequest) -> Result<PolicyDecision, HostError> {
+        self.requests.lock().unwrap().push(request);
+        Ok(self.decision.clone())
+    }
+}
+
+struct RecordingEvidence(Arc<Mutex<Vec<EvidenceEvent>>>);
+
+#[async_trait]
+impl EvidenceSink for RecordingEvidence {
+    async fn append(&self, event: EvidenceEvent) -> Result<(), HostError> {
+        self.0.lock().unwrap().push(event);
+        Ok(())
+    }
+}
+
+struct NoopEvents;
+
+#[async_trait]
+impl EventSink for NoopEvents {
+    async fn emit(&self, _event: RuntimeEvent) -> Result<(), HostError> {
+        Ok(())
+    }
+}
+
+struct RecordingEvents(Arc<Mutex<Vec<RuntimeEvent>>>);
+
+#[async_trait]
+impl EventSink for RecordingEvents {
+    async fn emit(&self, event: RuntimeEvent) -> Result<(), HostError> {
+        self.0.lock().unwrap().push(event);
+        Ok(())
+    }
+}
+
+struct NoopMutations;
+
+#[async_trait]
+impl WorkspaceMutationSink for NoopMutations {
+    async fn append(&self, _event: WorkspaceMutationEvent) -> Result<(), HostError> {
+        Ok(())
+    }
+}
+
+fn runtime(
+    policy: RecordingPolicy,
+    resolver: RecordingResolver,
+    evidence: Arc<Mutex<Vec<EvidenceEvent>>>,
+) -> FlintRuntime {
+    FlintRuntime::builder()
+        .policy_engine(Arc::new(policy))
+        .capability_resolver(Arc::new(resolver))
+        .evidence_sink(Arc::new(RecordingEvidence(evidence)))
+        .event_sink(Arc::new(NoopEvents))
+        .mutation_sink(Arc::new(NoopMutations))
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn unknown_command_consults_the_capability_resolver() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let evidence = Arc::new(Mutex::new(Vec::new()));
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: requests.clone(),
+            resolution: CapabilityResolution::Unknown,
+        },
+        evidence.clone(),
+    );
+
+    let result = runtime
+        .execute(request("missing-tool", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Denied);
+    assert_eq!(
+        result.runtime_error.unwrap().code,
+        ErrorCode::CapabilityUnknown
+    );
+    assert_eq!(requests.lock().unwrap()[0].command, "missing-tool");
+    assert_eq!(result.evidence, *evidence.lock().unwrap());
+    assert_eq!(result.evidence[0].kind, "capability_resolution");
+}
+
+#[tokio::test]
+async fn external_process_denial_preserves_cwd_and_steer() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let policy_requests = Arc::new(Mutex::new(Vec::new()));
+    let evidence = Arc::new(Mutex::new(Vec::new()));
+    let steer = Steer::new("use_builtin").command("grep");
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: policy_requests.clone(),
+            decision: PolicyDecision::Deny {
+                code: ErrorCode::PolicyDenied,
+                reason: "opaque process denied".into(),
+                steer: Some(steer.clone()),
+            },
+        },
+        RecordingResolver {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            resolution: CapabilityResolution::Granted(CapabilityGrant {
+                command: "tool".into(),
+                executable: workspace.path().join("tool"),
+                sha256: "0".repeat(64),
+                environment: BTreeMap::new(),
+            }),
+        },
+        evidence,
+    );
+
+    let result = runtime
+        .execute(request("tool", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Denied);
+    let error = result.runtime_error.unwrap();
+    assert_eq!(error.code, ErrorCode::PolicyDenied);
+    assert_eq!(error.steer, Some(steer));
+    assert!(matches!(
+        &policy_requests.lock().unwrap()[0],
+        AuthorizationRequest::ExternalProcess { cwd, .. } if cwd == workspace.path()
+    ));
+}
+
+#[tokio::test]
+async fn local_host_persists_execution_evidence() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request("echo ready", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.evidence.len(), 1);
+    assert_eq!(result.evidence[0].kind, "command_finished");
+    let persisted = std::fs::read_to_string(state.path().join("evidence/events.jsonl")).unwrap();
+    let event: EvidenceEvent = serde_json::from_str(persisted.trim()).unwrap();
+    assert_eq!(event, result.evidence[0]);
+}
+
+#[tokio::test]
+async fn host_event_sink_observes_the_complete_execution_lifecycle() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let runtime = FlintRuntime::builder()
+        .policy_engine(Arc::new(RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        }))
+        .capability_resolver(Arc::new(RecordingResolver {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            resolution: CapabilityResolution::Unknown,
+        }))
+        .evidence_sink(Arc::new(RecordingEvidence(Arc::new(
+            Mutex::new(Vec::new()),
+        ))))
+        .event_sink(Arc::new(RecordingEvents(events.clone())))
+        .mutation_sink(Arc::new(NoopMutations))
+        .build()
+        .unwrap();
+
+    runtime
+        .execute(request("echo ready", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    let events = events.lock().unwrap();
+    assert!(matches!(events[0], RuntimeEvent::Started { .. }));
+    assert!(matches!(events[1], RuntimeEvent::Evidence(_)));
+    assert!(matches!(events[2], RuntimeEvent::Stdout { .. }));
+    assert!(matches!(events[3], RuntimeEvent::Stderr { .. }));
+    assert!(matches!(events[4], RuntimeEvent::Finished { .. }));
+}
+
+#[tokio::test]
+async fn identical_requests_receive_distinct_execution_ids() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let first = host
+        .runtime()
+        .execute(request("true", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    let second = host
+        .runtime()
+        .execute(request("true", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_ne!(first.execution_id, second.execution_id);
+    for id in [first.execution_id, second.execution_id] {
+        assert_eq!(id.len(), 38);
+        assert!(id.starts_with("flint-"));
+        assert!(id[6..]
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+    }
+}
+
+#[tokio::test]
+async fn local_capability_registry_runs_a_pinned_external_process() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let registry = serde_json::json!({
+        "schemaVersion": 1,
+        "commands": {
+            "tool": {
+                "executable": executable,
+                "sha256": file_sha256(&executable),
+                "environment": { "FLINT_EXTERNAL_PROBE": "1" }
+            }
+        }
+    });
+    std::fs::write(
+        state.path().join("capabilities-v1.json"),
+        serde_json::to_vec(&registry).unwrap(),
+    )
+    .unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "tool external_process_probe_child --exact --nocapture",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert!(String::from_utf8_lossy(&result.stdout.retained).contains("FLINT_EXTERNAL_PROCESS_OK"));
+}
+
+#[tokio::test]
+async fn granted_external_process_runs_with_ordered_evidence() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let evidence = Arc::new(Mutex::new(Vec::new()));
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            resolution: CapabilityResolution::Granted(CapabilityGrant {
+                command: "tool".into(),
+                executable: executable.clone(),
+                sha256: file_sha256(&executable),
+                environment: BTreeMap::from([("FLINT_EXTERNAL_PROBE".into(), "1".into())]),
+            }),
+        },
+        evidence,
+    );
+
+    let result = runtime
+        .execute(request(
+            "tool external_process_probe_child --exact --nocapture",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert!(String::from_utf8_lossy(&result.stdout.retained).contains("FLINT_EXTERNAL_PROCESS_OK"));
+    assert_eq!(
+        result
+            .evidence
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        result
+            .evidence
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "capability_resolution",
+            "authorization_decision",
+            "command_finished"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn capability_digest_drift_fails_before_spawn() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            resolution: CapabilityResolution::Granted(CapabilityGrant {
+                command: "tool".into(),
+                executable,
+                sha256: "0".repeat(64),
+                environment: BTreeMap::from([("FLINT_EXTERNAL_PROBE".into(), "1".into())]),
+            }),
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+
+    let result = runtime
+        .execute(request(
+            "tool external_process_probe_child --exact --nocapture",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(
+        result.runtime_error.unwrap().code,
+        ErrorCode::CapabilityDrift
+    );
+}
+
+#[tokio::test]
+async fn external_output_limit_terminates_the_producer() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            resolution: CapabilityResolution::Granted(CapabilityGrant {
+                command: "tool".into(),
+                executable: executable.clone(),
+                sha256: file_sha256(&executable),
+                environment: BTreeMap::from([("FLINT_OUTPUT_PROBE".into(), "1".into())]),
+            }),
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let mut execution = request(
+        "tool external_process_output_flood_child --exact --nocapture",
+        workspace.path(),
+        state.path(),
+    );
+    execution.limits.combined_observed_bytes = 1024;
+
+    let result = runtime.execute(execution).await.unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert!(result.stdout.observed_bytes > 1024);
+    assert_eq!(
+        result.runtime_error.unwrap().code,
+        ErrorCode::OutputLimitExceeded
+    );
+}
+
+#[tokio::test]
+async fn cancellation_terminates_the_external_process_tree() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let ready = workspace.path().join("descendant-ready");
+    let escaped = workspace.path().join("descendant-escaped");
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            resolution: CapabilityResolution::Granted(CapabilityGrant {
+                command: "tool".into(),
+                executable: executable.clone(),
+                sha256: file_sha256(&executable),
+                environment: BTreeMap::from([(
+                    "FLINT_TREE_PROBE".into(),
+                    workspace.path().to_string_lossy().into_owned(),
+                )]),
+            }),
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let handle = runtime
+        .start(request(
+            "tool external_process_tree_parent --exact --nocapture",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+
+    for _ in 0..100 {
+        if ready.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        ready.exists(),
+        "process-tree probe did not start its descendant"
+    );
+    handle.cancel();
+    let result = handle.wait().await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Cancelled);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(
+        !escaped.exists(),
+        "descendant survived cancellation and escaped the Flint-owned process tree"
+    );
+}
+
+#[tokio::test]
+async fn timeout_terminates_the_external_process_tree() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let escaped = workspace.path().join("descendant-escaped");
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            resolution: CapabilityResolution::Granted(CapabilityGrant {
+                command: "tool".into(),
+                executable: executable.clone(),
+                sha256: file_sha256(&executable),
+                environment: BTreeMap::from([(
+                    "FLINT_TREE_PROBE".into(),
+                    workspace.path().to_string_lossy().into_owned(),
+                )]),
+            }),
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let mut execution = request(
+        "tool external_process_tree_parent --exact --nocapture",
+        workspace.path(),
+        state.path(),
+    );
+    execution.limits.timeout = std::time::Duration::from_millis(500);
+
+    let result = runtime.execute(execution).await.unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::TimedOut);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(
+        !escaped.exists(),
+        "descendant survived timeout and escaped the Flint-owned process tree"
+    );
+}
+
+#[test]
+fn external_process_probe_child() {
+    if std::env::var_os("FLINT_EXTERNAL_PROBE").is_some() {
+        println!("FLINT_EXTERNAL_PROCESS_OK");
+    }
+}
+
+#[test]
+fn external_process_output_flood_child() {
+    if std::env::var_os("FLINT_OUTPUT_PROBE").is_some() {
+        use std::io::Write;
+        let _ = std::io::stdout().write_all(&vec![b'x'; 1024 * 1024]);
+    }
+}
+
+#[test]
+#[allow(
+    clippy::zombie_processes,
+    reason = "the test parent must leave its descendant alive so the supervisor can terminate the tree"
+)]
+fn external_process_tree_parent() {
+    let Some(root) = std::env::var_os("FLINT_TREE_PROBE") else {
+        return;
+    };
+    let child = std::env::current_exe().unwrap();
+    let _descendant = std::process::Command::new(child)
+        .args(["external_process_tree_descendant", "--exact", "--nocapture"])
+        .spawn()
+        .unwrap();
+    std::fs::write(Path::new(&root).join("descendant-ready"), b"ready").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
+
+#[test]
+fn external_process_tree_descendant() {
+    let Some(root) = std::env::var_os("FLINT_TREE_PROBE") else {
+        return;
+    };
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    std::fs::write(Path::new(&root).join("descendant-escaped"), b"escaped").unwrap();
+}
+
+fn file_sha256(path: &Path) -> String {
+    let mut file = std::fs::File::open(path).unwrap();
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).unwrap();
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    format!("{:x}", hasher.finalize())
+}

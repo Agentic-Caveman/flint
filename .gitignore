@@ -2,4 +2,8 @@
 /.serena/
 /.planning-local/
 /docs/
+/metadata-offline.json
+/vendor-config.txt
+/the_cave/
+/vendor/
 *.rs.bk

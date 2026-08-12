@@ -1,0 +1,138 @@
+use flint_core::ErrorCode;
+use flint_runtime::{
+    ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions,
+};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+fn request(script: &str, cwd: &Path, state: &Path) -> ExecutionRequest {
+    ExecutionRequest {
+        script: script.into(),
+        cwd: cwd.into(),
+        state_root: state.into(),
+        environment: BTreeMap::new(),
+        limits: ExecutionLimits::default(),
+        correlation: BTreeMap::new(),
+    }
+}
+
+async fn open(workspace: &Path, state: &Path) -> LocalHost {
+    LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.into(),
+        state_root: state.into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap()
+}
+
+async fn run(host: &LocalHost, script: &str, workspace: &Path, state: &Path) -> Vec<u8> {
+    let result = host
+        .runtime()
+        .execute(request(script, workspace, state))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{script}");
+    assert_eq!(result.shell_exit_code, Some(0), "{script}");
+    result.stdout.retained
+}
+
+#[tokio::test]
+async fn builtin_options_and_pipeline_semantics_are_executable() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("a.txt"), "3\n1\n1\n2\n").unwrap();
+    std::fs::write(workspace.path().join("words.txt"), "Flint runtime\nflint agent\n").unwrap();
+    std::fs::write(workspace.path().join(".hidden"), "hidden").unwrap();
+    std::fs::create_dir(workspace.path().join("dir")).unwrap();
+    std::fs::write(workspace.path().join("dir/nested.txt"), "Flint nested\n").unwrap();
+    let host = open(workspace.path(), state.path()).await;
+
+    assert_eq!(
+        run(&host, "printf '%s %d %c %%\\n' Flint 7 rock", workspace.path(), state.path()).await,
+        b"Flint 7 r %\n"
+    );
+    assert_eq!(run(&host, "echo -n Flint", workspace.path(), state.path()).await, b"Flint");
+    assert_eq!(run(&host, "cat a.txt | head -n 2 | tail -c 2", workspace.path(), state.path()).await, b"1\n");
+    assert_eq!(run(&host, "cat a.txt | sort -n -r -u", workspace.path(), state.path()).await, b"3\n2\n1\n");
+    assert_eq!(run(&host, "cat a.txt | uniq -c", workspace.path(), state.path()).await, b"      1 3\n      2 1\n      1 2\n");
+    assert_eq!(run(&host, "cat words.txt | grep -n -i -F Flint", workspace.path(), state.path()).await, b"1:Flint runtime\n2:flint agent\n");
+    assert_eq!(run(&host, "grep -r -E 'Flint|agent' dir", workspace.path(), state.path()).await, b"Flint nested\n");
+    assert_eq!(run(&host, "grep -v runtime words.txt", workspace.path(), state.path()).await, b"flint agent\n");
+    assert_eq!(run(&host, "printf 'b\\0a\\0' | xargs -0 -n 1 echo", workspace.path(), state.path()).await, b"b\na\n");
+    assert_eq!(run(&host, "find . -name '*.txt' -type f -maxdepth 1", workspace.path(), state.path()).await, b"a.txt\nwords.txt\n");
+    assert_eq!(run(&host, "test 7 -ge 7 && test Flint != flint && true", workspace.path(), state.path()).await, b"");
+    assert!(String::from_utf8(run(&host, "sha256sum a.txt", workspace.path(), state.path()).await).unwrap().ends_with("  a.txt\n"));
+    assert_eq!(run(&host, "wc -l -w -c words.txt", workspace.path(), state.path()).await, b"2 4 26 words.txt\n");
+}
+
+#[tokio::test]
+async fn filesystem_options_cwd_isolation_redirection_and_null_are_executable() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = open(workspace.path(), state.path()).await;
+
+    run(&host, "mkdir -p one/two; touch one/two/file; cp -r one copy; mv copy moved", workspace.path(), state.path()).await;
+    assert!(workspace.path().join("moved/two/file").is_file());
+    run(&host, "echo Flint > value.txt; echo runtime >> value.txt; cat /dev/null; rm -rf moved; rm -f absent", workspace.path(), state.path()).await;
+    assert_eq!(std::fs::read(workspace.path().join("value.txt")).unwrap(), b"Flint\nruntime\n");
+    assert!(!workspace.path().join("moved").exists());
+
+    let output = run(&host, "mkdir child; cd child | pwd; pwd", workspace.path(), state.path()).await;
+    let root = format!("{}\n{}\n", workspace.path().display(), workspace.path().display());
+    assert_eq!(output, root.as_bytes());
+
+    let listing = run(&host, "ls -a1", workspace.path(), state.path()).await;
+    let listing = String::from_utf8(listing).unwrap();
+    assert!(listing.contains("value.txt\n"));
+}
+
+#[tokio::test]
+async fn every_unlisted_option_is_typed_before_command_execution() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = open(workspace.path(), state.path()).await;
+    let cases = [
+        "printf %q value",
+        "pwd --bad",
+        "cd --bad",
+        "true --bad",
+        "false --bad",
+        "echo --bad",
+        "cat --bad",
+        "head --bad",
+        "tail --bad",
+        "wc --bad",
+        "sort --bad",
+        "uniq --bad",
+        "grep --bad pattern",
+        "ls --bad",
+        "mkdir --bad",
+        "rm --bad",
+        "cp --bad",
+        "mv --bad",
+        "touch --bad",
+        "find --bad",
+        "xargs --bad echo",
+        "test --bad",
+        "sha256sum --bad",
+        "fetch --bad",
+        "tar --bad archive",
+        "zip --bad path",
+        "unzip --bad",
+    ];
+
+    for script in cases {
+        let result = host
+            .runtime()
+            .execute(request(script, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Failed, "{script}");
+        assert_eq!(
+            result.runtime_error.unwrap().code,
+            ErrorCode::UnsupportedOption,
+            "{script}"
+        );
+    }
+}

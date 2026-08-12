@@ -4,95 +4,97 @@
 
 **An agent-native command language and governed execution runtime.**
 
-It provides Bash-like command ergonomics without forwarding submitted scripts to Bash,
-PowerShell, `cmd.exe`, or another host shell. Flint parses commands itself, evaluates
-policy at typed effect boundaries, owns launched process trees, and produces structured
-evidence about what actually happened.
+Flint gives coding agents familiar, shell-like command ergonomics without handing their
+scripts to Bash, PowerShell, `cmd.exe`, or another ambient host shell.
 
-> **Project status:** The canonical product contract and standalone foundation plan are
-> complete. Runtime implementation has not started.
+> **Project status:** The standalone `foundation-1` milestone is implemented and tested on Windows and Linux. macOS Tier 1 verification is still required before a stable release.
+> Flint is still early software: there are no supported release artifacts yet, and it is not ready for production use.
 
-## Canonical source of truth
+## What is Flint?
 
-[FLINT_STANDALONE.md](./FLINT_STANDALONE.md) is the canonical specification,
-architecture, public contract, and foundation implementation plan.
+Flint is a command language and runtime designed for software agents. It parses scripts,
+expands values, runs first-party builtins, resolves external tools through explicit
+capabilities, asks policy for authority at typed effect boundaries, owns launched process
+trees, and records structured evidence about execution.
 
-The canonical document contains:
+It can run as a standalone CLI or be embedded behind public Rust host interfaces. Flint
+itself has no dependency on a particular agent framework or embedding product.
 
-- the complete standalone product contract;
-- supported-platform and language-profile requirements;
-- runtime, policy, capability, process, filesystem, network, and evidence contracts;
-- the exact `foundation-1` API and dependency choices;
-- Tasks F1–F8 with test commands and completion gates;
-- the end-state roadmap beyond the foundation milestone.
+## What problem does it solve?
 
-When this README, an implementation note, historical behavior, or source code conflicts
-with the canonical document, `FLINT_STANDALONE.md` wins.
+Traditional shells combine syntax, ambient executable discovery, process launching,
+filesystem access, and user authority behind a string. That makes an agent command hard
+to inspect, govern, reproduce, and explain.
+
+Flint separates those responsibilities. A submitted command becomes a deterministic
+execution plan whose capabilities and concrete effects are checked before use.
+
+## What does using it look like?
+
+Flint intentionally starts with familiar syntax:
+
+```text
+find src -name '*.rs' | xargs grep -n TODO
+```
+
+The standalone CLI separates validation from execution:
+
+```text
+flint check "echo ready && printf '%s\n' Flint"
+flint run "grep -n TODO src/main.rs | head -n 5" --cwd .
+```
+
+External commands never fall through to `PATH`. A host or local capability registry must
+identify and SHA-256-pin an executable before policy can authorize it.
+
+## Why is it different from Bash or PowerShell?
+
+Flint does not wrap or sanitize another shell. It owns its lexer, parser, expansion,
+builtins, filesystem and network brokers, capability resolution, process supervision,
+errors, mutation events, and evidence model.
+
+That provides one explicit execution contract across platforms and embedding hosts,
+instead of changing behavior with the installed shell, profile, aliases, or `PATH`.
 
 ## Core guarantees
 
-- **No ambient shell:** Flint never forwards a submitted script to a host shell.
-- **No ambient `PATH`:** External commands require explicit, digest-pinned capabilities.
-- **Parse before effects:** Complete parsing and static validation precede execution.
-- **Dynamic re-gating:** Expanded paths, commands, URLs, and redirections are authorized
-  at their operation boundaries.
-- **Process ownership:** Flint owns launched process trees and cleans up descendants after
-  cancellation or timeout.
-- **Bounded execution:** Time, output, process count, network bodies, archive expansion,
-  queues, and scans have explicit limits.
-- **Structured denials:** Policy and capability failures use stable codes with recovery
-  steering where a sanctioned next step exists.
-- **Honest evidence:** Flint distinguishes completed command failures from runtime failures
-  and never claims assurance it cannot prove.
-- **Host independence:** Embedding applications depend on public Flint APIs; Flint does
-  not depend on an embedding product.
+- Submitted scripts are never forwarded to an ambient shell.
+- Unknown commands never fall through to inherited `PATH`.
+- Scripts are parsed and statically checked before runtime effects begin.
+- Filesystem paths and redirected targets are authorized after expansion and rechecked at use.
+- External executables require explicit, digest-pinned capability grants.
+- Windows Job Objects and Unix process groups own launched descendant trees.
+- Output, time, process count, network bodies, and archive expansion are bounded.
+- Denials and failures return stable codes, structured steering, and ordered evidence.
+- The workspace builds and tests after relocation without another repository or product.
 
-## Foundation milestone
+## What currently works?
 
-The first implementation milestone builds:
+The foundation includes deterministic parsing and expansion; pipelines, redirections,
+globs, `&&` / `||`, and the documented builtin set; brokered filesystem mutations;
+loopback-governed HTTP fetch; validated ZIP, TAR, and gzip-TAR operations; explicit
+external capabilities; cross-platform process-tree cancellation; JSON results; and
+`flint check`, `flint run`, and `flint version`.
 
-- `flint-core`: deterministic parsing, ASTs, errors, steering, and expansion;
-- `flint-runtime`: governed effects, builtins, capabilities, process ownership, networking,
-  archives, evidence, and a concrete standalone local host;
-- `flint-cli`: `flint check`, `flint run`, and `flint version`;
-- `flint-testkit`: deterministic fixtures and independence, lifecycle, and relocation gates.
+Later language profiles, installers, signed release artifacts, stable packaging, secrets,
+approval suspension, JSON-RPC/MCP adapters, and Symbol Intelligence are not implemented.
 
-The foundation intentionally defers the full agent-shell profile, named sessions,
-cross-process protocols, language clients, MCP, installers, signing, and Symbol
-Intelligence. Those remain defined by the canonical end-state contract.
+## Can I install or try it?
 
-## Implementation order
+There are no supported binaries or installers yet. Developers can build the current
+foundation with Rust 1.85 or newer:
 
-The foundation plan is organized into eight reviewable tasks:
+```text
+git clone https://github.com/Agentic-Caveman/flint.git
+cd flint
+cargo test --workspace
+cargo run -p flint-cli -- version
+cargo run -p flint-cli -- run "echo hello" --cwd .
+```
 
-1. Workspace, errors, AST, lexer, and parser
-2. Deterministic expansion
-3. Runtime contracts, filesystem broker, and concrete local host
-4. Builtins, pipelines, redirections, and search
-5. Capability registry and owned external processes
-6. Governed network and safe archives
-7. Standalone CLI
-8. Independence, relocation, and foundation acceptance
+## Specification and contributing
 
-Start with [Part III of the canonical plan](./FLINT_STANDALONE.md#part-iii--foundation-implementation-plan)
-and execute the tasks in order.
-
-## Repository principles
-
-- Public builds, tests, and documentation must stand alone.
-- Private extraction notes are optional implementation aids, never dependencies.
-- New behavior is added to the canonical contract before implementation.
-- Production crates never depend on the testkit.
-- Repository relocation is an executable release gate.
-- Unsupported behavior fails explicitly instead of approximating compatibility.
-
-## Current repository contents
-
-At this stage the repository intentionally contains only:
-
-- this landing page;
-- the canonical standalone document;
-- repository ignore rules.
-
-Implementation commits will add the Rust workspace task by task after the foundation plan
-is accepted for execution.
+[FLINT_STANDALONE.md](./FLINT_STANDALONE.md) is the canonical product contract,
+architecture, security model, public API definition, and foundation plan. Contributors
+should treat it as the source of truth and preserve the executable independence,
+relocation, and cross-platform contract tests in this repository.
