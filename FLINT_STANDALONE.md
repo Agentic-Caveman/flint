@@ -2224,6 +2224,31 @@ of it:
   command at all. Counting either kind as a command reports reserved words as
   programs.
 
+Frequency selects which constructs are sampled. It must not select which
+builtins are graded. Every implemented builtin carries at least one oracle case,
+because what makes a builtin worth grading is that it ships, not that it is
+popular. Selecting the graded set by observed frequency left 43 of 69 builtins in
+the prior implementation with no case at all — including `cd`, `ls`, and `pwd`,
+which were among the most-used commands in the corpus, and the entire Windows
+alias, archive, and checksum surface.
+
+That gap is not theoretical. Adding coverage cases immediately showed `basename`
+discarding its `SUFFIX` operand: `basename a/b/three.txt .txt` answered
+`three.txt`, performing something other than what it was asked and reporting
+success. It is the same defect class as a silently dropped flag, it had shipped,
+and no fixture could see it.
+
+Where GNU bash cannot arbitrate a builtin, the case is a divergence contract with
+an embedded expectation, and that expectation is derived from a specification —
+the POSIX command an alias stands for, or a known-answer digest — never from
+observing the implementation under test. A contract written by running the
+implementation records current behavior as correct and tests nothing.
+
+A builtin may be exempt only for a stated reason, recorded with the exemption.
+Legitimate reasons are that the operation reaches the network, inspects processes,
+reads the clock, reports filesystem capacity, or returns metadata whose format
+diverges by platform. "No case has been written yet" is not one.
+
 ### 26.5 Corpus-derived decisions
 
 The corpus governs:
