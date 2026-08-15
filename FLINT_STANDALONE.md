@@ -2196,6 +2196,34 @@ Every trace is tagged by:
 - steer effectiveness;
 - non-Flint command dialect (for example PowerShell-shaped or `cmd`-shaped attempts), so scoped-out demand is measured rather than invisible.
 
+The command inventory counts every command in a trace, not the command that
+happens to lead it. Each side of a pipe, each side of `&&` and `||`, and each
+part separated by `;` contributes its own executable head. A trace of
+`printf x | rg x` is evidence for both `printf` and `rg`; `npm run build || exit 1`
+is evidence for both `npm` and `exit`.
+
+This is normative because the inventory is what decides which commands Flint is
+expected to implement, and a leading-command-only census is silently blind to
+most of the text-processing surface. The prior implementation counted the leading
+command alone. It therefore never recorded `exit`, which is why `exit` reached an
+operator as a request to resolve a nonexistent binary from `PATH`, and it
+under-counted `head`, `sort`, `xargs`, `cut`, `uniq`, and `awk` by counting them
+only on the rare occasions they came first. Fixing that census raised the counted
+population by more than half against unchanged inputs.
+
+Two failure modes belong to this rule and must be handled by any implementation
+of it:
+
+- `&` separates a list only outside a redirection. Splitting on `&` inside `2>&1`
+  yields a segment whose first word is `1`, which is a file descriptor and not a
+  command.
+- Shell reserved words lead a segment once a trace is fully segmented, and they
+  divide in two. `do`, `then`, `else`, `elif`, `if`, `while`, and `until` precede
+  a command and must be stepped past; `for`, `case`, `select`, `function`, `in`,
+  `fi`, `done`, and `esac` lead a header or close a block and contribute no
+  command at all. Counting either kind as a command reports reserved words as
+  programs.
+
 ### 26.5 Corpus-derived decisions
 
 The corpus governs:
