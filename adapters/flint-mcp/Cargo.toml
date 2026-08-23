@@ -1,0 +1,10 @@
+[package]
+name = "flint-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+flint-runtime = { path = "../../crates/flint-runtime" }
+flint-symbols = { path = "../../crates/flint-symbols" }

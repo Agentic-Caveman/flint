@@ -1,0 +1,10 @@
+[package]
+name = "flint-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+flint-runtime = { path = "../flint-runtime" }
+flint-symbols = { path = "../flint-symbols" }

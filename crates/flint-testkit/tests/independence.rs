@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,18 +28,78 @@ fn cargo_metadata_and_path_dependencies_are_workspace_local() {
         .canonicalize()
         .unwrap();
     assert_eq!(workspace_root, root);
-    for package in metadata["packages"].as_array().unwrap() {
+
+    let expected_packages = BTreeSet::from([
+        "flint-cli",
+        "flint-core",
+        "flint-mcp",
+        "flint-protocol",
+        "flint-runtime",
+        "flint-symbols",
+        "flint-testkit",
+    ]);
+    let packages = metadata["packages"].as_array().unwrap();
+    let actual_packages = packages
+        .iter()
+        .map(|package| package["name"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual_packages, expected_packages);
+
+    let expected_path_dependencies = BTreeMap::from([
+        ("flint-cli", BTreeSet::from(["flint-core", "flint-protocol", "flint-runtime", "flint-symbols"])),
+        ("flint-core", BTreeSet::new()),
+        ("flint-mcp", BTreeSet::from(["flint-runtime", "flint-symbols"])),
+        ("flint-protocol", BTreeSet::from(["flint-runtime", "flint-symbols"])),
+        ("flint-runtime", BTreeSet::from(["flint-core", "flint-symbols"])),
+        ("flint-symbols", BTreeSet::from(["flint-core"])),
+        ("flint-testkit", BTreeSet::from(["flint-core", "flint-runtime"])),
+    ]);
+
+    for package in packages {
         let manifest = PathBuf::from(package["manifest_path"].as_str().unwrap())
             .canonicalize()
             .unwrap();
         assert!(manifest.starts_with(&root), "outside manifest: {}", manifest.display());
+
+        let package_name = package["name"].as_str().unwrap();
+        let mut actual_path_dependencies = BTreeSet::new();
         for dependency in package["dependencies"].as_array().unwrap() {
             if let Some(path) = dependency["path"].as_str() {
                 let path = PathBuf::from(path).canonicalize().unwrap();
                 assert!(path.starts_with(&root), "outside dependency: {}", path.display());
+                actual_path_dependencies.insert(dependency["name"].as_str().unwrap());
+            }
+        }
+        assert_eq!(
+            actual_path_dependencies,
+            expected_path_dependencies[package_name],
+            "unexpected path dependency arrows for {package_name}"
+        );
+    }
+}
+
+#[test]
+fn flint_symbols_has_no_host_or_upper_layer_imports() {
+    let source = root().join("crates/flint-symbols/src");
+    let forbidden = [
+        "flint_runtime",
+        "flint_protocol",
+        "flint_cli",
+        "flint_mcp",
+        "tauri",
+        "code_dweller",
+        "codedweller",
+    ];
+    let mut violations = Vec::new();
+    for file in rust_files(&source) {
+        let text = fs::read_to_string(&file).unwrap_or_default().to_lowercase();
+        for needle in forbidden {
+            if text.contains(needle) {
+                violations.push(format!("{} imports or names {needle}", file.display()));
             }
         }
     }
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
 }
 
 #[test]
