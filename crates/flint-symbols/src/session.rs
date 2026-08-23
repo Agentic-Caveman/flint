@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::Semaphore;
+use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,7 +118,8 @@ impl RestartBudget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ServerCapability {
     DocumentSymbols,
     WorkspaceSymbols,
@@ -132,9 +134,31 @@ pub struct LanguageSessionConfig {
     pub language: LanguageKey,
     pub process: SymbolProcessSpec,
     pub initialization_options: Value,
+    pub server_configuration: Value,
+    pub workspace_folders: Value,
     pub required_capabilities: Vec<ServerCapability>,
     pub optional_capabilities: Vec<ServerCapability>,
+    pub expected_notifications: Vec<ExpectedNotification>,
+    pub initial_gaps: Vec<String>,
     pub operation_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedNotification {
+    pub method: String,
+    pub json_pointer: String,
+    pub expected: Value,
+    pub required: bool,
+}
+
+impl ExpectedNotification {
+    pub fn matches(&self, method: &str, params: &Value) -> bool {
+        method == self.method
+            && params
+                .pointer(&self.json_pointer)
+                .is_some_and(|value| value == &self.expected)
+    }
 }
 
 #[derive(Clone)]
@@ -264,7 +288,17 @@ impl LanguageSession {
             control,
         } = spawned;
         let stderr_task = tokio::spawn(read_stderr_ring(stderr));
-        let client = LspClient::start(stdout, stdin, ClientHooks::default());
+        let (notification_tx, mut notification_rx) = mpsc::channel::<(String, Value)>(32);
+        let configuration = config.server_configuration.clone();
+        let workspace_folders = config.workspace_folders.clone();
+        let hooks = ClientHooks::new(
+            Arc::new(move || configuration.clone()),
+            Arc::new(move || workspace_folders.clone()),
+        )
+        .with_notification_handler(Arc::new(move |method, params| {
+            let _ = notification_tx.try_send((method.to_string(), params.clone()));
+        }));
+        let client = LspClient::start(stdout, stdin, hooks);
         let mut session = Self {
             config,
             services,
@@ -328,17 +362,41 @@ impl LanguageSession {
             Some("utf-8") => PositionEncoding::Utf8,
             _ => PositionEncoding::Utf16,
         };
-        let gaps: Vec<String> = session
-            .config
+        let mut gaps: Vec<String> = session.config.initial_gaps.clone();
+        gaps.extend(session.config
             .optional_capabilities
             .iter()
             .copied()
             .filter(|capability| !has_capability(capabilities, *capability))
             .map(|capability| format!("missing_optional_{capability:?}").to_ascii_lowercase())
-            .collect();
+            .collect::<Vec<_>>());
         if let Err(error) = session.client().notify("initialized", json!({})).await {
             return Err(session.initialization_failure(error).await);
         }
+        for expectation in session.config.expected_notifications.clone() {
+            let matched = tokio::time::timeout(session.timeouts.initialize, async {
+                while let Some((method, params)) = notification_rx.recv().await {
+                    if method == expectation.method {
+                        return expectation.matches(&method, &params);
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            if !matched && expectation.required {
+                let error = SymbolError::new(
+                    SymbolErrorCode::ServerInitializationFailed,
+                    format!("required server notification failed identity check: {}", expectation.method),
+                );
+                return Err(session.initialization_failure(error).await);
+            }
+            if !matched {
+                gaps.push(format!("notification_unverified_{}", expectation.method));
+            }
+        }
+        gaps.sort();
+        gaps.dedup();
         session.transition(LanguageSessionState::Indexing, "initialized accepted").await?;
         let ready_state = if gaps.is_empty() {
             LanguageSessionState::Ready

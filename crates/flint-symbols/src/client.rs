@@ -112,10 +112,13 @@ impl Shared {
 }
 
 /// Fixed adapter-owned answers to allowlisted server-to-client requests.
+type NotificationHandler = Arc<dyn Fn(&str, &Value) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ClientHooks {
     configuration: Arc<dyn Fn() -> Value + Send + Sync>,
     workspace_folders: Arc<dyn Fn() -> Value + Send + Sync>,
+    notification: NotificationHandler,
 }
 
 impl Default for ClientHooks {
@@ -123,6 +126,7 @@ impl Default for ClientHooks {
         Self {
             configuration: Arc::new(|| json!([])),
             workspace_folders: Arc::new(|| json!([])),
+            notification: Arc::new(|_, _| {}),
         }
     }
 }
@@ -135,7 +139,16 @@ impl ClientHooks {
         Self {
             configuration,
             workspace_folders,
+            notification: Arc::new(|_, _| {}),
         }
+    }
+
+    pub fn with_notification_handler(
+        mut self,
+        notification: NotificationHandler,
+    ) -> Self {
+        self.notification = notification;
+        self
     }
 }
 
@@ -491,6 +504,7 @@ where
     }
 
     // Notification from the server: bounded bookkeeping only.
+    (hooks.notification)(method, object.get("params").unwrap_or(&Value::Null));
     if method == "$/progress" {
         let mut shared = shared.lock().await;
         shared.progress_tokens = shared.progress_tokens.min(crate::limits::MAX_PROGRESS_TOKENS);

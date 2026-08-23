@@ -5,12 +5,15 @@ use flint_core::{
 };
 use flint_symbols::{
     decode_document, lsp_to_source_position, source_to_lsp_position, LanguageSessionState,
-    LanguageKey, LanguageSession, LanguageSessionConfig, OperationKind, PositionEncoding,
+    ExpectedNotification, LanguageKey, LanguageSession, LanguageSessionConfig, OperationKind, PositionEncoding,
     RestartBudget, ServerCapability, SessionServices, SessionStateMachine, SessionTimeouts,
     SpawnedSymbolProcess, SymbolCancellation, SymbolError, SymbolErrorCode,
     SymbolEvidenceSink, SymbolEventSink, SymbolOperationEvidence, SymbolProcessControl,
     SymbolProcessSpec, SymbolProcessSupervisor, SymbolRuntimeEvent, SymbolWorkspaceReader,
     VersionedFile,
+};
+use flint_symbols::adapters::{
+    adapter_for, AdapterInputs, ResolvedChildCapability, ResolvedComponent,
 };
 use lsp_types::Position;
 use serde_json::{json, Value};
@@ -95,6 +98,149 @@ fn utf8_and_utf16_positions_convert_through_exact_text() {
     let split_scalar = lsp_to_source_position(text, Position::new(0, 2), PositionEncoding::Utf16)
         .unwrap_err();
     assert_eq!(split_scalar.code, SymbolErrorCode::PositionInvalid);
+}
+
+fn adapter_inputs() -> AdapterInputs {
+    let root = std::env::temp_dir().join("flint-managed-adapter-fixture");
+    let target = "windows-x86_64".to_string();
+    let mut components = BTreeMap::new();
+    for (id, version, entrypoint) in [
+        ("node-runtime", "v24.19.0", "node.exe"),
+        ("typescript-language-server", "5.3.0", "package/lib/cli.mjs"),
+        ("typescript", "5.9.3", "package/lib/tsserver.js"),
+        ("pyright", "1.1.411", "package/langserver.index.js"),
+        ("rust-analyzer", "2026-08-10.1", "rust-analyzer.exe"),
+        ("gopls", "v0.23.0", "gopls.exe"),
+    ] {
+        let component_root = root.join(id);
+        components.insert(
+            id.to_string(),
+            ResolvedComponent {
+                component_id: id.into(),
+                version: version.into(),
+                target: target.clone(),
+                root: component_root.clone(),
+                entrypoint: component_root.join(entrypoint),
+                entrypoint_sha256: "a".repeat(64),
+            },
+        );
+    }
+    let shim_root = root.join("shims");
+    let child_capabilities = BTreeMap::from([
+        (
+            "cargo".into(),
+            ResolvedChildCapability {
+                capability_id: "cargo".into(),
+                version: "1.97.1".into(),
+                executable: shim_root.join("cargo.exe"),
+                executable_sha256: "b".repeat(64),
+            },
+        ),
+        (
+            "rustc".into(),
+            ResolvedChildCapability {
+                capability_id: "rustc".into(),
+                version: "1.97.1".into(),
+                executable: shim_root.join("rustc.exe"),
+                executable_sha256: "c".repeat(64),
+            },
+        ),
+        (
+            "go".into(),
+            ResolvedChildCapability {
+                capability_id: "go".into(),
+                version: "1.26.5".into(),
+                executable: shim_root.join("go.exe"),
+                executable_sha256: "d".repeat(64),
+            },
+        ),
+    ]);
+    AdapterInputs {
+        project_root: root.join("project"),
+        target,
+        components,
+        child_capabilities,
+    }
+}
+
+#[test]
+fn adapter_typescript_and_python_use_only_managed_node_and_scripts() {
+    let inputs = adapter_inputs();
+    let typescript = adapter_for(LanguageKey::TypeScript, &inputs).unwrap();
+    assert_eq!(typescript.process.executable, inputs.components["node-runtime"].entrypoint);
+    assert_eq!(typescript.process.args[1], "--stdio");
+    assert_eq!(
+        typescript.initialization_options["tsserver"]["path"],
+        inputs.components["typescript"].entrypoint.to_string_lossy().as_ref()
+    );
+    assert_eq!(typescript.expected_notifications[0].method, "$/typescriptVersion");
+    assert_eq!(typescript.expected_notifications[0].expected, json!("5.9.3"));
+    assert!(typescript.expected_notifications[0].matches(
+        "$/typescriptVersion",
+        &json!({"version": "5.9.3", "source": "user-setting"})
+    ));
+    assert!(!typescript.expected_notifications[0].matches(
+        "$/typescriptVersion",
+        &json!({"version": "workspace"})
+    ));
+
+    let python = adapter_for(LanguageKey::Python, &inputs).unwrap();
+    assert_eq!(python.process.executable, inputs.components["node-runtime"].entrypoint);
+    assert_eq!(python.process.args[0], inputs.components["pyright"].entrypoint.to_string_lossy());
+    assert!(python.gaps.iter().any(|gap| gap == "project_toolchain_missing"));
+}
+
+#[test]
+fn adapter_rust_and_go_use_verified_direct_servers_and_controlled_child_path() {
+    let inputs = adapter_inputs();
+    let rust = adapter_for(LanguageKey::Rust, &inputs).unwrap();
+    assert_eq!(rust.process.executable, inputs.components["rust-analyzer"].entrypoint);
+    assert_eq!(rust.process.environment["PATH"], inputs.child_capabilities["cargo"].executable.parent().unwrap().to_string_lossy());
+    assert_eq!(rust.initialization_options["cargo"]["buildScripts"]["enable"], false);
+    assert_eq!(rust.initialization_options["procMacro"]["enable"], false);
+    assert!(rust.gaps.iter().any(|gap| gap == "macro_expansion_unavailable"));
+
+    let go = adapter_for(LanguageKey::Go, &inputs).unwrap();
+    assert_eq!(go.process.executable, inputs.components["gopls"].entrypoint);
+    assert_eq!(go.process.environment["GOTOOLCHAIN"], "local");
+    assert_eq!(go.process.environment["GOOS"], "windows");
+    assert_eq!(go.process.environment["GOARCH"], "amd64");
+    assert_eq!(go.process.environment["PATH"], inputs.child_capabilities["go"].executable.parent().unwrap().to_string_lossy());
+    assert!(go.gaps.iter().any(|gap| gap == "build_configuration_specific"));
+}
+
+#[test]
+fn adapter_rejects_wrong_versions_targets_digests_and_relative_paths() {
+    let mut inputs = adapter_inputs();
+    inputs.components.get_mut("gopls").unwrap().version = "latest".into();
+    assert_eq!(adapter_for(LanguageKey::Go, &inputs).unwrap_err().code, SymbolErrorCode::ComponentDrift);
+
+    let mut inputs = adapter_inputs();
+    inputs.components.get_mut("node-runtime").unwrap().entrypoint_sha256 = "BAD".into();
+    assert_eq!(adapter_for(LanguageKey::TypeScript, &inputs).unwrap_err().code, SymbolErrorCode::ComponentDrift);
+
+    let mut inputs = adapter_inputs();
+    inputs.components.get_mut("pyright").unwrap().entrypoint = PathBuf::from("pyright.js");
+    assert_eq!(adapter_for(LanguageKey::Python, &inputs).unwrap_err().code, SymbolErrorCode::ComponentDrift);
+}
+
+#[test]
+fn adapter_ignores_plausible_project_and_global_executables() {
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("project");
+    let project_bin = project.join("node_modules/.bin");
+    std::fs::create_dir_all(&project_bin).unwrap();
+    std::fs::write(project_bin.join("typescript-language-server.cmd"), b"ambient").unwrap();
+    std::fs::write(project.join("gopls.exe"), b"ambient").unwrap();
+
+    let mut inputs = adapter_inputs();
+    inputs.project_root = project;
+    let typescript = adapter_for(LanguageKey::TypeScript, &inputs).unwrap();
+    let go = adapter_for(LanguageKey::Go, &inputs).unwrap();
+    assert_eq!(typescript.process.executable, inputs.components["node-runtime"].entrypoint);
+    assert_eq!(go.process.executable, inputs.components["gopls"].entrypoint);
+    assert!(!typescript.process.executable.starts_with(&inputs.project_root));
+    assert!(!go.process.executable.starts_with(&inputs.project_root));
 }
 
 #[derive(Default)]
@@ -222,6 +368,18 @@ async fn initialized_session_is_degraded_honestly_and_synchronizes_open_document
                     .await
                     .unwrap();
                 }
+                "initialized" => {
+                    flint_symbols::framing::write_message(
+                        &mut write,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "$/typescriptVersion",
+                            "params": {"version": "5.9.3", "source": "user-setting"}
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                }
                 "fixture/ping" => {
                     flint_symbols::framing::write_message(
                         &mut write,
@@ -266,8 +424,17 @@ async fn initialized_session_is_degraded_honestly_and_synchronizes_open_document
                 environment: BTreeMap::new(),
             },
             initialization_options: json!({}),
+            server_configuration: json!([]),
+            workspace_folders: json!([]),
             required_capabilities: vec![ServerCapability::DocumentSymbols],
             optional_capabilities: vec![ServerCapability::WorkspaceSymbols],
+            expected_notifications: vec![ExpectedNotification {
+                method: "$/typescriptVersion".into(),
+                json_pointer: "/version".into(),
+                expected: json!("5.9.3"),
+                required: true,
+            }],
+            initial_gaps: Vec::new(),
             operation_id: "start-1".into(),
         },
         services,

@@ -80,6 +80,8 @@ async fn start_fixture(
                 environment: BTreeMap::new(),
             },
             initialization_options: json!({}),
+            server_configuration: json!([]),
+            workspace_folders: json!([]),
             required_capabilities: vec![
                 ServerCapability::DocumentSymbols,
                 ServerCapability::References,
@@ -87,6 +89,8 @@ async fn start_fixture(
                 ServerCapability::PrepareRename,
             ],
             optional_capabilities: vec![ServerCapability::WorkspaceSymbols],
+            expected_notifications: Vec::new(),
+            initial_gaps: Vec::new(),
             operation_id: "runtime-start".into(),
         },
         services,

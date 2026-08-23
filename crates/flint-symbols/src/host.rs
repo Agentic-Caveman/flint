@@ -8,6 +8,7 @@ use crate::document::VersionedFile;
 use crate::evidence::{SymbolOperationEvidence, SymbolRuntimeEvent};
 use async_trait::async_trait;
 use flint_core::WorkspaceMutationEventV2;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,7 +34,7 @@ pub trait SymbolCapabilityResolver: Send + Sync {
     async fn capabilities(&self, language: crate::types::LanguageKey) -> Result<Vec<String>, SymbolError>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolProcessSpec {
     pub executable: PathBuf,
     pub args: Vec<String>,

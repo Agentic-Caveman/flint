@@ -1,6 +1,7 @@
 //! Host-neutral semantic symbol intelligence for Flint.
 
 pub mod catalog;
+pub mod adapters;
 pub mod client;
 pub mod config;
 pub mod detection;
@@ -48,7 +49,7 @@ pub use host::{
 };
 pub use name_path::{disambiguate_overloads, NameMatchMode, NamePath, OverloadCandidate};
 pub use session::{
-    LanguageSession, LanguageSessionConfig, LanguageSessionState, RestartBudget,
+    ExpectedNotification, LanguageSession, LanguageSessionConfig, LanguageSessionState, RestartBudget,
     ServerCapability, SessionServices, SessionStateMachine, SessionTimeouts,
 };
 pub use types::{
