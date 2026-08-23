@@ -7,7 +7,8 @@ use flint_symbols::{
     ServerCapability, SessionServices, SessionTimeouts, SpawnedSymbolProcess,
     SymbolCancellation, SymbolError, SymbolErrorCode, SymbolEvidenceSink, SymbolEventSink,
     SymbolOperationEvidence, SymbolProcessSpec, SymbolProcessSupervisor, SymbolRuntimeEvent,
-    SymbolWorkspaceReader, VersionedFile,
+    SymbolWorkspaceReader, SymbolToolEngine, VersionedFile, OverviewRequest, OverviewQuery,
+    BatchStatus,
 };
 use flint_testkit::fixture_lsp;
 use serde_json::json;
@@ -15,10 +16,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 #[derive(Default)]
 struct FixtureHost {
     process: RuntimeSymbolProcessSupervisor,
+    files: Mutex<BTreeMap<std::path::PathBuf, VersionedFile>>,
 }
 
 #[async_trait]
@@ -33,8 +36,13 @@ impl SymbolProcessSupervisor for FixtureHost {
 
 #[async_trait]
 impl SymbolWorkspaceReader for FixtureHost {
-    async fn read_versioned(&self, _path: &Path) -> Result<VersionedFile, SymbolError> {
-        Err(SymbolError::new(SymbolErrorCode::SourceUnreadable, "not used"))
+    async fn read_versioned(&self, path: &Path) -> Result<VersionedFile, SymbolError> {
+        self.files
+            .lock()
+            .await
+            .get(path)
+            .cloned()
+            .ok_or_else(|| SymbolError::new(SymbolErrorCode::SourceUnreadable, "fixture file missing"))
     }
 }
 
@@ -59,6 +67,10 @@ async fn start_fixture(
     let workspace = tempfile::tempdir().unwrap();
     let canonical = std::fs::canonicalize(workspace.path()).unwrap();
     let host = Arc::new(FixtureHost::default());
+    host.files.lock().await.insert(
+        std::path::PathBuf::from("src/main.rs"),
+        VersionedFile::from_bytes(b"fn fixture_main() {}\n".to_vec(), Some("v1".into())),
+    );
     let services = SessionServices {
         process: host.clone(),
         workspace: host.clone(),
@@ -91,6 +103,12 @@ async fn start_fixture(
             optional_capabilities: vec![ServerCapability::WorkspaceSymbols],
             expected_notifications: Vec::new(),
             initial_gaps: Vec::new(),
+            adapter_version: 1,
+            server_identity: flint_symbols::ServerIdentity {
+                component_id: "fixture-lsp".into(),
+                version: "1.0.0".into(),
+                entrypoint_sha256: "a".repeat(64),
+            },
             operation_id: "runtime-start".into(),
         },
         services,
@@ -171,4 +189,30 @@ async fn crash_replacement_increments_generation_and_serves_again() {
         json!("pong")
     );
     restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn read_tool_result_comes_through_the_fake_lsp_transport() {
+    let (_workspace, mut session) = start_fixture("normal", SessionTimeouts::test_defaults())
+        .await
+        .unwrap();
+    let mut tools = SymbolToolEngine::new();
+    let result = tools
+        .overview(
+            &mut session,
+            OverviewRequest {
+                queries: vec![OverviewQuery {
+                    path: std::path::PathBuf::from("src/main.rs"),
+                    depth: 0,
+                    kinds: None,
+                    limit: 100,
+                    cursor: None,
+                }],
+            },
+            SymbolCancellation::new(),
+        )
+        .await;
+    assert_eq!(result.status, BatchStatus::Success);
+    assert_eq!(result.results[0].items[0].name, "fixture_main");
+    session.shutdown().await.unwrap();
 }

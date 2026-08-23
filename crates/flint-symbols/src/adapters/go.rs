@@ -1,4 +1,4 @@
-use super::{base_profile, child, component, controlled_path, requirements, AdapterInputs, AdapterProfile};
+use super::{base_profile, child, component, controlled_path, requirements, server_identity, AdapterInputs, AdapterProfile};
 use crate::LanguageKey;
 use serde_json::json;
 
@@ -8,6 +8,7 @@ pub(super) fn profile(inputs: &AdapterInputs) -> Result<AdapterProfile, crate::S
     let mut profile = base_profile(LanguageKey::Go, inputs);
     profile.components = requirements(&[("gopls", "v0.23.0")]);
     profile.process.executable = server.entrypoint.clone();
+    profile.server = server_identity(server);
     profile.process.environment.insert("GOTOOLCHAIN".into(), "local".into());
     profile.process.environment.insert("GOTELEMETRY".into(), "off".into());
     profile.process.environment.insert("GOPROXY".into(), "off".into());

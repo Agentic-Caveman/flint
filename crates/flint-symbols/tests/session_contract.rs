@@ -435,6 +435,12 @@ async fn initialized_session_is_degraded_honestly_and_synchronizes_open_document
                 required: true,
             }],
             initial_gaps: Vec::new(),
+            adapter_version: 1,
+            server_identity: flint_symbols::ServerIdentity {
+                component_id: "fixture-lsp".into(),
+                version: "1.0.0".into(),
+                entrypoint_sha256: "a".repeat(64),
+            },
             operation_id: "start-1".into(),
         },
         services,

@@ -13,7 +13,9 @@ pub mod host;
 pub mod install;
 pub mod limits;
 pub mod manifest;
+mod normalize;
 pub mod session;
+pub mod tools;
 mod name_path;
 mod types;
 
@@ -51,6 +53,10 @@ pub use name_path::{disambiguate_overloads, NameMatchMode, NamePath, OverloadCan
 pub use session::{
     ExpectedNotification, LanguageSession, LanguageSessionConfig, LanguageSessionState, RestartBudget,
     ServerCapability, SessionServices, SessionStateMachine, SessionTimeouts,
+};
+pub use tools::{
+    BatchResult, BatchStatus, ReadQueryResult, ReferenceLocation, SemanticContext,
+    SemanticDocumentResponse, ServerIdentity, SymbolSemanticBackend, SymbolToolEngine,
 };
 pub use types::{
     CacheMetadata, CacheState, Completeness, FindReferencesQuery, FindReferencesRequest,

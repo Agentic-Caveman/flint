@@ -1,4 +1,4 @@
-use super::{base_profile, component, requirements, AdapterInputs, AdapterProfile};
+use super::{base_profile, component, requirements, server_identity, AdapterInputs, AdapterProfile};
 use crate::{ExpectedNotification, LanguageKey};
 use serde_json::json;
 
@@ -13,6 +13,7 @@ pub(super) fn profile(inputs: &AdapterInputs) -> Result<AdapterProfile, crate::S
         ("typescript", "5.9.3"),
     ]);
     profile.process.executable = node.entrypoint.clone();
+    profile.server = server_identity(server);
     profile.process.args = vec![server.entrypoint.to_string_lossy().into_owned(), "--stdio".into()];
     profile.initialization_options = json!({
         "tsserver": {"path": typescript.entrypoint, "logVerbosity": "off"},

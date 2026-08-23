@@ -1,4 +1,4 @@
-use super::{base_profile, child, component, controlled_path, requirements, AdapterInputs, AdapterProfile};
+use super::{base_profile, child, component, controlled_path, requirements, server_identity, AdapterInputs, AdapterProfile};
 use crate::LanguageKey;
 use serde_json::json;
 
@@ -9,6 +9,7 @@ pub(super) fn profile(inputs: &AdapterInputs) -> Result<AdapterProfile, crate::S
     let mut profile = base_profile(LanguageKey::Rust, inputs);
     profile.components = requirements(&[("rust-analyzer", "2026-08-10.1")]);
     profile.process.executable = server.entrypoint.clone();
+    profile.server = server_identity(server);
     profile.initialization_options = json!({
         "cargo": {"buildScripts": {"enable": false}},
         "procMacro": {"enable": false},

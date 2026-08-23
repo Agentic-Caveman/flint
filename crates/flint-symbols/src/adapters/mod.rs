@@ -9,6 +9,7 @@ use crate::{
     ExpectedNotification, LanguageKey, LanguageSessionConfig, ServerCapability, SymbolError,
     SymbolErrorCode, SymbolProcessSpec,
 };
+use crate::tools::ServerIdentity;
 use flint_core::CanonicalProjectIdentity;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,6 +78,7 @@ pub struct AdapterProfile {
     pub language: LanguageKey,
     pub components: Vec<ComponentRequirement>,
     pub process: SymbolProcessSpec,
+    pub server: ServerIdentity,
     pub initialization_options: Value,
     pub server_configuration: Value,
     pub workspace_folders: Value,
@@ -108,6 +110,8 @@ impl AdapterProfile {
             optional_capabilities: self.optional_capabilities,
             expected_notifications: self.expected_notifications,
             initial_gaps: self.gaps,
+            adapter_version: self.adapter_version,
+            server_identity: self.server,
             operation_id: operation_id.into(),
         }
     }
@@ -200,6 +204,14 @@ fn requirements(items: &[(&str, &str)]) -> Vec<ComponentRequirement> {
         .collect()
 }
 
+fn server_identity(component: &ResolvedComponent) -> ServerIdentity {
+    ServerIdentity {
+        component_id: component.component_id.clone(),
+        version: component.version.clone(),
+        entrypoint_sha256: component.entrypoint_sha256.clone(),
+    }
+}
+
 fn base_profile(language: LanguageKey, inputs: &AdapterInputs) -> AdapterProfile {
     AdapterProfile {
         adapter_version: ADAPTER_VERSION,
@@ -210,6 +222,11 @@ fn base_profile(language: LanguageKey, inputs: &AdapterInputs) -> AdapterProfile
             args: Vec::new(),
             working_directory: inputs.project_root.clone(),
             environment: BTreeMap::new(),
+        },
+        server: ServerIdentity {
+            component_id: String::new(),
+            version: String::new(),
+            entrypoint_sha256: String::new(),
         },
         initialization_options: Value::Null,
         server_configuration: Value::Array(Vec::new()),

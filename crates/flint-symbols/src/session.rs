@@ -12,6 +12,7 @@ use crate::limits::{
     STDERR_RING_BYTES,
 };
 use crate::{LanguageKey, SymbolError, SymbolErrorCode};
+use crate::tools::{SemanticContext, ServerIdentity};
 use flint_core::{CanonicalProjectIdentity, MutationKind, WorkspaceMutationEventV2};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -140,6 +141,8 @@ pub struct LanguageSessionConfig {
     pub optional_capabilities: Vec<ServerCapability>,
     pub expected_notifications: Vec<ExpectedNotification>,
     pub initial_gaps: Vec<String>,
+    pub adapter_version: u32,
+    pub server_identity: ServerIdentity,
     pub operation_id: String,
 }
 
@@ -465,6 +468,22 @@ impl LanguageSession {
         (active, accepted.saturating_sub(active))
     }
 
+    pub(crate) fn semantic_context(&self) -> SemanticContext {
+        SemanticContext {
+            project: self.config.project.clone(),
+            language: self.config.language,
+            generation: self.generation,
+            epoch: self.epoch,
+            adapter_version: self.config.adapter_version,
+            position_encoding: self.position_encoding,
+            server: self.config.server_identity.clone(),
+        }
+    }
+
+    pub(crate) async fn read_versioned_file(&self, path: &Path) -> Result<crate::VersionedFile, SymbolError> {
+        self.services.workspace.read_versioned(path).await
+    }
+
     pub async fn request_read(
         &self,
         kind: OperationKind,
@@ -622,7 +641,7 @@ impl LanguageSession {
         })
     }
 
-    fn document_uri(&self, path: &Path) -> String {
+    pub(crate) fn document_uri(&self, path: &Path) -> String {
         let path = self.config.project.canonical_root.join(path).to_string_lossy().replace('\\', "/");
         format!("file:///{}", path.trim_start_matches('/'))
     }

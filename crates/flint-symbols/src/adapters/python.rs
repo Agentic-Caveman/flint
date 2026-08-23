@@ -1,4 +1,4 @@
-use super::{base_profile, component, requirements, AdapterInputs, AdapterProfile};
+use super::{base_profile, component, requirements, server_identity, AdapterInputs, AdapterProfile};
 use crate::LanguageKey;
 use serde_json::json;
 
@@ -8,6 +8,7 @@ pub(super) fn profile(inputs: &AdapterInputs) -> Result<AdapterProfile, crate::S
     let mut profile = base_profile(LanguageKey::Python, inputs);
     profile.components = requirements(&[("node-runtime", "v24.19.0"), ("pyright", "1.1.411")]);
     profile.process.executable = node.entrypoint.clone();
+    profile.server = server_identity(pyright);
     profile.process.args = vec![pyright.entrypoint.to_string_lossy().into_owned(), "--stdio".into()];
     profile.initialization_options = json!({"telemetry": false, "updateCheck": false});
     profile.server_configuration = json!([{

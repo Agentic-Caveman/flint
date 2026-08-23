@@ -49,6 +49,16 @@ async fn main() {
             }
             "fixture/ping" => respond(&mut writer, &message, json!("pong")).await,
             "fixture/documentState" => respond(&mut writer, &message, json!(documents)).await,
+            "textDocument/documentSymbol" => {
+                respond(&mut writer, &message, json!([{
+                    "name": "fixture_main",
+                    "kind": 12,
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 20}},
+                    "selectionRange": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 15}}
+                }])).await
+            }
+            "workspace/symbol" => respond(&mut writer, &message, json!([])).await,
+            "textDocument/references" => respond(&mut writer, &message, json!([])).await,
             "fixture/delay" => {
                 let millis = message["params"]["millis"].as_u64().unwrap_or(0);
                 tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
