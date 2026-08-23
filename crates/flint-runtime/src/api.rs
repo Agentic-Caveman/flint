@@ -172,6 +172,7 @@ impl FlintRuntimeBuilder {
                 evidence: self.evidence.unwrap(),
                 events: self.events.unwrap(),
                 mutations: self.mutations.unwrap(),
+                projects: Arc::new(crate::project::ProjectRegistry::new()),
             },
         })
     }
@@ -183,6 +184,7 @@ struct RuntimeServices {
     evidence: Arc<dyn EvidenceSink>,
     events: Arc<dyn EventSink>,
     mutations: Arc<dyn WorkspaceMutationSink>,
+    projects: Arc<crate::project::ProjectRegistry>,
 }
 impl Clone for RuntimeServices {
     fn clone(&self) -> Self {
@@ -192,6 +194,7 @@ impl Clone for RuntimeServices {
             evidence: self.evidence.clone(),
             events: self.events.clone(),
             mutations: self.mutations.clone(),
+            projects: self.projects.clone(),
         }
     }
 }
@@ -202,6 +205,21 @@ pub struct FlintRuntime {
 impl FlintRuntime {
     pub fn builder() -> FlintRuntimeBuilder {
         FlintRuntimeBuilder::new()
+    }
+
+    /// The shared project-session registry. A lease acquired here shares the
+    /// same mutation epoch and subscriptions as command executions for the
+    /// same canonical project.
+    pub fn projects(&self) -> &Arc<crate::project::ProjectRegistry> {
+        &self.services.projects
+    }
+
+    /// Acquire a project lease, joining any live session for the same
+    /// canonical root.
+    pub async fn open_project(&self, root: &std::path::Path) -> Result<crate::project::ProjectLease, FlintError> {
+        self.services.projects.lease(root).map_err(|error| {
+            FlintError::new(ErrorCode::InternalError, format!("project open failed: {error}"))
+        })
     }
 
     pub async fn start(&self, request: ExecutionRequest) -> Result<ExecutionHandle, FlintError> {
@@ -339,6 +357,9 @@ async fn execute_request(
 ) -> Result<ExecutionResult, FlintError> {
     let ast = parse(&request.script)?;
     let filesystem = crate::filesystem::FileSystem::new(&request.cwd)?;
+    let project = services.projects.lease(filesystem.root()).map_err(|error| {
+        FlintError::new(ErrorCode::InternalError, format!("project session failed: {error}"))
+    })?;
     let variables = request.environment.clone();
     let context = ExpansionContext {
         variables: &variables,
@@ -350,7 +371,6 @@ async fn execute_request(
     let mut last_code = 0;
     let mut evidence = Vec::new();
     let mut evidence_sequence = 0;
-    let mut mutation_epoch = 0;
     let mut process_count = 0u32;
 
     for list in ast.lists {
@@ -819,11 +839,20 @@ async fn execute_request(
                 .await?;
                 result.mutations.retain(|path| !crate::filesystem::is_null(path));
                 if !result.mutations.is_empty() {
-                    mutation_epoch += 1;
-                    services.mutations.append(crate::host::WorkspaceMutationEvent {
-                        project_root: filesystem.root().to_path_buf(), epoch: mutation_epoch,
-                        operation_id: format!("{id}:{mutation_epoch}"), paths: result.mutations.clone(), complete: true,
-                    }).await.map_err(host_error)?;
+                    let paths = crate::mutation::command_mutation_paths(filesystem.root(), &result.mutations);
+                    let event = project.broker().publish(
+                        flint_core::MutationSourceClass::Command,
+                        &format!("{id}:"),
+                        paths,
+                        Some(id.clone()),
+                        true,
+                    );
+                    services.mutations.append(crate::mutation::project_to_v1(
+                        &event,
+                        filesystem.root(),
+                    ))
+                    .await
+                    .map_err(host_error)?;
                 }
                 pipeline_input = result.stdout;
                 stderr.extend(result.stderr);
