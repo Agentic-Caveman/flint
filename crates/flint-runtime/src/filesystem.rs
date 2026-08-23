@@ -295,6 +295,22 @@ pub fn is_null(path: &Path) -> bool {
     path == Path::new("/dev/null") || path.to_string_lossy().eq_ignore_ascii_case("NUL")
 }
 
+/// Create-or-open the backing file for a component-install lock. Locking
+/// itself happens beside the platform ownership code in
+/// `process::component_lock`; only raw file creation lives here.
+pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .read(true)
+        .open(path)
+}
+
+
 fn absolute(cwd: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) }
 }

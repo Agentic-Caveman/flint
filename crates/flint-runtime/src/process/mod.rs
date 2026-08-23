@@ -423,3 +423,4 @@ fn process_join_error(error: tokio::task::JoinError) -> flint_core::FlintError {
 pub mod unix;
 #[cfg(windows)]
 pub mod windows;
+pub mod component_lock;

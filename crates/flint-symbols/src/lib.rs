@@ -1,15 +1,21 @@
 //! Host-neutral semantic symbol intelligence for Flint.
 
+pub mod catalog;
 pub mod client;
 pub mod config;
 pub mod detection;
 pub mod error;
 pub mod framing;
 pub mod host;
+pub mod install;
 pub mod limits;
+pub mod manifest;
 mod name_path;
 mod types;
 
+pub use catalog::{
+    parse_catalog, ArtifactSource, Catalog, CatalogRecord, ALLOWLISTED_COMPONENTS, CATALOG_SCHEMA_VERSION, CatalogLanguage,
+};
 pub use client::{ClientHooks, LspClient, OperationKind};
 pub use config::{
     parse_settings, EffectiveSymbols, LanguageSelection, SymbolSettingsRequest,
@@ -17,6 +23,14 @@ pub use config::{
 };
 pub use detection::{detect, CoverageReason, DetectedLanguage, DetectionResult};
 pub use error::{SymbolError, SymbolErrorCode, SymbolSteer, SymbolSteerKind};
+pub use install::{
+    decode_base64, verify_component, verify_installed_against_marker, verify_unpacked_file,
+    ComponentArtifactProvider, InstalledMarker, MARKER_SCHEMA_VERSION,
+};
+pub use manifest::{
+    is_windows_device_name, parse_manifest, sha256_hex, validate_against_catalog,
+    ArchiveFormat, ComponentManifest, FileEntry, MANIFEST_SCHEMA_VERSION,
+};
 pub use host::{
     SymbolApprovalControl, SymbolApprovalRequester, SymbolCapabilityResolver, SymbolClock,
     SymbolEventSink, SymbolEvidenceSink, SymbolInstaller, SymbolProcessSupervisor,

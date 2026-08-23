@@ -19,6 +19,8 @@ pub mod process;
 pub mod project;
 pub mod registry;
 pub mod search;
+#[cfg(feature = "symbols")]
+pub mod symbol_host;
 
 pub use api::*;
 pub use host::*;

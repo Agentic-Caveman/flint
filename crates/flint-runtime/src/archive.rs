@@ -56,6 +56,23 @@ pub fn extract_tar(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64) 
     Ok(entries)
 }
 
+/// Bounded `.tar.xz` extraction. Decompression runs through `lzma-rust2`
+/// with a hard output ceiling, then every TAR entry passes the same safe-path
+/// checks as plain tar before anything is returned.
+#[cfg(feature = "symbols")]
+pub fn extract_tar_xz(bytes: &[u8], entry_limit: u64, byte_limit: u64) -> Result<Vec<(PathBuf, Vec<u8>)>, FlintError> {
+    let reader = lzma_rust2::XzReader::new(Cursor::new(bytes), false);
+    // Bound the decompressed stream: read at most byte_limit + 1 bytes so an
+    // xz bomb dies here instead of in memory.
+    let mut decompressed = Vec::new();
+    let mut limited = reader.take(byte_limit.saturating_add(1));
+    limited.read_to_end(&mut decompressed).map_err(archive_error)?;
+    if decompressed.len() as u64 > byte_limit {
+        return Err(limit_error("xz decompression limit exceeded"));
+    }
+    extract_tar(&decompressed, false, entry_limit, byte_limit)
+}
+
 fn collect(filesystem: &FileSystem, cwd: &Path, paths: &[String], output: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<(), FlintError> {
     if paths.is_empty() { return Err(FlintError::new(ErrorCode::ParseError, "archive requires at least one path")); }
     for raw in paths {
