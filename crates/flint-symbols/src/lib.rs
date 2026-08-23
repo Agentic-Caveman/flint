@@ -4,24 +4,32 @@ pub mod catalog;
 pub mod client;
 pub mod config;
 pub mod detection;
+pub mod document;
+pub mod evidence;
 pub mod error;
 pub mod framing;
 pub mod host;
 pub mod install;
 pub mod limits;
 pub mod manifest;
+pub mod session;
 mod name_path;
 mod types;
 
 pub use catalog::{
     parse_catalog, ArtifactSource, Catalog, CatalogRecord, ALLOWLISTED_COMPONENTS, CATALOG_SCHEMA_VERSION, CatalogLanguage,
 };
-pub use client::{ClientHooks, LspClient, OperationKind};
+pub use client::{ClientHooks, LspClient, OperationKind, SymbolCancellation};
 pub use config::{
     parse_settings, EffectiveSymbols, LanguageSelection, SymbolSettingsRequest,
     SETTINGS_SCHEMA_VERSION,
 };
 pub use detection::{detect, CoverageReason, DetectedLanguage, DetectionResult};
+pub use document::{
+    decode_document, lsp_to_source_position, source_to_lsp_position, DecodedDocument,
+    PositionEncoding, VersionedFile,
+};
+pub use evidence::{SymbolOperationEvidence, SymbolRuntimeEvent};
 pub use error::{SymbolError, SymbolErrorCode, SymbolSteer, SymbolSteerKind};
 pub use install::{
     decode_base64, verify_component, verify_installed_against_marker, verify_unpacked_file,
@@ -33,11 +41,16 @@ pub use manifest::{
 };
 pub use host::{
     SymbolApprovalControl, SymbolApprovalRequester, SymbolCapabilityResolver, SymbolClock,
-    SymbolEventSink, SymbolEvidenceSink, SymbolInstaller, SymbolProcessSupervisor,
+    SpawnedSymbolProcess, SymbolEventSink, SymbolEvidenceSink, SymbolInstaller,
+    SymbolProcessControl, SymbolProcessSpec, SymbolProcessSupervisor,
     SymbolWorkspaceMutationSource, SymbolWorkspaceMutator, SymbolWorkspaceReader,
     SymbolWorkspaceTreeReader,
 };
 pub use name_path::{disambiguate_overloads, NameMatchMode, NamePath, OverloadCandidate};
+pub use session::{
+    LanguageSession, LanguageSessionConfig, LanguageSessionState, RestartBudget,
+    ServerCapability, SessionServices, SessionStateMachine, SessionTimeouts,
+};
 pub use types::{
     CacheMetadata, CacheState, Completeness, FindReferencesQuery, FindReferencesRequest,
     FindSymbolQuery, FindSymbolRequest, IncompleteReason, LanguageKey, MatchMode, NormalizedSymbol,

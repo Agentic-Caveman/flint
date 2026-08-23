@@ -491,8 +491,10 @@ dependencies = [
 name = "flint-testkit"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "flint-core",
  "flint-runtime",
+ "flint-symbols",
  "serde_json",
  "sha2 0.10.9",
  "tar",

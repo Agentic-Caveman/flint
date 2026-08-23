@@ -15,9 +15,40 @@ use crate::limits::{
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, Notify};
+
+#[derive(Clone, Default)]
+pub struct SymbolCancellation {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl SymbolCancellation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        if !self.cancelled.swap(true, Ordering::AcqRel) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
 
 /// Default per-kind operation timeouts from specification Section 16.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +216,17 @@ where
         method: &str,
         params: Value,
     ) -> Result<Value, SymbolError> {
+        self.request_with_cancellation(timeout, method, params, &SymbolCancellation::new())
+            .await
+    }
+
+    pub async fn request_with_cancellation(
+        &self,
+        timeout: Duration,
+        method: &str,
+        params: Value,
+        cancellation: &SymbolCancellation,
+    ) -> Result<Value, SymbolError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let id = {
             let mut shared = self.shared.lock().await;
@@ -194,10 +236,13 @@ where
                     shared.closed_reason.clone().unwrap_or_else(|| "transport closed".into()),
                 ));
             }
-            if shared.pending.len() >= MAX_QUEUED_REQUESTS {
+            if shared.pending.len() >= MAX_QUEUED_REQUESTS + crate::limits::MAX_CONCURRENT_READS {
                 return Err(SymbolError::new(
                     SymbolErrorCode::ServerBusy,
-                    format!("session already has {MAX_QUEUED_REQUESTS} queued requests"),
+                    format!(
+                        "session already has {} active or queued requests",
+                        MAX_QUEUED_REQUESTS + crate::limits::MAX_CONCURRENT_READS
+                    ),
                 ));
             }
             // IDs increase monotonically across generations; an old
@@ -213,19 +258,23 @@ where
         };
         {
             let mut writer = self.writer.lock().await;
-            framing::write_message(&mut *writer, &message).await?;
+            if let Err(error) = framing::write_message(&mut *writer, &message).await {
+                self.shared.lock().await.pending.remove(&id);
+                return Err(error);
+            }
         }
-        match tokio::time::timeout(timeout, reply_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => {
+        tokio::select! {
+            reply = reply_rx => match reply {
+            Ok(result) => result,
+            Err(_) => {
                 // The entry was removed by the reader: transport death or a
                 // generation change resolved this caller another way.
                 Err(SymbolError::new(
                     SymbolErrorCode::ServerUnhealthy,
                     "request dropped by the session",
                 ))
-            }
-            Err(_elapsed) => {
+            }},
+            _ = tokio::time::sleep(timeout) => {
                 // Remove the entry so a late response is diagnosed, then send
                 // $/cancelRequest for the in-flight work.
                 self.shared.lock().await.pending.remove(&id);
@@ -234,7 +283,15 @@ where
                     SymbolErrorCode::RequestTimedOut,
                     format!("{method} timed out after {} ms", timeout.as_millis()),
                 ))
-            }
+            },
+            _ = cancellation.cancelled() => {
+                self.shared.lock().await.pending.remove(&id);
+                let _ = self.notify("$/cancelRequest", json!({"id": id})).await;
+                Err(SymbolError::new(
+                    SymbolErrorCode::RequestCancelled,
+                    format!("{method} was cancelled"),
+                ))
+            },
         }
     }
 

@@ -128,6 +128,12 @@ impl OwnedProcess {
     /// Wait for graceful exit. Containment guards are released only after the
     /// child is reaped.
     pub async fn wait(mut self) -> Result<i32, flint_core::FlintError> {
+        self.wait_mut().await
+    }
+
+    /// Wait without consuming the owner, allowing a cancelled bounded wait
+    /// to be followed by forceful termination through the same guard.
+    pub async fn wait_mut(&mut self) -> Result<i32, flint_core::FlintError> {
         let status = self.child.wait().await.map_err(process_io_error)?;
         self.release_guards();
         Ok(status.code().unwrap_or(-1))

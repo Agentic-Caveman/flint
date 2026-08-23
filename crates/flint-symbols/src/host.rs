@@ -4,10 +4,14 @@
 //! the trait surfaces defined here.
 
 use crate::error::SymbolError;
-use crate::types::LanguageKey;
+use crate::document::VersionedFile;
+use crate::evidence::{SymbolOperationEvidence, SymbolRuntimeEvent};
 use async_trait::async_trait;
 use flint_core::WorkspaceMutationEventV2;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Read-only directory access used by bounded detection. Listing returns one
 /// level; byte reads are capped by the caller so no source body can flow
@@ -26,23 +30,41 @@ pub trait SymbolWorkspaceTreeReader: Send + Sync {
 
 #[async_trait]
 pub trait SymbolCapabilityResolver: Send + Sync {
-    async fn capabilities(&self, language: LanguageKey) -> Result<Vec<String>, SymbolError>;
+    async fn capabilities(&self, language: crate::types::LanguageKey) -> Result<Vec<String>, SymbolError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct SymbolProcessSpec {
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub working_directory: PathBuf,
+    pub environment: BTreeMap<String, String>,
+}
+
+#[async_trait]
+pub trait SymbolProcessControl: Send + Sync {
+    async fn wait(&self) -> Result<i32, SymbolError>;
+    async fn terminate(&self) -> Result<(), SymbolError>;
+}
+
+pub struct SpawnedSymbolProcess {
+    pub stdin: Box<dyn AsyncWrite + Unpin + Send>,
+    pub stdout: Box<dyn AsyncRead + Unpin + Send>,
+    pub stderr: Box<dyn AsyncRead + Unpin + Send>,
+    pub control: Arc<dyn SymbolProcessControl>,
 }
 
 #[async_trait]
 pub trait SymbolProcessSupervisor: Send + Sync {
-    async fn run_tool(
+    async fn spawn_language_server(
         &self,
-        program: &str,
-        args: &[String],
-        working_directory: &Path,
-    ) -> Result<i32, SymbolError>;
+        spec: &SymbolProcessSpec,
+    ) -> Result<SpawnedSymbolProcess, SymbolError>;
 }
 
 #[async_trait]
 pub trait SymbolWorkspaceReader: Send + Sync {
-    async fn read_text(&self, path: &Path) -> Result<String, SymbolError>;
-    async fn exists(&self, path: &Path) -> Result<bool, SymbolError>;
+    async fn read_versioned(&self, path: &Path) -> Result<VersionedFile, SymbolError>;
 }
 
 #[async_trait]
@@ -57,12 +79,12 @@ pub trait SymbolWorkspaceMutationSource: Send + Sync {
 
 #[async_trait]
 pub trait SymbolEvidenceSink: Send + Sync {
-    async fn record(&self, evidence_id: String, payload: String) -> Result<(), SymbolError>;
+    async fn record(&self, evidence: SymbolOperationEvidence) -> Result<(), SymbolError>;
 }
 
 #[async_trait]
 pub trait SymbolEventSink: Send + Sync {
-    async fn emit(&self, event: String) -> Result<(), SymbolError>;
+    async fn emit(&self, event: SymbolRuntimeEvent) -> Result<(), SymbolError>;
 }
 
 #[async_trait]

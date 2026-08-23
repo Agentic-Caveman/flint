@@ -5,9 +5,74 @@
 use flint_symbols::{
     decode_base64,
     parse_catalog, sha256_hex, verify_component, verify_installed_against_marker,
-    verify_unpacked_file, ComponentArtifactProvider, InstalledMarker,
+    verify_unpacked_file, ComponentArtifactProvider, InstalledMarker, SpawnedSymbolProcess,
+    SymbolError, SymbolErrorCode, SymbolProcessControl, SymbolProcessSpec,
+    SymbolProcessSupervisor,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RuntimeSymbolProcessSupervisor;
+
+struct RuntimeSymbolProcessControl {
+    process: Mutex<crate::process::OwnedProcess>,
+}
+
+#[async_trait::async_trait]
+impl SymbolProcessControl for RuntimeSymbolProcessControl {
+    async fn wait(&self) -> Result<i32, SymbolError> {
+        self.process.lock().await.wait_mut().await.map_err(process_error)
+    }
+
+    async fn terminate(&self) -> Result<(), SymbolError> {
+        self.process.lock().await.terminate().await.map_err(process_error)
+    }
+}
+
+#[async_trait::async_trait]
+impl SymbolProcessSupervisor for RuntimeSymbolProcessSupervisor {
+    async fn spawn_language_server(
+        &self,
+        spec: &SymbolProcessSpec,
+    ) -> Result<SpawnedSymbolProcess, SymbolError> {
+        let mut process = crate::process::spawn_owned(&crate::process::ProcessSpec {
+            executable: spec.executable.clone(),
+            args: spec.args.iter().map(std::ffi::OsString::from).collect(),
+            cwd: spec.working_directory.clone(),
+            environment: spec
+                .environment
+                .iter()
+                .map(|(key, value)| (std::ffi::OsString::from(key), std::ffi::OsString::from(value)))
+                .collect(),
+            stdin: crate::process::ProcessStdin::Closed,
+        })
+        .map_err(process_error)?;
+        let stdin = process.stdin_mut().take().ok_or_else(|| missing_pipe("stdin"))?;
+        let stdout = process.stdout_mut().take().ok_or_else(|| missing_pipe("stdout"))?;
+        let stderr = process.stderr_mut().take().ok_or_else(|| missing_pipe("stderr"))?;
+        Ok(SpawnedSymbolProcess {
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            stderr: Box::new(stderr),
+            control: Arc::new(RuntimeSymbolProcessControl {
+                process: Mutex::new(process),
+            }),
+        })
+    }
+}
+
+fn process_error(error: flint_core::FlintError) -> SymbolError {
+    SymbolError::new(SymbolErrorCode::ServerStartFailed, error.message)
+}
+
+fn missing_pipe(name: &str) -> SymbolError {
+    SymbolError::new(
+        SymbolErrorCode::ServerStartFailed,
+        format!("owned language server omitted its {name} pipe"),
+    )
+}
 
 /// Installer version recorded in every marker.
 /// Archive bounds for component artifacts.
@@ -257,4 +322,3 @@ fn symbols_error(error: flint_symbols::SymbolError) -> flint_core::FlintError {
 pub fn component_digest(bytes: &[u8]) -> String {
     sha256_hex(bytes)
 }
-

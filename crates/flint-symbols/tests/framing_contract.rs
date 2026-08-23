@@ -329,7 +329,9 @@ async fn queue_overflow_is_server_busy_without_evicting_existing_work() {
     let (client_read, client_write) = tokio::io::split(client_io);
     let client = LspClient::start(client_read, client_write, ClientHooks::default());
 
-    for index in 0..flint_symbols::limits::MAX_QUEUED_REQUESTS {
+    for index in 0..flint_symbols::limits::MAX_QUEUED_REQUESTS
+        + flint_symbols::limits::MAX_CONCURRENT_READS
+    {
         let client = client.clone();
         tokio::spawn(async move {
             let _ = client
