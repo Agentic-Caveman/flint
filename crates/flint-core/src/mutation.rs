@@ -18,6 +18,7 @@ pub enum MutationKind {
 #[serde(rename_all = "snake_case")]
 pub enum MutationSourceClass {
     Command,
+    SemanticRename,
     Watcher,
     External,
 }

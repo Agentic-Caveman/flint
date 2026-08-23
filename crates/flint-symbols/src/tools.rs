@@ -89,6 +89,25 @@ pub trait SymbolSemanticBackend: Send {
     async fn record_cache_hit(&mut self, _evidence: CacheHitEvidence) -> Result<(), SymbolError> {
         Ok(())
     }
+
+    async fn prepare_rename(
+        &mut self,
+        _path: &Path,
+        _position: Position,
+        _cancellation: &SymbolCancellation,
+    ) -> Result<Value, SymbolError> {
+        Err(SymbolError::new(SymbolErrorCode::OperationUnsupported, "prepare rename is unsupported"))
+    }
+
+    async fn rename(
+        &mut self,
+        _path: &Path,
+        _position: Position,
+        _new_name: &str,
+        _cancellation: &SymbolCancellation,
+    ) -> Result<Value, SymbolError> {
+        Err(SymbolError::new(SymbolErrorCode::OperationUnsupported, "rename is unsupported"))
+    }
 }
 
 #[async_trait]
@@ -163,6 +182,43 @@ impl SymbolSemanticBackend for crate::LanguageSession {
 
     async fn record_cache_hit(&mut self, evidence: CacheHitEvidence) -> Result<(), SymbolError> {
         crate::LanguageSession::record_cache_hit(self, evidence).await
+    }
+
+    async fn prepare_rename(
+        &mut self,
+        path: &Path,
+        position: Position,
+        cancellation: &SymbolCancellation,
+    ) -> Result<Value, SymbolError> {
+        self.open_document(path).await?;
+        self.request_read(
+            crate::OperationKind::PrepareRename,
+            "textDocument/prepareRename",
+            json!({"textDocument": {"uri": self.document_uri(path)}, "position": position}),
+            cancellation.clone(),
+        )
+        .await
+    }
+
+    async fn rename(
+        &mut self,
+        path: &Path,
+        position: Position,
+        new_name: &str,
+        cancellation: &SymbolCancellation,
+    ) -> Result<Value, SymbolError> {
+        self.open_document(path).await?;
+        self.request_read(
+            crate::OperationKind::Rename,
+            "textDocument/rename",
+            json!({
+                "textDocument": {"uri": self.document_uri(path)},
+                "position": position,
+                "newName": new_name
+            }),
+            cancellation.clone(),
+        )
+        .await
     }
 }
 
@@ -338,6 +394,7 @@ pub struct SymbolToolEngine {
     cursors: CursorRegistry,
     documents: BoundedLru<String, CachedDocument>,
     operations: BoundedLru<String, CachedOperation>,
+    pub(crate) rename_plans: BoundedLru<String, Vec<u8>>,
     evidence_sequence: u64,
 }
 
@@ -373,6 +430,7 @@ impl Default for SymbolToolEngine {
             cursors: CursorRegistry::default(),
             documents: BoundedLru::new(2_000, 128 * 1024 * 1024),
             operations: BoundedLru::new(512, 128 * 1024 * 1024),
+            rename_plans: BoundedLru::new(16, 64 * 1024 * 1024),
             evidence_sequence: 0,
         }
     }
@@ -404,6 +462,20 @@ impl SymbolToolEngine {
                 event.paths.iter().any(|path| path.path == entry.path)
             });
         }
+    }
+
+    pub(crate) fn resolve_address(
+        &mut self,
+        handle: &str,
+        context: &SemanticContext,
+    ) -> Result<(PathBuf, SourcePosition), SymbolError> {
+        let address = self.addresses.resolve(
+            handle,
+            &context.project.project_id,
+            context.generation,
+            context.epoch,
+        )?;
+        Ok((address.path, address.selection_range.start))
     }
 
     pub async fn overview<B: SymbolSemanticBackend>(
@@ -754,7 +826,7 @@ impl SymbolToolEngine {
         Ok(items)
     }
 
-    async fn normalized_document<B: SymbolSemanticBackend>(
+    pub(crate) async fn normalized_document<B: SymbolSemanticBackend>(
         &mut self,
         backend: &mut B,
         context: &SemanticContext,
@@ -1033,7 +1105,7 @@ fn symbol_body_at_limit(symbol: &NormalizedSymbol) -> bool {
         || symbol.children.iter().any(symbol_body_at_limit)
 }
 
-fn validate_relative(path: &Path) -> Result<(), SymbolError> {
+pub(crate) fn validate_relative(path: &Path) -> Result<(), SymbolError> {
     if path.is_absolute()
         || path
             .components()
@@ -1157,7 +1229,7 @@ fn context_lines(text: &str, line: u32, count: u32) -> Vec<String> {
     lines[start..end].iter().map(|line| (*line).to_string()).collect()
 }
 
-fn uri_path(root: &Path, uri: &str) -> Result<(PathBuf, bool), SymbolError> {
+pub(crate) fn uri_path(root: &Path, uri: &str) -> Result<(PathBuf, bool), SymbolError> {
     let raw = uri
         .strip_prefix("file:///")
         .or_else(|| uri.strip_prefix("file://"))

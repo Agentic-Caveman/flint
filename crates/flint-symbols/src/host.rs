@@ -70,7 +70,10 @@ pub trait SymbolWorkspaceReader: Send + Sync {
 
 #[async_trait]
 pub trait SymbolWorkspaceMutator: Send + Sync {
-    async fn write_text(&self, path: &Path, contents: &str) -> Result<(), SymbolError>;
+    async fn commit(
+        &self,
+        transaction: crate::rename::SymbolMutationTransaction,
+    ) -> Result<crate::rename::SymbolMutationCommit, SymbolError>;
 }
 
 #[async_trait]
@@ -100,10 +103,13 @@ pub trait SymbolInstaller: Send + Sync {
 
 #[async_trait]
 pub trait SymbolApprovalRequester: Send + Sync {
-    async fn request_approval(&self, operation: &str) -> Result<bool, SymbolError>;
+    async fn request_approval(
+        &self,
+        request: crate::rename::SymbolApprovalRequest,
+    ) -> Result<bool, SymbolError>;
 }
 
 #[async_trait]
 pub trait SymbolApprovalControl: Send + Sync {
-    async fn set_approved(&mut self, operation: &str, approved: bool) -> Result<(), SymbolError>;
+    async fn respond(&self, approval_id: &str, approved: bool) -> Result<(), SymbolError>;
 }

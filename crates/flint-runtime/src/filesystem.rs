@@ -4,6 +4,11 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "symbols")]
+use flint_symbols::{CommittedFileIdentity, SymbolMutationTransaction, VersionedFile};
+#[cfg(feature = "symbols")]
+use serde::{Deserialize, Serialize};
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn canonicalize_or_create(path: &Path) -> Result<PathBuf, std::io::Error> {
@@ -266,6 +271,186 @@ impl FileSystem {
         result.map_err(io_error)
     }
 
+    #[cfg(feature = "symbols")]
+    pub(crate) fn read_symbol_file(&self, path: &Path) -> Result<VersionedFile, FlintError> {
+        let target = self.resolve_existing(&self.root, path)?;
+        let bytes = fs::read(&target).map_err(io_error)?;
+        let metadata = fs::metadata(&target).map_err(io_error)?;
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| format!("{}:{}", duration.as_nanos(), metadata.len()));
+        Ok(VersionedFile::from_bytes(bytes, modified))
+    }
+
+    #[cfg(feature = "symbols")]
+    pub(crate) fn commit_symbol_transaction(
+        &self,
+        state_root: &Path,
+        transaction: &SymbolMutationTransaction,
+        fault: Option<TransactionFault>,
+    ) -> Result<Vec<CommittedFileIdentity>, FlintError> {
+        validate_transaction_id(&transaction.transaction_id)?;
+        let transaction_root = state_root.join("transactions").join(&transaction.transaction_id);
+        if transaction_root.exists() {
+            return Err(FlintError::new(ErrorCode::InternalError, "transaction journal already exists"));
+        }
+        fs::create_dir_all(transaction_root.join("staged")).map_err(io_error)?;
+        fs::create_dir_all(transaction_root.join("backups")).map_err(io_error)?;
+
+        let mut journal = SymbolTransactionJournal {
+            schema_version: 1,
+            phase: TransactionPhase::Prepared,
+            transaction: transaction.clone(),
+            activated: 0,
+            permissions: Vec::new(),
+        };
+        write_journal(&transaction_root, &journal)?;
+        fail_if(fault, TransactionFault::AfterJournal)?;
+
+        let mut before = Vec::with_capacity(transaction.files.len());
+        for (index, change) in transaction.files.iter().enumerate() {
+            let target = self.resolve_for_create(&self.root, &change.path)?;
+            self.ensure_within(&target)?;
+            let current = if target.exists() {
+                Some(self.read_symbol_file(&change.path)?)
+            } else {
+                None
+            };
+            match (&change.expected_identity, &current) {
+                (Some(expected), Some(current)) if expected == &current.identity => {}
+                (None, None) if change.created => {}
+                _ => {
+                    let _ = fs::remove_dir_all(&transaction_root);
+                    return Err(FlintError::new(ErrorCode::PolicyDenied, "rename base identity changed"));
+                }
+            }
+            durable_write(&transaction_root.join("staged").join(format!("{index}.bin")), &change.output)?;
+            before.push(current.map(|file| file.identity));
+        }
+        journal.phase = TransactionPhase::Staged;
+        write_journal(&transaction_root, &journal)?;
+        fail_if(fault, TransactionFault::AfterStage)?;
+
+        for (index, change) in transaction.files.iter().enumerate() {
+            let target = self.resolve_for_create(&self.root, &change.path)?;
+            if target.exists() {
+                durable_write(
+                    &transaction_root.join("backups").join(format!("{index}.bin")),
+                    &fs::read(&target).map_err(io_error)?,
+                )?;
+                journal.permissions.push(Some(permission_record(&target)?));
+            } else {
+                journal.permissions.push(None);
+            }
+        }
+        journal.phase = TransactionPhase::BackedUp;
+        write_journal(&transaction_root, &journal)?;
+        fail_if(fault, TransactionFault::AfterBackup)?;
+
+        // Recheck exact bases immediately before the first activation.
+        for change in &transaction.files {
+            let target = self.resolve_for_create(&self.root, &change.path)?;
+            let current = if target.exists() {
+                Some(self.read_symbol_file(&change.path)?.identity)
+            } else {
+                None
+            };
+            if current != change.expected_identity {
+                let _ = fs::remove_dir_all(&transaction_root);
+                return Err(FlintError::new(ErrorCode::PolicyDenied, "rename base identity changed before activation"));
+            }
+        }
+
+        for (index, change) in transaction.files.iter().enumerate() {
+            let target = self.resolve_for_create(&self.root, &change.path)?;
+            let activation = (|| {
+                self.atomic_replace(&target, &change.output)?;
+                journal.activated = index + 1;
+                journal.phase = TransactionPhase::Activating;
+                if let Some(permission) = &journal.permissions[index] {
+                    apply_permission(&target, permission)?;
+                }
+                write_journal(&transaction_root, &journal)
+            })();
+            if let Err(error) = activation {
+                if let Err(rollback_error) = restore_transaction(self, &transaction_root, &journal) {
+                    return Err(FlintError::new(
+                        ErrorCode::CleanupFailed,
+                        format!("rename activation failed: {}; rollback incomplete: {}", error.message, rollback_error.message),
+                    ));
+                }
+                let _ = fs::remove_dir_all(&transaction_root);
+                return Err(error);
+            }
+            if index == 0 {
+                fail_if(fault, TransactionFault::AfterFirstActivation)?;
+            }
+        }
+        journal.phase = TransactionPhase::Committed;
+        if let Err(error) = write_journal(&transaction_root, &journal) {
+            if let Err(rollback_error) = restore_transaction(self, &transaction_root, &journal) {
+                return Err(FlintError::new(
+                    ErrorCode::CleanupFailed,
+                    format!("commit journal failed: {}; rollback incomplete: {}", error.message, rollback_error.message),
+                ));
+            }
+            let _ = fs::remove_dir_all(&transaction_root);
+            return Err(error);
+        }
+        fail_if(fault, TransactionFault::AfterCommit)?;
+
+        let mut committed = Vec::with_capacity(transaction.files.len());
+        for (index, change) in transaction.files.iter().enumerate() {
+            committed.push(CommittedFileIdentity {
+                path: change.path.clone(),
+                before: before[index].clone(),
+                after: self.read_symbol_file(&change.path)?.identity,
+            });
+        }
+        let _ = fs::remove_dir_all(&transaction_root);
+        Ok(committed)
+    }
+
+    #[cfg(feature = "symbols")]
+    pub(crate) fn recover_symbol_transactions(&self, state_root: &Path) -> Result<Vec<RecoveredTransaction>, FlintError> {
+        let transactions = state_root.join("transactions");
+        if !transactions.exists() {
+            return Ok(Vec::new());
+        }
+        let mut recovered = Vec::new();
+        let mut roots = fs::read_dir(&transactions)
+            .map_err(io_error)?
+            .map(|entry| entry.map(|entry| entry.path()).map_err(io_error))
+            .collect::<Result<Vec<_>, _>>()?;
+        roots.sort();
+        for root in roots {
+            let journal: SymbolTransactionJournal = serde_json::from_slice(
+                &fs::read(root.join("journal.json")).map_err(io_error)?,
+            )
+            .map_err(|error| FlintError::new(ErrorCode::CleanupFailed, error.to_string()))?;
+            if journal.phase != TransactionPhase::Committed {
+                restore_transaction(self, &root, &journal)?;
+            } else {
+                let mut files = Vec::with_capacity(journal.transaction.files.len());
+                for change in &journal.transaction.files {
+                    files.push(CommittedFileIdentity {
+                        path: change.path.clone(),
+                        before: change.expected_identity.clone(),
+                        after: self.read_symbol_file(&change.path)?.identity,
+                    });
+                }
+                recovered.push(RecoveredTransaction {
+                    transaction: journal.transaction.clone(),
+                    files,
+                });
+            }
+            fs::remove_dir_all(&root).map_err(io_error)?;
+        }
+        Ok(recovered)
+    }
+
     fn copy_resolved(&self, source: &Path, destination: &Path, recursive: bool, changed: &mut Vec<PathBuf>) -> Result<(), FlintError> {
         let metadata = fs::symlink_metadata(source).map_err(io_error)?;
         if metadata.file_type().is_symlink() { return Err(denied(source)); }
@@ -308,6 +493,144 @@ pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
         .write(true)
         .read(true)
         .open(path)
+}
+
+#[cfg(feature = "symbols")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionFault {
+    AfterJournal,
+    AfterStage,
+    AfterBackup,
+    AfterFirstActivation,
+    AfterCommit,
+}
+
+#[cfg(feature = "symbols")]
+pub(crate) struct RecoveredTransaction {
+    pub transaction: SymbolMutationTransaction,
+    pub files: Vec<CommittedFileIdentity>,
+}
+
+#[cfg(feature = "symbols")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TransactionPhase {
+    Prepared,
+    Staged,
+    BackedUp,
+    Activating,
+    Committed,
+}
+
+#[cfg(feature = "symbols")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PermissionRecord {
+    readonly: bool,
+    #[cfg(unix)]
+    mode: u32,
+}
+
+#[cfg(feature = "symbols")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SymbolTransactionJournal {
+    schema_version: u32,
+    phase: TransactionPhase,
+    transaction: SymbolMutationTransaction,
+    activated: usize,
+    permissions: Vec<Option<PermissionRecord>>,
+}
+
+#[cfg(feature = "symbols")]
+fn validate_transaction_id(id: &str) -> Result<(), FlintError> {
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')) {
+        return Err(FlintError::new(ErrorCode::InvalidPath, "unsafe transaction id"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "symbols")]
+fn durable_write(path: &Path, bytes: &[u8]) -> Result<(), FlintError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(io_error)?;
+    }
+    let temporary = path.with_extension(format!("tmp-{}", TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)));
+    let result = (|| {
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map_err(io_error)
+}
+
+#[cfg(feature = "symbols")]
+fn write_journal(root: &Path, journal: &SymbolTransactionJournal) -> Result<(), FlintError> {
+    let bytes = serde_json::to_vec(journal)
+        .map_err(|error| FlintError::new(ErrorCode::InternalError, error.to_string()))?;
+    durable_write(&root.join("journal.json"), &bytes)
+}
+
+#[cfg(feature = "symbols")]
+fn fail_if(actual: Option<TransactionFault>, phase: TransactionFault) -> Result<(), FlintError> {
+    if actual == Some(phase) {
+        return Err(FlintError::new(
+            ErrorCode::InternalError,
+            format!("injected transaction stop after {phase:?}"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "symbols")]
+fn permission_record(path: &Path) -> Result<PermissionRecord, FlintError> {
+    let permissions = fs::metadata(path).map_err(io_error)?.permissions();
+    Ok(PermissionRecord {
+        readonly: permissions.readonly(),
+        #[cfg(unix)]
+        mode: {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.mode()
+        },
+    })
+}
+
+#[cfg(feature = "symbols")]
+fn apply_permission(path: &Path, record: &PermissionRecord) -> Result<(), FlintError> {
+    let mut permissions = fs::metadata(path).map_err(io_error)?.permissions();
+    permissions.set_readonly(record.readonly);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(record.mode);
+    }
+    fs::set_permissions(path, permissions).map_err(io_error)
+}
+
+#[cfg(feature = "symbols")]
+fn restore_transaction(
+    filesystem: &FileSystem,
+    root: &Path,
+    journal: &SymbolTransactionJournal,
+) -> Result<(), FlintError> {
+    for index in (0..journal.activated).rev() {
+        let change = &journal.transaction.files[index];
+        let target = filesystem.resolve_for_create(filesystem.root(), &change.path)?;
+        let backup = root.join("backups").join(format!("{index}.bin"));
+        if backup.exists() {
+            filesystem.atomic_replace(&target, &fs::read(backup).map_err(io_error)?)?;
+            if let Some(permission) = journal.permissions.get(index).and_then(Option::as_ref) {
+                apply_permission(&target, permission)?;
+            }
+        } else if change.created && target.exists() {
+            fs::remove_file(target).map_err(io_error)?;
+        }
+    }
+    Ok(())
 }
 
 

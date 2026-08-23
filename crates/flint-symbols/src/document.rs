@@ -106,6 +106,58 @@ pub fn source_to_lsp_position(
     Ok(Position::new(line_index, units))
 }
 
+pub fn source_position_to_byte_offset(
+    text: &str,
+    position: SourcePosition,
+) -> Result<usize, SymbolError> {
+    position.validate()?;
+    if text.is_empty() && position.line == 1 && position.column == 1 {
+        return Ok(0);
+    }
+    let mut base = 0usize;
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        if index + 1 == position.line as usize {
+            let content = line.strip_suffix('\n').unwrap_or(line);
+            let content = content.strip_suffix('\r').unwrap_or(content);
+            let scalar = (position.column - 1) as usize;
+            let offset = if scalar == content.chars().count() {
+                content.len()
+            } else {
+                content
+                    .char_indices()
+                    .nth(scalar)
+                    .map(|(offset, _)| offset)
+                    .ok_or_else(|| position_error("source column is outside the line"))?
+            };
+            return Ok(base + offset);
+        }
+        base += line.len();
+    }
+    Err(position_error("source line is outside the document"))
+}
+
+pub fn encode_document(text: &str, encoding: FileEncoding) -> Result<Vec<u8>, SymbolError> {
+    match encoding {
+        FileEncoding::Utf8 => Ok(text.as_bytes().to_vec()),
+        FileEncoding::Utf8Bom => {
+            let mut bytes = vec![0xef, 0xbb, 0xbf];
+            bytes.extend_from_slice(text.as_bytes());
+            Ok(bytes)
+        }
+        FileEncoding::Latin1 => text
+            .chars()
+            .map(|character| {
+                u8::try_from(character as u32).map_err(|_| {
+                    SymbolError::new(
+                        SymbolErrorCode::RenameNotValid,
+                        "rename output cannot be represented in Latin-1",
+                    )
+                })
+            })
+            .collect(),
+    }
+}
+
 fn line_at(text: &str, index: u32) -> Result<&str, SymbolError> {
     text.split('\n')
         .nth(index as usize)

@@ -17,6 +17,7 @@ pub mod manifest;
 mod normalize;
 pub mod session;
 pub mod tools;
+pub mod rename;
 mod name_path;
 mod types;
 
@@ -30,8 +31,8 @@ pub use config::{
 };
 pub use detection::{detect, CoverageReason, DetectedLanguage, DetectionResult};
 pub use document::{
-    decode_document, lsp_to_source_position, source_to_lsp_position, DecodedDocument,
-    PositionEncoding, VersionedFile,
+    decode_document, encode_document, lsp_to_source_position, source_position_to_byte_offset,
+    source_to_lsp_position, DecodedDocument, PositionEncoding, VersionedFile,
 };
 pub use evidence::{SymbolOperationEvidence, SymbolRuntimeEvent};
 pub use error::{SymbolError, SymbolErrorCode, SymbolSteer, SymbolSteerKind};
@@ -59,6 +60,10 @@ pub use tools::{
     BatchResult, BatchStatus, ReadQueryResult, ReferenceLocation, SemanticContext,
     SemanticCacheStats, SemanticDocumentResponse, ServerIdentity, SymbolSemanticBackend,
     SymbolToolEngine,
+};
+pub use rename::{
+    AtomicFileMutation, CommittedFileIdentity, NormalizedTextEdit, PlannedFileChange,
+    SymbolApprovalRequest, SymbolMutationCommit, SymbolMutationTransaction, WorkspaceEditPlan,
 };
 pub use types::{
     CacheMetadata, CacheState, Completeness, FindReferencesQuery, FindReferencesRequest,

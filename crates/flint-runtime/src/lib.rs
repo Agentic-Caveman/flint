@@ -23,6 +23,8 @@ pub mod search;
 pub mod symbol_host;
 #[cfg(feature = "symbols")]
 pub mod symbol_watcher;
+#[cfg(feature = "symbols")]
+pub mod symbol_transaction;
 
 pub use api::*;
 pub use host::*;

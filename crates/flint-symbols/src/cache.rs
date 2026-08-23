@@ -95,6 +95,12 @@ impl<K: Ord + Clone, V> BoundedLru<K, V> {
         }
     }
 
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let entry = self.entries.remove(key)?;
+        self.bytes = self.bytes.saturating_sub(entry.bytes);
+        Some(entry.value)
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;
