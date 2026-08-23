@@ -6,12 +6,20 @@
 pub mod ast;
 pub mod error;
 pub mod expand;
+pub mod mutation;
 pub mod lexer;
 pub mod parser;
+pub mod project;
 pub mod steer;
 
 pub use ast::*;
 pub use error::{ErrorCode, FlintError};
 pub use expand::{expand_word, ExpandedWord, ExpansionContext};
+pub use mutation::{
+    MutationKind, MutationPath, MutationSourceClass, WorkspaceMutationEventV2,
+};
+pub use project::{
+    CanonicalProjectIdentity, FileEncoding, FileIdentity, LineEnding,
+};
 pub use parser::{check, parse, validate_foundation};
 pub use steer::Steer;
