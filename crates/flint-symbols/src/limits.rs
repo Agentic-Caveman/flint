@@ -4,6 +4,7 @@
 //! symbol engine grows without a tested ceiling.
 
 use crate::error::{SymbolError, SymbolErrorCode};
+use std::time::Duration;
 
 /// Batched query count for overview and find requests.
 pub const MAX_QUERIES_READ: usize = 64;
@@ -36,6 +37,27 @@ pub const RESULT_LIMIT_BYTES: usize = 256 * 1024;
 /// The per-project symbol-address registry caps at 50,000 handles or 64 MiB.
 pub const HANDLE_REGISTRY_MAX_ENTRIES: usize = 50_000;
 pub const HANDLE_REGISTRY_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Queued outbound requests per language session; overflow is
+/// `symbol_server_busy` and never evicts an existing operation.
+pub const MAX_QUEUED_REQUESTS: usize = 64;
+/// Concurrent read requests per language.
+pub const MAX_CONCURRENT_READS: usize = 8;
+/// Bounded stderr ring per active session.
+pub const STDERR_RING_BYTES: usize = 1024 * 1024;
+/// Progress-token registry bound.
+pub const MAX_PROGRESS_TOKENS: usize = 128;
+
+/// Default operation limits from specification Section 16.2. Hosts may lower
+/// them; raising them is bounded by policy and recorded in evidence.
+pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DOCUMENT_SYMBOLS_TIMEOUT: Duration = Duration::from_secs(30);
+pub const WORKSPACE_SYMBOLS_TIMEOUT: Duration = Duration::from_secs(45);
+pub const REFERENCES_TIMEOUT: Duration = Duration::from_secs(60);
+pub const PREPARE_RENAME_TIMEOUT: Duration = Duration::from_secs(30);
+pub const RENAME_TIMEOUT: Duration = Duration::from_secs(60);
+pub const SHUTDOWN_TOTAL: Duration = Duration::from_secs(7);
 
 pub(crate) fn validate_depth(depth: u32) -> Result<(), SymbolError> {
     if depth > MAX_DEPTH {
