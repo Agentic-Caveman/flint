@@ -18,6 +18,21 @@ fn main() {
             }
         }
         Some("exit") => std::process::exit(args.next().and_then(|v| v.parse().ok()).unwrap_or(0)),
+        Some("line-echo") => {
+            use std::io::BufRead;
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else { break };
+                if line == "quit" {
+                    break;
+                }
+                println!("{line}");
+            }
+        }
+        Some("getenv") => {
+            let name = args.next().unwrap_or_default();
+            println!("{}", std::env::var(name).unwrap_or_default());
+        }
         Some("sleep-ms") => thread::sleep(Duration::from_millis(
             args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
         )),

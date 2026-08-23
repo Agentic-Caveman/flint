@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 #[derive(Debug, Clone)]
@@ -88,35 +92,94 @@ pub fn validate_spec(spec: &ProcessSpec) -> Result<(), flint_core::FlintError> {
     Ok(())
 }
 
-pub async fn run(
-    spec: ProcessSpec,
-    cancel: &mut oneshot::Receiver<()>,
-    observed_limit: u64,
-) -> Result<ProcessOutput, flint_core::FlintError> {
-    validate_spec(&spec)?;
-    run_platform(spec, cancel, observed_limit).await
+/// A long-lived owned child with split async pipes and exactly one owner.
+///
+/// The child belongs to a Flint-owned containment guard for its whole life: a
+/// Unix process group or a kill-on-close Windows Job Object. Dropping the
+/// `OwnedProcess` terminates the owned tree; no detachable handle exists.
+pub struct OwnedProcess {
+    child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    #[cfg(unix)]
+    group: Option<ProcessGroup>,
+    #[cfg(windows)]
+    job: Option<Job>,
 }
 
-#[cfg(windows)]
-async fn run_platform(
-    spec: ProcessSpec,
-    cancel: &mut oneshot::Receiver<()>,
-    observed_limit: u64,
-) -> Result<ProcessOutput, flint_core::FlintError> {
-    windows::run(spec, cancel, observed_limit).await
+impl OwnedProcess {
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    pub fn stdin_mut(&mut self) -> &mut Option<tokio::process::ChildStdin> {
+        &mut self.stdin
+    }
+
+    pub fn stdout_mut(&mut self) -> &mut Option<tokio::process::ChildStdout> {
+        &mut self.stdout
+    }
+
+    pub fn stderr_mut(&mut self) -> &mut Option<tokio::process::ChildStderr> {
+        &mut self.stderr
+    }
+
+    /// Wait for graceful exit. Containment guards are released only after the
+    /// child is reaped.
+    pub async fn wait(mut self) -> Result<i32, flint_core::FlintError> {
+        let status = self.child.wait().await.map_err(process_io_error)?;
+        self.release_guards();
+        Ok(status.code().unwrap_or(-1))
+    }
+
+    /// Forcefully terminate the owned tree (descendants included) and reap.
+    pub async fn terminate(&mut self) -> Result<(), flint_core::FlintError> {
+        self.signal_tree();
+        self.child.wait().await.map_err(process_io_error)?;
+        self.release_guards();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn signal_tree(&mut self) {
+        if let Some(group) = self.group.take() {
+            let _ = group.signal(libc::SIGKILL);
+        }
+    }
+
+    #[cfg(windows)]
+    fn signal_tree(&mut self) {
+        if let Some(job) = self.job.as_ref() {
+            job.terminate();
+        }
+    }
+
+    #[cfg(unix)]
+    fn release_guards(&mut self) {
+        self.group = None;
+    }
+
+    #[cfg(windows)]
+    fn release_guards(&mut self) {
+        self.job = None;
+    }
 }
 
-#[cfg(unix)]
-async fn run_platform(
-    spec: ProcessSpec,
-    cancel: &mut oneshot::Receiver<()>,
-    observed_limit: u64,
-) -> Result<ProcessOutput, flint_core::FlintError> {
-    use std::process::Stdio;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
-    use std::sync::Arc;
-    use tokio::io::AsyncWriteExt;
+impl Drop for OwnedProcess {
+    fn drop(&mut self) {
+        // Ownership invariant: drop may signal only this owned tree; the
+        // platform guards below close their own kernel ownership objects.
+        self.signal_tree();
+    }
+}
 
+/// Spawn a long-lived owned process from a validated spec.
+///
+/// The environment is cleared to exactly `spec.environment` and the child is
+/// placed under Flint's containment guard before any I/O can flow.
+pub fn spawn_owned(spec: &ProcessSpec) -> Result<OwnedProcess, flint_core::FlintError> {
+    validate_spec(spec)?;
     let mut command = tokio::process::Command::new(&spec.executable);
     command
         .args(&spec.args)
@@ -127,6 +190,8 @@ async fn run_platform(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+
+    #[cfg(unix)]
     // Ownership invariant: this callback runs in the child before exec and makes that child the owner of its new process group.
     unsafe {
         command.pre_exec(|| {
@@ -137,109 +202,160 @@ async fn run_platform(
             }
         });
     }
+
     let mut child = command.spawn().map_err(process_io_error)?;
-    let pid = child.id().ok_or_else(|| {
-        flint_core::FlintError::new(
-            flint_core::ErrorCode::CapabilitySpawnFailed,
-            "spawned process has no process ID",
-        )
-    })? as i32;
-    let group = ProcessGroup(pid);
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    match spec.stdin {
-        ProcessStdin::Closed => drop(stdin),
-        ProcessStdin::Bytes(bytes) => {
-            stdin.write_all(&bytes).await.map_err(process_io_error)?;
-            drop(stdin);
-        }
-    }
-    let mut child_stdout = child.stdout.take().expect("piped stdout");
-    let mut child_stderr = child.stderr.take().expect("piped stderr");
-    let observed = Arc::new(AtomicU64::new(0));
-    let limit_exceeded = Arc::new(AtomicBool::new(false));
-    let stdout_observed = observed.clone();
-    let stdout_exceeded = limit_exceeded.clone();
-    let stdout = tokio::spawn(async move {
-        read_limited(
-            &mut child_stdout,
-            observed_limit,
-            stdout_observed,
-            stdout_exceeded,
-            pid,
-        )
-        .await
+    #[cfg(unix)]
+    let group = child.id().map(ProcessGroup).or_else(|| {
+        // No PID means the child already exited; keep no guard.
+        None
     });
-    let stderr = tokio::spawn(async move {
-        read_limited(
-            &mut child_stderr,
-            observed_limit,
-            observed,
-            limit_exceeded.clone(),
-            pid,
-        )
-        .await
-    });
-    let (status, cancelled) = tokio::select! {
-        status = child.wait() => (status.map_err(process_io_error)?, false),
-        _ = cancel => {
-            group.signal(libc::SIGTERM)?;
-            let status = match tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await {
-                Ok(status) => status.map_err(process_io_error)?,
-                Err(_) => { group.signal(libc::SIGKILL)?; child.wait().await.map_err(process_io_error)? }
-            };
-            (status, true)
-        }
-    };
-    group.cleanup().await?;
-    let stdout = stdout
-        .await
-        .map_err(process_join_error)?
-        .map_err(process_io_error)?;
-    let stderr = stderr
-        .await
-        .map_err(process_join_error)?
-        .map_err(process_io_error)?;
-    let output_limit_exceeded = stdout.len() as u64 + stderr.len() as u64 > observed_limit;
-    Ok(ProcessOutput {
-        stdout,
-        stderr,
-        exit_code: status.code().unwrap_or(128 + libc::SIGKILL),
-        cancelled,
-        output_limit_exceeded,
+    #[cfg(windows)]
+    let job = Some(Job::attach(&child)?);
+    Ok(OwnedProcess {
+        stdin: child.stdin.take(),
+        stdout: child.stdout.take(),
+        stderr: child.stderr.take(),
+        child,
+        #[cfg(unix)]
+        group,
+        #[cfg(windows)]
+        job,
     })
 }
 
-#[cfg(unix)]
-async fn read_limited<R: tokio::io::AsyncRead + Unpin>(
-    reader: &mut R,
-    limit: u64,
-    observed: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    exceeded: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pid: i32,
-) -> std::io::Result<Vec<u8>> {
-    use std::sync::atomic::Ordering;
-    use tokio::io::AsyncReadExt;
-    let mut bytes = Vec::new();
-    let mut buffer = [0u8; 8192];
-    loop {
-        let read = reader.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&buffer[..read]);
-        if observed
-            .fetch_add(read as u64, Ordering::Relaxed)
-            .saturating_add(read as u64)
-            > limit
-            && !exceeded.swap(true, Ordering::Relaxed)
-        {
-            // Ownership invariant: the negative PID targets only the process group created for this owned child.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
+pub async fn run(
+    spec: ProcessSpec,
+    cancel: &mut oneshot::Receiver<()>,
+    observed_limit: u64,
+) -> Result<ProcessOutput, flint_core::FlintError> {
+    let mut process = spawn_owned(&spec)?;
+
+    if let ProcessStdin::Bytes(bytes) = &spec.stdin {
+        if let Some(stdin) = process.stdin_mut().as_mut() {
+            stdin.write_all(bytes).await.map_err(process_io_error)?;
         }
     }
-    Ok(bytes)
+    process.stdin = None;
+
+    let observed = Arc::new(AtomicU64::new(0));
+    let limit_exceeded = Arc::new(AtomicBool::new(false));
+    let signal = process.tree_signal();
+    let stdout_task = spawn_limited_reader(
+        process.stdout.take(),
+        observed_limit,
+        observed.clone(),
+        limit_exceeded.clone(),
+        signal.clone(),
+    );
+    let stderr_task = spawn_limited_reader(
+        process.stderr.take(),
+        observed_limit,
+        observed.clone(),
+        limit_exceeded.clone(),
+        signal,
+    );
+
+    let (exit_code, cancelled) = tokio::select! {
+        result = process.child.wait() => (result.map_err(process_io_error)?.code().unwrap_or(-1), false),
+        _ = cancel => {
+            process.terminate().await?;
+            (process.child.wait().await.map_err(process_io_error)?.code().unwrap_or(-1), true)
+        }
+    };
+    let stdout = stdout_task
+        .await
+        .map_err(process_join_error)?
+        .map_err(process_io_error)?;
+    let stderr = stderr_task
+        .await
+        .map_err(process_join_error)?
+        .map_err(process_io_error)?;
+    Ok(ProcessOutput {
+        stdout,
+        stderr,
+        exit_code,
+        cancelled,
+        output_limit_exceeded: limit_exceeded.load(Ordering::Relaxed),
+    })
+}
+
+fn spawn_limited_reader<R>(
+    reader: Option<R>,
+    limit: u64,
+    observed: Arc<AtomicU64>,
+    exceeded: Arc<AtomicBool>,
+    signal: TreeSignal,
+) -> tokio::task::JoinHandle<std::io::Result<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        let Some(mut reader) = reader else {
+            return Ok(bytes);
+        };
+        let mut buffer = [0u8; 8192];
+        loop {
+            let read = reader.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+            if observed
+                .fetch_add(read as u64, Ordering::Relaxed)
+                .saturating_add(read as u64)
+                > limit
+                && !exceeded.swap(true, Ordering::Relaxed)
+            {
+                signal.call();
+            }
+        }
+        Ok(bytes)
+    })
+}
+
+/// A cloneable callback that terminates one owned process tree. Only the
+/// guards belonging to the originating `OwnedProcess` are signaled.
+#[derive(Clone)]
+struct TreeSignal(Arc<dyn Fn() + Send + Sync>);
+
+impl TreeSignal {
+    fn call(&self) {
+        (self.0)();
+    }
+}
+
+impl OwnedProcess {
+    /// Captures this process's containment guards into a shareable signal.
+    fn tree_signal(&self) -> TreeSignal {
+        #[cfg(unix)]
+        {
+            let pid = self.group.as_ref().map(|group| group.0);
+            TreeSignal(Arc::new(move || {
+                // Ownership invariant: the captured PID is the root of the process group created by this supervisor.
+                if let Some(pid) = pid {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                }
+            }))
+        }
+        #[cfg(windows)]
+        {
+            let job = self.job.as_ref().map(|job| job.handle());
+            TreeSignal(Arc::new(move || {
+                // Ownership invariant: the captured HANDLE belongs to this supervisor's kill-on-close Job Object.
+                if let Some(job) = job {
+                    unsafe {
+                        windows_sys::Win32::System::JobObjects::TerminateJobObject(
+                            job as _,
+                            1,
+                        );
+                    }
+                }
+            }))
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -262,13 +378,6 @@ impl ProcessGroup {
                 .cleanup(false),
         )
     }
-    async fn cleanup(&self) -> Result<(), flint_core::FlintError> {
-        if self.signal(libc::SIGTERM)? {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            self.signal(libc::SIGKILL)?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(unix)]
@@ -281,6 +390,12 @@ impl Drop for ProcessGroup {
     }
 }
 
+#[cfg(windows)]
+mod windows_job;
+
+#[cfg(windows)]
+pub use windows_job::Job;
+
 #[cfg(unix)]
 fn process_io_error(error: std::io::Error) -> flint_core::FlintError {
     flint_core::FlintError::new(
@@ -290,7 +405,15 @@ fn process_io_error(error: std::io::Error) -> flint_core::FlintError {
     .construct("external_process")
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+pub(crate) fn process_io_error(error: std::io::Error) -> flint_core::FlintError {
+    flint_core::FlintError::new(
+        flint_core::ErrorCode::CapabilitySpawnFailed,
+        error.to_string(),
+    )
+    .construct("external_process")
+}
+
 fn process_join_error(error: tokio::task::JoinError) -> flint_core::FlintError {
     flint_core::FlintError::new(flint_core::ErrorCode::InternalError, error.to_string())
         .construct("process_output")
