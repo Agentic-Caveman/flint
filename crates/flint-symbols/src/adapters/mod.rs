@@ -42,6 +42,9 @@ pub struct AdapterInputs {
     pub target: String,
     pub components: BTreeMap<String, ResolvedComponent>,
     pub child_capabilities: BTreeMap<String, ResolvedChildCapability>,
+    pub catalog_version: String,
+    pub policy_fingerprint: String,
+    pub settings_fingerprint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +94,9 @@ pub struct AdapterProfile {
     pub child_capabilities: Vec<String>,
     pub gaps: Vec<String>,
     pub support: AdapterSupport,
+    pub catalog_version: String,
+    pub policy_fingerprint: String,
+    pub settings_fingerprint: String,
 }
 
 impl AdapterProfile {
@@ -112,6 +118,9 @@ impl AdapterProfile {
             initial_gaps: self.gaps,
             adapter_version: self.adapter_version,
             server_identity: self.server,
+            catalog_version: self.catalog_version,
+            policy_fingerprint: self.policy_fingerprint,
+            settings_fingerprint: self.settings_fingerprint,
             operation_id: operation_id.into(),
         }
     }
@@ -248,6 +257,9 @@ fn base_profile(language: LanguageKey, inputs: &AdapterInputs) -> AdapterProfile
         child_capabilities: Vec::new(),
         gaps: Vec::new(),
         support: AdapterSupport::all_v1_tools(),
+        catalog_version: inputs.catalog_version.clone(),
+        policy_fingerprint: inputs.policy_fingerprint.clone(),
+        settings_fingerprint: inputs.settings_fingerprint.clone(),
     }
 }
 

@@ -7,6 +7,7 @@ use flint_symbols::{
     SymbolError, SymbolErrorCode, SymbolKind, SymbolSemanticBackend, SymbolTarget,
     SymbolToolEngine, VersionedFile,
 };
+use flint_symbols::cache::CacheHitEvidence;
 use lsp_types::Position;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -18,6 +19,11 @@ struct FakeBackend {
     documents: BTreeMap<PathBuf, Value>,
     workspace: Value,
     references: Value,
+    document_calls: usize,
+    workspace_calls: usize,
+    reference_calls: usize,
+    cache_hits: Vec<CacheHitEvidence>,
+    advance_generation_on_document: bool,
 }
 
 #[async_trait]
@@ -31,6 +37,10 @@ impl SymbolSemanticBackend for FakeBackend {
         path: &Path,
         _cancellation: &SymbolCancellation,
     ) -> Result<SemanticDocumentResponse, SymbolError> {
+        self.document_calls += 1;
+        if self.advance_generation_on_document {
+            self.context.generation += 1;
+        }
         Ok(SemanticDocumentResponse {
             response: self
                 .documents
@@ -46,6 +56,7 @@ impl SymbolSemanticBackend for FakeBackend {
         _query: &str,
         _cancellation: &SymbolCancellation,
     ) -> Result<Value, SymbolError> {
+        self.workspace_calls += 1;
         Ok(self.workspace.clone())
     }
 
@@ -56,6 +67,7 @@ impl SymbolSemanticBackend for FakeBackend {
         _include_declaration: bool,
         _cancellation: &SymbolCancellation,
     ) -> Result<Value, SymbolError> {
+        self.reference_calls += 1;
         Ok(self.references.clone())
     }
 
@@ -68,6 +80,11 @@ impl SymbolSemanticBackend for FakeBackend {
             .get(path)
             .cloned()
             .ok_or_else(|| SymbolError::new(SymbolErrorCode::SourceUnreadable, "missing fixture"))
+    }
+
+    async fn record_cache_hit(&mut self, evidence: CacheHitEvidence) -> Result<(), SymbolError> {
+        self.cache_hits.push(evidence);
+        Ok(())
     }
 }
 
@@ -106,6 +123,9 @@ fn backend() -> FakeBackend {
             generation: 4,
             epoch: 9,
             adapter_version: 1,
+            catalog_version: "catalog-v1".into(),
+            policy_fingerprint: "policy-v1".into(),
+            settings_fingerprint: "settings-v1".into(),
             position_encoding: PositionEncoding::Utf16,
             server: ServerIdentity {
                 component_id: "fixture-lsp".into(),
@@ -124,6 +144,11 @@ fn backend() -> FakeBackend {
                 "start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}
             }}
         ]),
+        document_calls: 0,
+        workspace_calls: 0,
+        reference_calls: 0,
+        cache_hits: Vec::new(),
+        advance_generation_on_document: false,
     }
 }
 

@@ -1,6 +1,7 @@
 //! Host-neutral semantic symbol intelligence for Flint.
 
 pub mod catalog;
+pub mod cache;
 pub mod adapters;
 pub mod client;
 pub mod config;
@@ -56,7 +57,8 @@ pub use session::{
 };
 pub use tools::{
     BatchResult, BatchStatus, ReadQueryResult, ReferenceLocation, SemanticContext,
-    SemanticDocumentResponse, ServerIdentity, SymbolSemanticBackend, SymbolToolEngine,
+    SemanticCacheStats, SemanticDocumentResponse, ServerIdentity, SymbolSemanticBackend,
+    SymbolToolEngine,
 };
 pub use types::{
     CacheMetadata, CacheState, Completeness, FindReferencesQuery, FindReferencesRequest,

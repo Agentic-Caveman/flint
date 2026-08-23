@@ -160,6 +160,9 @@ fn adapter_inputs() -> AdapterInputs {
         target,
         components,
         child_capabilities,
+        catalog_version: "catalog-v1".into(),
+        policy_fingerprint: "policy-v1".into(),
+        settings_fingerprint: "settings-v1".into(),
     }
 }
 
@@ -441,6 +444,9 @@ async fn initialized_session_is_degraded_honestly_and_synchronizes_open_document
                 version: "1.0.0".into(),
                 entrypoint_sha256: "a".repeat(64),
             },
+            catalog_version: "fixture-catalog".into(),
+            policy_fingerprint: "fixture-policy".into(),
+            settings_fingerprint: "fixture-settings".into(),
             operation_id: "start-1".into(),
         },
         services,

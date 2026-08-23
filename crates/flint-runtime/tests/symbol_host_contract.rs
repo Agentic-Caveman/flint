@@ -4,10 +4,13 @@
 //! uninstall-in-use, and bounded tar.xz extraction.
 
 use flint_runtime::symbol_host::ComponentInstaller;
+use flint_runtime::project::ProjectRegistry;
+use flint_runtime::symbol_watcher::RuntimeSymbolWatcher;
 use flint_symbols::{sha256_hex, ComponentArtifactProvider, CatalogRecord};
 use async_trait::async_trait;
 use std::io::{Cursor, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
 const TARGET: &str = if cfg!(target_os = "windows") {
     "x86_64-pc-windows-msvc"
@@ -335,4 +338,35 @@ async fn tar_xz_extraction_is_bounded_and_rejects_traversal() {
     writer.write_all(&big_tar).unwrap();
     let bomb = writer.finish().unwrap();
     assert!(flint_runtime::archive::extract_tar_xz(&bomb, 100_000, 1024 * 1024).is_err());
+}
+
+#[tokio::test]
+async fn cache_watcher_publishes_project_relative_changes_and_coverage_loss() {
+    let workspace = tempfile::tempdir().unwrap();
+    let registry = ProjectRegistry::new();
+    let lease = registry.lease(workspace.path()).unwrap();
+    let mut watcher = RuntimeSymbolWatcher::start(&lease).unwrap();
+    std::fs::write(workspace.path().join("watched.rs"), b"fn watched() {}\n").unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = watcher.next_event().await.unwrap();
+            if event
+                .paths
+                .iter()
+                .any(|path| path.path == std::path::Path::new("watched.rs"))
+            {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(event.complete);
+    assert!(event.paths.iter().all(|path| !path.path.is_absolute()));
+
+    let lost = watcher.coverage_lost();
+    assert!(!lost.complete);
+    assert_eq!(lost.paths[0].kind, flint_core::MutationKind::CoverageLost);
+    assert!(lost.epoch > event.epoch);
 }

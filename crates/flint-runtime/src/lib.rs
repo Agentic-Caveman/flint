@@ -21,6 +21,8 @@ pub mod registry;
 pub mod search;
 #[cfg(feature = "symbols")]
 pub mod symbol_host;
+#[cfg(feature = "symbols")]
+pub mod symbol_watcher;
 
 pub use api::*;
 pub use host::*;

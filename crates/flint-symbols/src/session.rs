@@ -143,6 +143,9 @@ pub struct LanguageSessionConfig {
     pub initial_gaps: Vec<String>,
     pub adapter_version: u32,
     pub server_identity: ServerIdentity,
+    pub catalog_version: String,
+    pub policy_fingerprint: String,
+    pub settings_fingerprint: String,
     pub operation_id: String,
 }
 
@@ -475,6 +478,9 @@ impl LanguageSession {
             generation: self.generation,
             epoch: self.epoch,
             adapter_version: self.config.adapter_version,
+            catalog_version: self.config.catalog_version.clone(),
+            policy_fingerprint: self.config.policy_fingerprint.clone(),
+            settings_fingerprint: self.config.settings_fingerprint.clone(),
             position_encoding: self.position_encoding,
             server: self.config.server_identity.clone(),
         }
@@ -706,10 +712,34 @@ impl LanguageSession {
             language: self.config.language,
             generation: self.generation,
             lsp_methods,
+            cache_source_evidence_id: None,
+            cache_key_sha256: None,
+            no_new_lsp_request: false,
             outcome: outcome.into(),
             error_code,
             gaps,
         }).await;
+    }
+}
+
+impl LanguageSession {
+    pub(crate) async fn record_cache_hit(&self, hit: crate::cache::CacheHitEvidence) -> Result<(), SymbolError> {
+        self.services.evidence.record(SymbolOperationEvidence {
+            schema_version: 1,
+            evidence_id: hit.evidence_id,
+            operation_id: self.config.operation_id.clone(),
+            project: self.config.project.clone(),
+            mutation_epoch: self.epoch,
+            language: self.config.language,
+            generation: self.generation,
+            lsp_methods: Vec::new(),
+            cache_source_evidence_id: Some(hit.source_evidence_id),
+            cache_key_sha256: Some(hit.cache_key_sha256),
+            no_new_lsp_request: hit.no_new_lsp_request,
+            outcome: "cache_hit".into(),
+            error_code: None,
+            gaps: vec!["no_new_lsp_request".into()],
+        }).await
     }
 }
 
@@ -740,6 +770,9 @@ async fn record_pre_spawn_failure(
         language: config.language,
         generation,
         lsp_methods: Vec::new(),
+        cache_source_evidence_id: None,
+        cache_key_sha256: None,
+        no_new_lsp_request: false,
         outcome: "start_failed".into(),
         error_code: Some(error.code),
         gaps: Vec::new(),

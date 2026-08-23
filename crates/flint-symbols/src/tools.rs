@@ -1,11 +1,12 @@
 //! Batched semantic read tools, bounded result shaping, and opaque pagination.
 
 use crate::document::{decode_document, source_to_lsp_position, PositionEncoding, VersionedFile};
+use crate::cache::{BoundedLru, CacheHitEvidence, CacheStats};
 use crate::limits::{BODY_LIMIT_BYTES, RESULT_LIMIT_BYTES};
 use crate::name_path::{NameMatchMode, NamePath};
 use crate::normalize::{
-    normalize_flat, normalize_nested, parse_document_response, symbol_order, AddressRegistry,
-    NormalizeContext,
+    normalize_flat, normalize_nested, parse_document_response, remint_symbols, symbol_order,
+    AddressRegistry, NormalizeContext,
 };
 use crate::{
     CacheMetadata, CacheState, Completeness, FindReferencesQuery, FindReferencesRequest,
@@ -42,6 +43,9 @@ pub struct SemanticContext {
     pub generation: u64,
     pub epoch: u64,
     pub adapter_version: u32,
+    pub catalog_version: String,
+    pub policy_fingerprint: String,
+    pub settings_fingerprint: String,
     pub position_encoding: PositionEncoding,
     pub server: ServerIdentity,
 }
@@ -81,6 +85,10 @@ pub trait SymbolSemanticBackend: Send {
         path: &Path,
         cancellation: &SymbolCancellation,
     ) -> Result<VersionedFile, SymbolError>;
+
+    async fn record_cache_hit(&mut self, _evidence: CacheHitEvidence) -> Result<(), SymbolError> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -152,6 +160,10 @@ impl SymbolSemanticBackend for crate::LanguageSession {
         }
         self.read_versioned_file(path).await
     }
+
+    async fn record_cache_hit(&mut self, evidence: CacheHitEvidence) -> Result<(), SymbolError> {
+        crate::LanguageSession::record_cache_hit(self, evidence).await
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +227,7 @@ struct PageSpec<'a> {
     query_hash: &'a str,
     offset: usize,
     limit: usize,
+    cache: CacheMetadata,
 }
 
 #[derive(Default)]
@@ -320,16 +333,77 @@ impl CursorRegistry {
     }
 }
 
-#[derive(Default)]
 pub struct SymbolToolEngine {
     addresses: AddressRegistry,
     cursors: CursorRegistry,
+    documents: BoundedLru<String, CachedDocument>,
+    operations: BoundedLru<String, CachedOperation>,
     evidence_sequence: u64,
+}
+
+#[derive(Clone)]
+struct CachedDocument {
+    path: PathBuf,
+    symbols: Vec<NormalizedSymbol>,
+    source_evidence_id: String,
+}
+
+#[derive(Clone)]
+enum CachedOperation {
+    Symbols {
+        items: Vec<NormalizedSymbol>,
+        source_evidence_id: String,
+    },
+    References {
+        items: Vec<ReferenceLocation>,
+        source_evidence_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SemanticCacheStats {
+    pub documents: CacheStats,
+    pub operations: CacheStats,
+}
+
+impl Default for SymbolToolEngine {
+    fn default() -> Self {
+        Self {
+            addresses: AddressRegistry::default(),
+            cursors: CursorRegistry::default(),
+            documents: BoundedLru::new(2_000, 128 * 1024 * 1024),
+            operations: BoundedLru::new(512, 128 * 1024 * 1024),
+            evidence_sequence: 0,
+        }
+    }
 }
 
 impl SymbolToolEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn cache_stats(&self) -> SemanticCacheStats {
+        SemanticCacheStats {
+            documents: self.documents.stats(),
+            operations: self.operations.stats(),
+        }
+    }
+
+    pub fn apply_mutation(&mut self, event: &flint_core::WorkspaceMutationEventV2) {
+        self.operations.clear();
+        if !event.complete
+            || event
+                .paths
+                .iter()
+                .any(|path| path.kind == flint_core::MutationKind::CoverageLost)
+        {
+            self.documents.clear();
+        } else {
+            self.documents.remove_where(|_, entry| {
+                event.paths.iter().any(|path| path.path == entry.path)
+            });
+        }
     }
 
     pub async fn overview<B: SymbolSemanticBackend>(
@@ -367,24 +441,49 @@ impl SymbolToolEngine {
         }
         let query_hash = overview_hash(&query);
         let loaded = if let Some(cursor) = &query.cursor {
-            self.cursors.load(cursor, "overview", &query_hash, context)
+            self.cursors
+                .load(cursor, "overview", &query_hash, context)
+                .map(|(items, offset)| (items, offset, CacheMetadata { state: CacheState::Hit, source_evidence_id: None }))
         } else {
-            match self.normalized_document(backend, context, &query.path, cancellation).await {
-                Ok(mut symbols) => {
+            let cache_key = operation_key("overview", &query_hash, context);
+            match self.operations.get(&cache_key).cloned() {
+                Some(CachedOperation::Symbols { mut items, source_evidence_id }) => {
+                    if let Err(error) = remint_symbols(&mut items, &normalize_context(context), &mut self.addresses) {
+                        return failed_query(index, error, evidence, context);
+                    }
+                    let _ = backend.record_cache_hit(CacheHitEvidence {
+                        evidence_id: evidence.clone(),
+                        source_evidence_id: source_evidence_id.clone(),
+                        cache_key_sha256: cache_key.clone(),
+                        no_new_lsp_request: true,
+                    }).await;
+                    Ok((items, 0, CacheMetadata { state: CacheState::Hit, source_evidence_id: Some(source_evidence_id) }))
+                }
+                _ => match self.normalized_document(backend, context, &query.path, cancellation, &evidence).await {
+                Ok((mut symbols, document_source)) => {
                     trim_depth(&mut symbols, query.depth);
                     if let Some(kinds) = &query.kinds {
                         filter_symbol_tree(&mut symbols, kinds);
                     }
                     symbols.sort_by(symbol_order);
-                    Ok((symbols, 0))
+                    let bytes = cache_entry_size(&cache_key, &evidence, &symbols);
+                    self.operations.insert(cache_key, CachedOperation::Symbols {
+                        items: symbols.clone(),
+                        source_evidence_id: evidence.clone(),
+                    }, bytes);
+                    let cache = document_source.map_or(
+                        CacheMetadata { state: CacheState::Miss, source_evidence_id: None },
+                        |source| CacheMetadata { state: CacheState::Hit, source_evidence_id: Some(source) },
+                    );
+                    Ok((symbols, 0, cache))
                 }
                 Err(error) => Err(error),
-            }
+            }}
         };
         match loaded {
-            Ok((items, offset)) => self.symbol_page(items, PageSpec {
+            Ok((items, offset, cache)) => self.symbol_page(items, PageSpec {
                 index, evidence_id: evidence, context, kind: "overview", query_hash: &query_hash,
-                offset, limit: query.limit as usize,
+                offset, limit: query.limit as usize, cache,
             }),
             Err(error) => failed_query(index, error, evidence, context),
         }
@@ -427,14 +526,41 @@ impl SymbolToolEngine {
         }
         let query_hash = find_hash(&query);
         let loaded = if let Some(cursor) = &query.cursor {
-            self.cursors.load(cursor, "find", &query_hash, context)
+            self.cursors
+                .load(cursor, "find", &query_hash, context)
+                .map(|(items, offset)| (items, offset, CacheMetadata { state: CacheState::Hit, source_evidence_id: None }))
         } else {
-            self.find_items(backend, context, &query, cancellation).await.map(|items| (items, 0))
+            let cache_key = operation_key("find", &query_hash, context);
+            match self.operations.get(&cache_key).cloned() {
+                Some(CachedOperation::Symbols { mut items, source_evidence_id }) => {
+                    if let Err(error) = remint_symbols(&mut items, &normalize_context(context), &mut self.addresses) {
+                        return failed_query(index, error, evidence, context);
+                    }
+                    let _ = backend.record_cache_hit(CacheHitEvidence {
+                        evidence_id: evidence.clone(),
+                        source_evidence_id: source_evidence_id.clone(),
+                        cache_key_sha256: cache_key.clone(),
+                        no_new_lsp_request: true,
+                    }).await;
+                    Ok((items, 0, CacheMetadata { state: CacheState::Hit, source_evidence_id: Some(source_evidence_id) }))
+                }
+                _ => self.find_items(backend, context, &query, cancellation, &evidence).await.map(|(items, document_source)| {
+                    let bytes = cache_entry_size(&cache_key, &evidence, &items);
+                    self.operations.insert(cache_key, CachedOperation::Symbols {
+                        items: items.clone(), source_evidence_id: evidence.clone(),
+                    }, bytes);
+                    let cache = document_source.map_or(
+                        CacheMetadata { state: CacheState::Miss, source_evidence_id: None },
+                        |source| CacheMetadata { state: CacheState::Hit, source_evidence_id: Some(source) },
+                    );
+                    (items, 0, cache)
+                }),
+            }
         };
         match loaded {
-            Ok((items, offset)) => self.symbol_page(items, PageSpec {
+            Ok((items, offset, cache)) => self.symbol_page(items, PageSpec {
                 index, evidence_id: evidence, context, kind: "find", query_hash: &query_hash,
-                offset, limit: query.limit as usize,
+                offset, limit: query.limit as usize, cache,
             }),
             Err(error) => failed_query(index, error, evidence, context),
         }
@@ -446,11 +572,12 @@ impl SymbolToolEngine {
         context: &SemanticContext,
         query: &FindSymbolQuery,
         cancellation: &SymbolCancellation,
-    ) -> Result<Vec<NormalizedSymbol>, SymbolError> {
-        let mut symbols = if let Some(path) = query.path.as_deref().filter(|path| path.extension().is_some()) {
-            self.normalized_document(backend, context, path, cancellation).await?
+        evidence_id: &str,
+    ) -> Result<(Vec<NormalizedSymbol>, Option<String>), SymbolError> {
+        let (mut symbols, document_source) = if let Some(path) = query.path.as_deref().filter(|path| path.extension().is_some()) {
+            self.normalized_document(backend, context, path, cancellation, evidence_id).await?
         } else {
-            self.normalized_workspace(backend, context, &query.name_path, cancellation).await?
+            (self.normalized_workspace(backend, context, &query.name_path, cancellation).await?, None)
         };
         let mut flat = Vec::new();
         flatten_symbols(&symbols, &mut flat);
@@ -477,7 +604,7 @@ impl SymbolToolEngine {
         trim_depth(&mut matches, query.depth);
         matches.sort_by(symbol_order);
         symbols.clear();
-        Ok(matches)
+        Ok((matches, document_source))
     }
 
     pub async fn references<B: SymbolSemanticBackend>(
@@ -517,14 +644,34 @@ impl SymbolToolEngine {
         }
         let query_hash = references_hash(&query);
         let loaded = if let Some(cursor) = &query.cursor {
-            self.cursors.load(cursor, "references", &query_hash, context)
+            self.cursors
+                .load(cursor, "references", &query_hash, context)
+                .map(|(items, offset)| (items, offset, CacheMetadata { state: CacheState::Hit, source_evidence_id: None }))
         } else {
-            self.reference_items(backend, context, &query, cancellation).await.map(|items| (items, 0))
+            let cache_key = operation_key("references", &query_hash, context);
+            match self.operations.get(&cache_key).cloned() {
+                Some(CachedOperation::References { items, source_evidence_id }) => {
+                    let _ = backend.record_cache_hit(CacheHitEvidence {
+                        evidence_id: evidence.clone(),
+                        source_evidence_id: source_evidence_id.clone(),
+                        cache_key_sha256: cache_key.clone(),
+                        no_new_lsp_request: true,
+                    }).await;
+                    Ok((items, 0, CacheMetadata { state: CacheState::Hit, source_evidence_id: Some(source_evidence_id) }))
+                }
+                _ => self.reference_items(backend, context, &query, cancellation, &evidence).await.map(|items| {
+                    let bytes = cache_entry_size(&cache_key, &evidence, &items);
+                    self.operations.insert(cache_key, CachedOperation::References {
+                        items: items.clone(), source_evidence_id: evidence.clone(),
+                    }, bytes);
+                    (items, 0, CacheMetadata { state: CacheState::Miss, source_evidence_id: None })
+                }),
+            }
         };
         match loaded {
-            Ok((items, offset)) => self.reference_page(items, PageSpec {
+            Ok((items, offset, cache)) => self.reference_page(items, PageSpec {
                 index, evidence_id: evidence, context, kind: "references", query_hash: &query_hash,
-                offset, limit: query.limit as usize,
+                offset, limit: query.limit as usize, cache,
             }),
             Err(error) => failed_query(index, error, evidence, context),
         }
@@ -536,6 +683,7 @@ impl SymbolToolEngine {
         context: &SemanticContext,
         query: &FindReferencesQuery,
         cancellation: &SymbolCancellation,
+        evidence_id: &str,
     ) -> Result<Vec<ReferenceLocation>, SymbolError> {
         let (path, source_position) = match &query.target {
             SymbolTarget::SymbolId { symbol_id } => {
@@ -554,7 +702,7 @@ impl SymbolToolEngine {
                 (path.clone(), position)
             }
             SymbolTarget::NamePath { path, name_path } => {
-                let symbols = self.normalized_document(backend, context, path, cancellation).await?;
+                let (symbols, _) = self.normalized_document(backend, context, path, cancellation, evidence_id).await?;
                 let mut flat = Vec::new();
                 flatten_symbols(&symbols, &mut flat);
                 let wanted = NamePath::parse(name_path)?;
@@ -612,12 +760,33 @@ impl SymbolToolEngine {
         context: &SemanticContext,
         path: &Path,
         cancellation: &SymbolCancellation,
-    ) -> Result<Vec<NormalizedSymbol>, SymbolError> {
+        evidence_id: &str,
+    ) -> Result<(Vec<NormalizedSymbol>, Option<String>), SymbolError> {
         validate_relative(path)?;
+        let current_file = backend.read_versioned(path, cancellation).await?;
+        let cache_key = document_key(path, &current_file.identity, context);
+        if let Some(cached) = self.documents.get(&cache_key).cloned() {
+            let mut symbols = cached.symbols;
+            remint_symbols(&mut symbols, &normalize_context(context), &mut self.addresses)?;
+            let _ = backend.record_cache_hit(CacheHitEvidence {
+                evidence_id: evidence_id.into(),
+                source_evidence_id: cached.source_evidence_id.clone(),
+                cache_key_sha256: cache_key,
+                no_new_lsp_request: true,
+            }).await;
+            return Ok((symbols, Some(cached.source_evidence_id)));
+        }
         let response = backend.document_symbols(path, cancellation).await?;
+        if response.file.identity != current_file.identity {
+            return Err(SymbolError::new(SymbolErrorCode::AddressStale, "document changed during semantic response"));
+        }
+        let after = backend.context();
+        if after.generation != context.generation || after.epoch != context.epoch {
+            return Err(SymbolError::new(SymbolErrorCode::AddressStale, "semantic response belongs to a stale generation"));
+        }
         let file = decode_document(response.file)?;
         let normalize_context = normalize_context(context);
-        match parse_document_response(response.response)? {
+        let symbols = match parse_document_response(response.response)? {
             DocumentSymbolResponse::Nested(symbols) => {
                 normalize_nested(symbols, path, &file.text, &normalize_context, &mut self.addresses)
             }
@@ -634,7 +803,18 @@ impl SymbolToolEngine {
                 }
                 normalize_flat(prepared, &normalize_context, &mut self.addresses)
             }
-        }
+        }?;
+        let bytes = cache_entry_size(&cache_key, evidence_id, &symbols);
+        self.documents.insert(
+            cache_key,
+            CachedDocument {
+                path: path.to_path_buf(),
+                symbols: symbols.clone(),
+                source_evidence_id: evidence_id.into(),
+            },
+            bytes,
+        );
+        Ok((symbols, None))
     }
 
     async fn normalized_workspace<B: SymbolSemanticBackend>(
@@ -701,7 +881,7 @@ impl SymbolToolEngine {
         } else {
             None
         };
-        success_query(page.index, items, page.evidence_id, page.context, total, next_cursor, reasons)
+        success_query(items, total, next_cursor, reasons, page)
     }
 
     fn reference_page(
@@ -735,7 +915,7 @@ impl SymbolToolEngine {
         } else {
             None
         };
-        success_query(page.index, items, page.evidence_id, page.context, total, next_cursor, reasons)
+        success_query(items, total, next_cursor, reasons, page)
     }
 
     fn evidence_id(&mut self, operation: &str) -> String {
@@ -776,21 +956,19 @@ fn batch<T>(results: Vec<ReadQueryResult<T>>) -> BatchResult<T> {
 }
 
 fn success_query<T>(
-    query_index: usize,
     items: Vec<T>,
-    evidence_id: String,
-    context: &SemanticContext,
     total_count: usize,
     next_cursor: Option<String>,
     incomplete_reasons: Vec<IncompleteReason>,
+    page: PageSpec<'_>,
 ) -> ReadQueryResult<T> {
     ReadQueryResult {
-        query_index,
+        query_index: page.index,
         items,
         error: None,
-        evidence_id,
-        server: context.server.clone(),
-        cache: CacheMetadata { state: CacheState::Miss, source_evidence_id: None },
+        evidence_id: page.evidence_id,
+        server: page.context.server.clone(),
+        cache: page.cache,
         completeness: Completeness {
             complete: incomplete_reasons.is_empty(),
             incomplete_reasons,
@@ -886,6 +1064,56 @@ fn references_hash(query: &FindReferencesQuery) -> String {
 
 fn query_hash(query: &impl Serialize) -> String {
     crate::sha256_hex(&serde_json::to_vec(query).unwrap_or_default())
+}
+
+fn operation_key(kind: &str, query_hash: &str, context: &SemanticContext) -> String {
+    crate::sha256_hex(
+        format!(
+            "operation\0{kind}\0{query_hash}\0{}\0{:?}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+            context.project.project_id,
+            context.language,
+            context.generation,
+            context.epoch,
+            context.adapter_version,
+            context.catalog_version,
+            context.policy_fingerprint,
+            context.settings_fingerprint,
+            context.server.version,
+            context.server.entrypoint_sha256
+        )
+        .as_bytes(),
+    )
+}
+
+fn document_key(path: &Path, identity: &flint_core::FileIdentity, context: &SemanticContext) -> String {
+    let identity = serde_json::to_vec(identity).unwrap_or_default();
+    crate::sha256_hex(
+        [
+            b"document\0".as_slice(),
+            context.project.project_id.as_bytes(),
+            format!("\0{:?}\0{}\0{}\0", context.language, context.generation, context.adapter_version).as_bytes(),
+            context.server.entrypoint_sha256.as_bytes(),
+            b"\0",
+            context.settings_fingerprint.as_bytes(),
+            b"\0",
+            path.to_string_lossy().as_bytes(),
+            b"\0",
+            &identity,
+        ]
+        .concat()
+        .as_slice(),
+    )
+}
+
+fn serialized_size(value: &impl Serialize) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+fn cache_entry_size(key: &str, evidence_id: &str, value: &impl Serialize) -> usize {
+    key.len()
+        .saturating_add(evidence_id.len())
+        .saturating_add(serialized_size(value))
+        .saturating_add(std::mem::size_of::<usize>() * 3)
 }
 
 fn slice_source_range(text: &str, range: SourceRange, limit: usize) -> String {

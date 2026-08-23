@@ -294,6 +294,29 @@ pub(crate) fn symbol_order(left: &NormalizedSymbol, right: &NormalizedSymbol) ->
         .then(left.symbol_id.cmp(&right.symbol_id))
 }
 
+pub(crate) fn remint_symbols(
+    symbols: &mut [NormalizedSymbol],
+    context: &NormalizeContext<'_>,
+    registry: &mut AddressRegistry,
+) -> Result<(), SymbolError> {
+    for symbol in symbols {
+        symbol.symbol_id = registry.insert(SymbolAddress {
+            project_id: context.project_id.into(),
+            language: context.language,
+            server_component: context.server_component.into(),
+            server_version: context.server_version.into(),
+            generation: context.generation,
+            epoch: context.epoch,
+            path: symbol.path.clone(),
+            selection_range: symbol.selection_range,
+            kind: symbol.kind,
+            name_path: symbol.name_path.clone(),
+        })?;
+        remint_symbols(&mut symbol.children, context, registry)?;
+    }
+    Ok(())
+}
+
 fn normalize_kind(kind: lsp_types::SymbolKind) -> SymbolKind {
     use lsp_types::SymbolKind as L;
     if kind == L::FILE { SymbolKind::File }
