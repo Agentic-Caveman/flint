@@ -130,16 +130,17 @@ async fn canonical_path_aliasing_shares_one_session() {
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let runtime = runtime(recorded.clone());
 
-    let lease = runtime.open_project(&alias).await.unwrap();
+    let _lease = runtime.open_project(&alias).await.unwrap();
     runtime
         .execute(request("touch one.txt", &alias, state.path()))
         .await
         .unwrap();
 
-    let events = recorded.lock().unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].epoch, 1);
-    drop(events);
+    {
+        let events = recorded.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].epoch, 1);
+    }
 
     runtime
         .execute(request("touch two.txt", workspace.path(), state.path()))
