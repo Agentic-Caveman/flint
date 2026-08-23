@@ -32,6 +32,10 @@ flint-symbols = { path = "../flint-symbols", optional = true }
 [dev-dependencies]
 tempfile.workspace = true
 
+[[test]]
+name = "symbol_host_contract"
+required-features = ["symbols"]
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
