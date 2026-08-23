@@ -9,8 +9,9 @@ use std::path::PathBuf;
 pub enum MutationKind {
     Created,
     Modified,
-    Deleted,
+    Removed,
     Renamed,
+    CoverageLost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -92,6 +92,15 @@ fn project_and_mutation_v2_json_are_stable_camel_case() {
 }
 
 #[test]
+fn mutation_kinds_match_the_normative_v2_wire_names() {
+    assert_eq!(serde_json::to_value(MutationKind::Removed).unwrap(), json!("removed"));
+    assert_eq!(
+        serde_json::to_value(MutationKind::CoverageLost).unwrap(),
+        json!("coverage_lost")
+    );
+}
+
+#[test]
 fn normalized_symbol_and_completeness_json_match_public_schema() {
     let symbol: NormalizedSymbol = serde_json::from_value(json!({
         "symbolId": "sym_v1_example",
