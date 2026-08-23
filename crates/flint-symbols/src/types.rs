@@ -45,7 +45,7 @@ pub enum SymbolKind {
 }
 
 /// Languages with a pinned v1 adapter contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum LanguageKey {
     #[serde(rename = "rust")]
     Rust,

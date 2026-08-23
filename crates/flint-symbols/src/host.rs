@@ -9,6 +9,21 @@ use async_trait::async_trait;
 use flint_core::WorkspaceMutationEventV2;
 use std::path::{Path, PathBuf};
 
+/// Read-only directory access used by bounded detection. Listing returns one
+/// level; byte reads are capped by the caller so no source body can flow
+/// through this seam.
+#[async_trait]
+pub trait SymbolWorkspaceTreeReader: Send + Sync {
+    /// List one directory's entries (files and directories), deterministic order.
+    async fn list_dir(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<(PathBuf, bool)>, SymbolError>;
+    /// Read at most `max_bytes` of a file. Reading more is unnecessary for
+    /// marker verification and forbidden for source bodies here.
+    async fn read_capped(&self, path: &Path, max_bytes: usize) -> Result<Vec<u8>, SymbolError>;
+}
+
 #[async_trait]
 pub trait SymbolCapabilityResolver: Send + Sync {
     async fn capabilities(&self, language: LanguageKey) -> Result<Vec<String>, SymbolError>;
