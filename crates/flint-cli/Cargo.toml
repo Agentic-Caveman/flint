@@ -16,4 +16,6 @@ flint-runtime = { path = "../flint-runtime", features = ["symbols"] }
 flint-symbols = { path = "../flint-symbols" }
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile.workspace = true
+flint-testkit = { path = "../flint-testkit" }

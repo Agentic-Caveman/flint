@@ -21,7 +21,7 @@ use flint_symbols::{
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use flint_core::CanonicalProjectIdentity;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 
@@ -88,39 +88,6 @@ impl SymbolTrustProvider for Trusted {
     }
 }
 
-/// Resolve the fake-LSP fixture binary. `CARGO_BIN_EXE_*` is only defined
-/// inside flint-testkit's own targets, so fall back to the workspace target
-/// directory, building the fixture once if it is missing.
-pub fn fixture_lsp_path() -> PathBuf {
-    use std::path::PathBuf;
-    let mut path = PathBuf::from(std::env::var("CARGO_BIN_EXE_flint-fixture-lsp").unwrap_or_default());
-    if path.exists() {
-        return path;
-    }
-    let mut target = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    target.pop();
-    target.pop();
-    target.push("target");
-    target.push("debug");
-    #[cfg(windows)]
-    {
-        path = target.join("flint-fixture-lsp.exe");
-    }
-    #[cfg(not(windows))]
-    {
-        path = target.join("flint-fixture-lsp");
-    }
-    if !path.exists() {
-        let status = std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-            .args(["build", "--offline", "--locked", "-p", "flint-testkit", "--bin", "flint-fixture-lsp"])
-            .current_dir(target.parent().and_then(Path::parent).unwrap_or(Path::new(".")))
-            .status()
-            .expect("build fake LSP fixture");
-        assert!(status.success(), "failed to build flint-fixture-lsp");
-    }
-    path
-}
-
 pub struct FixtureSessions(pub std::sync::atomic::AtomicUsize);
 #[async_trait]
 impl SymbolSessionProvider for FixtureSessions {
@@ -135,7 +102,7 @@ impl SymbolSessionProvider for FixtureSessions {
             project: project.clone(),
             language,
             process: SymbolProcessSpec {
-                executable: fixture_lsp_path(),
+                executable: flint_testkit::fixture_lsp_path(),
                 args: vec!["normal".into()],
                 working_directory: host_execution_form(&project.canonical_root),
                 environment: BTreeMap::new(),

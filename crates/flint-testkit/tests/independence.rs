@@ -46,7 +46,16 @@ fn cargo_metadata_and_path_dependencies_are_workspace_local() {
     assert_eq!(actual_packages, expected_packages);
 
     let expected_path_dependencies = BTreeMap::from([
-        ("flint-cli", BTreeSet::from(["flint-core", "flint-protocol", "flint-runtime", "flint-symbols"])),
+        (
+            "flint-cli",
+            BTreeSet::from([
+                "flint-core",
+                "flint-protocol",
+                "flint-runtime",
+                "flint-symbols",
+                "flint-testkit",
+            ]),
+        ),
         ("flint-core", BTreeSet::new()),
         ("flint-mcp", BTreeSet::from(["flint-runtime", "flint-symbols"])),
         (

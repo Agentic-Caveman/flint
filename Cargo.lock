@@ -409,12 +409,14 @@ dependencies = [
 name = "flint-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "clap",
  "directories",
  "flint-core",
  "flint-protocol",
  "flint-runtime",
  "flint-symbols",
+ "flint-testkit",
  "serde_json",
  "tempfile",
  "tokio",

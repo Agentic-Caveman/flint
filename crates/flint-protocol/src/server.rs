@@ -156,8 +156,10 @@ where
 
     drop(frames_tx);
     drop(reader);
-    let _ = writer.await;
+    // Stop the event forwarder first: it holds a sender clone, so the
+    // writer can only observe channel closure once it is gone.
     forwarder.abort();
+    let _ = writer.await;
     result
 }
 
