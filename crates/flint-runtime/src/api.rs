@@ -108,6 +108,16 @@ pub struct FlintRuntimeBuilder {
     evidence: Option<Arc<dyn EvidenceSink>>,
     events: Option<Arc<dyn EventSink>>,
     mutations: Option<Arc<dyn WorkspaceMutationSink>>,
+    #[cfg(feature = "symbols")]
+    symbol_session_provider: Option<Arc<dyn crate::symbols::SymbolSessionProvider>>,
+    #[cfg(feature = "symbols")]
+    symbol_trust_provider: Option<Arc<dyn crate::symbols::SymbolTrustProvider>>,
+    #[cfg(feature = "symbols")]
+    symbol_approval_broker: Option<Arc<crate::symbols::SymbolApprovalBroker>>,
+    #[cfg(feature = "symbols")]
+    symbol_artifact_provider: Option<Arc<dyn flint_symbols::ComponentArtifactProvider>>,
+    #[cfg(feature = "symbols")]
+    symbol_state_root: Option<std::path::PathBuf>,
 }
 
 impl Default for FlintRuntimeBuilder {
@@ -123,6 +133,16 @@ impl FlintRuntimeBuilder {
             evidence: None,
             events: None,
             mutations: None,
+            #[cfg(feature = "symbols")]
+            symbol_session_provider: None,
+            #[cfg(feature = "symbols")]
+            symbol_trust_provider: None,
+            #[cfg(feature = "symbols")]
+            symbol_approval_broker: None,
+            #[cfg(feature = "symbols")]
+            symbol_artifact_provider: None,
+            #[cfg(feature = "symbols")]
+            symbol_state_root: None,
         }
     }
     pub fn policy_engine(mut self, value: Arc<dyn PolicyEngine>) -> Self {
@@ -145,6 +165,31 @@ impl FlintRuntimeBuilder {
         self.mutations = Some(value);
         self
     }
+    #[cfg(feature = "symbols")]
+    pub fn symbol_session_provider(mut self, value: Arc<dyn crate::symbols::SymbolSessionProvider>) -> Self {
+        self.symbol_session_provider = Some(value);
+        self
+    }
+    #[cfg(feature = "symbols")]
+    pub fn symbol_trust_provider(mut self, value: Arc<dyn crate::symbols::SymbolTrustProvider>) -> Self {
+        self.symbol_trust_provider = Some(value);
+        self
+    }
+    #[cfg(feature = "symbols")]
+    pub fn symbol_approval_broker(mut self, value: Arc<crate::symbols::SymbolApprovalBroker>) -> Self {
+        self.symbol_approval_broker = Some(value);
+        self
+    }
+    #[cfg(feature = "symbols")]
+    pub fn symbol_artifact_provider(mut self, value: Arc<dyn flint_symbols::ComponentArtifactProvider>) -> Self {
+        self.symbol_artifact_provider = Some(value);
+        self
+    }
+    #[cfg(feature = "symbols")]
+    pub fn symbol_state_root(mut self, value: std::path::PathBuf) -> Self {
+        self.symbol_state_root = Some(value);
+        self
+    }
     pub fn build(self) -> Result<FlintRuntime, crate::host::BuilderError> {
         let mut missing = Vec::new();
         if self.policy.is_none() {
@@ -165,6 +210,27 @@ impl FlintRuntimeBuilder {
         if !missing.is_empty() {
             return Err(crate::host::BuilderError { missing });
         }
+        #[cfg(feature = "symbols")]
+        let symbols = match (
+            self.symbol_session_provider,
+            self.symbol_trust_provider,
+            self.symbol_approval_broker,
+            self.symbol_artifact_provider,
+            self.symbol_state_root,
+        ) {
+            (Some(session), Some(trust), Some(approval), Some(artifacts), Some(state_root)) => {
+                Some(Arc::new(crate::symbols::SymbolRuntimeManager::new(
+                    session,
+                    trust,
+                    approval,
+                    artifacts,
+                    state_root,
+                    self.evidence.as_ref().unwrap().clone(),
+                    self.events.as_ref().unwrap().clone(),
+                )))
+            }
+            _ => None,
+        };
         Ok(FlintRuntime {
             services: RuntimeServices {
                 policy: self.policy.unwrap(),
@@ -173,6 +239,8 @@ impl FlintRuntimeBuilder {
                 events: self.events.unwrap(),
                 mutations: self.mutations.unwrap(),
                 projects: Arc::new(crate::project::ProjectRegistry::new()),
+                #[cfg(feature = "symbols")]
+                symbols,
             },
         })
     }
@@ -185,6 +253,8 @@ struct RuntimeServices {
     events: Arc<dyn EventSink>,
     mutations: Arc<dyn WorkspaceMutationSink>,
     projects: Arc<crate::project::ProjectRegistry>,
+    #[cfg(feature = "symbols")]
+    symbols: Option<Arc<crate::symbols::SymbolRuntimeManager>>,
 }
 impl Clone for RuntimeServices {
     fn clone(&self) -> Self {
@@ -195,12 +265,35 @@ impl Clone for RuntimeServices {
             events: self.events.clone(),
             mutations: self.mutations.clone(),
             projects: self.projects.clone(),
+            #[cfg(feature = "symbols")]
+            symbols: self.symbols.clone(),
         }
     }
 }
 
 pub struct FlintRuntime {
     services: RuntimeServices,
+}
+
+pub struct ProjectHandle {
+    lease: crate::project::ProjectLease,
+    #[cfg(feature = "symbols")]
+    symbols: Option<Arc<crate::symbols::ProjectSymbolState>>,
+}
+
+impl std::ops::Deref for ProjectHandle {
+    type Target = crate::project::ProjectLease;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lease
+    }
+}
+
+impl ProjectHandle {
+    #[cfg(feature = "symbols")]
+    pub fn symbols(&self) -> crate::symbols::ProjectSymbols {
+        crate::symbols::ProjectSymbols::new(self.symbols.clone(), self.lease.identity().clone())
+    }
 }
 impl FlintRuntime {
     pub fn builder() -> FlintRuntimeBuilder {
@@ -216,10 +309,28 @@ impl FlintRuntime {
 
     /// Acquire a project lease, joining any live session for the same
     /// canonical root.
-    pub async fn open_project(&self, root: &std::path::Path) -> Result<crate::project::ProjectLease, FlintError> {
-        self.services.projects.lease(root).map_err(|error| {
+    pub async fn open_project(&self, root: &std::path::Path) -> Result<ProjectHandle, FlintError> {
+        let lease = self.services.projects.lease(root).map_err(|error| {
             FlintError::new(ErrorCode::InternalError, format!("project open failed: {error}"))
+        })?;
+        #[cfg(feature = "symbols")]
+        let symbols = self
+            .services
+            .symbols
+            .as_ref()
+            .map(|manager| manager.project(&lease))
+            .transpose()
+            .map_err(|error| FlintError::new(ErrorCode::InternalError, error.message))?;
+        Ok(ProjectHandle {
+            lease,
+            #[cfg(feature = "symbols")]
+            symbols,
         })
+    }
+
+    #[cfg(feature = "symbols")]
+    pub fn symbol_approval_control(&self) -> Option<Arc<crate::symbols::SymbolApprovalBroker>> {
+        self.services.symbols.as_ref().map(|manager| manager.approval())
     }
 
     pub async fn start(&self, request: ExecutionRequest) -> Result<ExecutionHandle, FlintError> {

@@ -36,6 +36,10 @@ tempfile.workspace = true
 name = "symbol_host_contract"
 required-features = ["symbols"]
 
+[[test]]
+name = "symbol_transaction_contract"
+required-features = ["symbols"]
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 

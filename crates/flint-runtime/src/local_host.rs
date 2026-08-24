@@ -17,6 +17,8 @@ pub struct LocalHostOptions {
 }
 pub struct LocalHost {
     runtime: FlintRuntime,
+    #[cfg(feature = "symbols")]
+    symbol_approval: Arc<crate::symbols::SymbolApprovalBroker>,
 }
 
 impl LocalHost {
@@ -47,15 +49,25 @@ impl LocalHost {
             lock: Mutex::new(()),
         });
         let events = Arc::new(LocalEventSink);
-        let policy = Arc::new(LocalPolicy { workspace });
+        let policy = Arc::new(LocalPolicy { workspace: workspace.clone() });
         let resolver = Arc::new(LocalCapabilities { capabilities });
         let mutations = Arc::new(LocalMutationSink);
-        let runtime = FlintRuntime::builder()
+        let builder = FlintRuntime::builder()
             .policy_engine(policy)
             .capability_resolver(resolver)
             .evidence_sink(evidence)
             .event_sink(events)
-            .mutation_sink(mutations)
+            .mutation_sink(mutations);
+        #[cfg(feature = "symbols")]
+        let symbol_approval = Arc::new(crate::symbols::SymbolApprovalBroker::default());
+        #[cfg(feature = "symbols")]
+        let builder = builder
+            .symbol_session_provider(Arc::new(LocalSymbolSessions))
+            .symbol_trust_provider(Arc::new(LocalSymbolTrust { workspace }))
+            .symbol_approval_broker(symbol_approval.clone())
+            .symbol_artifact_provider(Arc::new(LocalSymbolArtifacts))
+            .symbol_state_root(state.clone());
+        let runtime = builder
             .build()
             .map_err(|e| {
                 FlintError::new(
@@ -63,10 +75,76 @@ impl LocalHost {
                     format!("missing host services: {:?}", e.missing),
                 )
             })?;
-        Ok(Self { runtime })
+        Ok(Self {
+            runtime,
+            #[cfg(feature = "symbols")]
+            symbol_approval,
+        })
     }
     pub fn runtime(&self) -> &FlintRuntime {
         &self.runtime
+    }
+    #[cfg(feature = "symbols")]
+    pub fn symbol_approval_control(&self) -> Arc<crate::symbols::SymbolApprovalBroker> {
+        self.symbol_approval.clone()
+    }
+}
+
+#[cfg(feature = "symbols")]
+struct LocalSymbolTrust {
+    workspace: PathBuf,
+}
+
+#[cfg(feature = "symbols")]
+#[async_trait]
+impl crate::symbols::SymbolTrustProvider for LocalSymbolTrust {
+    async fn is_trusted(&self, project: &flint_core::CanonicalProjectIdentity) -> bool {
+        project.canonical_root == self.workspace
+    }
+}
+
+#[cfg(feature = "symbols")]
+struct LocalSymbolSessions;
+
+#[cfg(feature = "symbols")]
+#[async_trait]
+impl crate::symbols::SymbolSessionProvider for LocalSymbolSessions {
+    async fn session_config(
+        &self,
+        _project: &flint_core::CanonicalProjectIdentity,
+        _language: flint_symbols::LanguageKey,
+    ) -> Result<flint_symbols::LanguageSessionConfig, flint_symbols::SymbolError> {
+        Err(flint_symbols::SymbolError::new(
+            flint_symbols::SymbolErrorCode::ComponentMissing,
+            "the standalone production component catalog is not installed",
+        ))
+    }
+}
+
+#[cfg(feature = "symbols")]
+struct LocalSymbolArtifacts;
+
+#[cfg(feature = "symbols")]
+#[async_trait]
+impl flint_symbols::ComponentArtifactProvider for LocalSymbolArtifacts {
+    async fn fetch_manifest(
+        &self,
+        _record: &flint_symbols::CatalogRecord,
+    ) -> Result<Vec<u8>, flint_symbols::SymbolError> {
+        Err(flint_symbols::SymbolError::new(
+            flint_symbols::SymbolErrorCode::ComponentMissing,
+            "no standalone catalog manifest is available",
+        ))
+    }
+
+    async fn fetch_artifact(
+        &self,
+        _record: &flint_symbols::CatalogRecord,
+    ) -> Result<Vec<u8>, flint_symbols::SymbolError> {
+        Err(flint_symbols::SymbolError::new(
+            flint_symbols::SymbolErrorCode::ComponentMissing,
+            "no standalone catalog artifact is available",
+        ))
     }
 }
 

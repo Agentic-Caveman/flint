@@ -103,6 +103,8 @@ pub enum RuntimeEvent {
         execution_id: String,
         outcome: crate::api::ExecutionOutcome,
     },
+    #[cfg(feature = "symbols")]
+    Symbol(flint_symbols::SymbolRuntimeEvent),
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

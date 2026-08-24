@@ -460,6 +460,14 @@ impl LanguageSession {
         self.generation
     }
 
+    pub fn set_initial_epoch(&mut self, epoch: u64) {
+        self.epoch = epoch;
+    }
+
+    pub fn mutation_epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub fn position_encoding(&self) -> PositionEncoding {
         self.position_encoding
     }

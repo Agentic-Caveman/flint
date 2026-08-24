@@ -24,6 +24,14 @@ impl RuntimeSymbolWatcher {
     /// Starts the watcher. Callers invoke this only after authoritative
     /// enablement; constructing an ordinary/disabled runtime owns no watcher.
     pub fn start(lease: &crate::project::ProjectLease) -> Result<Self, notify::Error> {
+        Self::start_parts(lease.identity(), lease.canonical_root(), lease.broker_arc())
+    }
+
+    pub(crate) fn start_parts(
+        _project: &flint_core::CanonicalProjectIdentity,
+        root: &Path,
+        broker: Arc<MutationBroker>,
+    ) -> Result<Self, notify::Error> {
         let (sender, events) = mpsc::channel(WATCHER_BUFFER);
         let overflow = Arc::new(AtomicBool::new(false));
         let callback_overflow = Arc::clone(&overflow);
@@ -32,13 +40,13 @@ impl RuntimeSymbolWatcher {
                 callback_overflow.store(true, Ordering::Release);
             }
         })?;
-        watcher.watch(lease.canonical_root(), RecursiveMode::Recursive)?;
+        watcher.watch(root, RecursiveMode::Recursive)?;
         Ok(Self {
             _watcher: watcher,
             events,
             overflow,
-            root: lease.canonical_root().to_path_buf(),
-            broker: lease.broker_arc(),
+            root: root.to_path_buf(),
+            broker,
             operation: AtomicU64::new(0),
         })
     }

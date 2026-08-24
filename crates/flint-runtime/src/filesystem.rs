@@ -496,6 +496,34 @@ pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(feature = "symbols")]
+pub(crate) fn read_host_bytes(path: &Path) -> Result<Option<Vec<u8>>, std::io::Error> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(feature = "symbols")]
+pub(crate) fn write_host_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension(format!("tmp-{}", TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)));
+    let result = (|| {
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+#[cfg(feature = "symbols")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransactionFault {
     AfterJournal,
