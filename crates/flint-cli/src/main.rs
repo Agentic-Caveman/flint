@@ -26,6 +26,13 @@ enum Command {
         #[arg(long = "state-dir")]
         state_dir: Option<PathBuf>,
     },
+    /// Serve the versioned symbol protocol over stdio for one project.
+    Serve {
+        #[arg(long = "project")]
+        project: PathBuf,
+        #[arg(long = "state-dir")]
+        state_dir: Option<PathBuf>,
+    },
     Version,
 }
 
@@ -123,6 +130,50 @@ async fn execute(cli: Cli) -> Result<i32, (i32, String)> {
             Ok(result
                 .shell_exit_code
                 .unwrap_or_else(|| runtime_exit_code(result.runtime_error.as_ref())))
+        }
+        Command::Serve { project, state_dir } => {
+            let state_root = state_dir.unwrap_or_else(default_state_root);
+            // The protocol bridge receives every runtime event; the server
+            // forwards only the symbol-plane subset to the client.
+            let (bridge, events) = flint_protocol::symbol_event_channel();
+            let host = match LocalHost::open_with_event_tee(
+                LocalHostOptions {
+                    workspace_root: project.clone(),
+                    state_root,
+                    noninteractive: true,
+                },
+                Some(bridge),
+            )
+            .await
+            {
+                Ok(host) => host,
+                Err(error) => {
+                    emit_error(cli.json, &error);
+                    return Err((runtime_exit_code(Some(&error)), error.message));
+                }
+            };
+            let handle = match host.runtime().open_project(&project).await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    emit_error(cli.json, &error);
+                    return Err((runtime_exit_code(Some(&error)), error.message));
+                }
+            };
+            let approvals: std::sync::Arc<dyn flint_symbols::SymbolApprovalControl> =
+                host.symbol_approval_control();
+            let bound_to = project
+                .canonicalize()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| project.display().to_string());
+            eprintln!("flint serve: bound to {bound_to}");
+            match flint_protocol::serve_stdio(handle.symbols(), approvals, events).await {
+                Ok(()) => Ok(0),
+                Err(flint_protocol::ServeError::ProtocolViolation(message)) => {
+                    eprintln!("flint serve: protocol violation: {message}");
+                    Err((65, message))
+                }
+                Err(flint_protocol::ServeError::Io(error)) => Err((70, error.to_string())),
+            }
         }
     }
 }

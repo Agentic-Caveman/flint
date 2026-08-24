@@ -23,6 +23,15 @@ pub struct LocalHost {
 
 impl LocalHost {
     pub async fn open(options: LocalHostOptions) -> Result<Self, FlintError> {
+        Self::open_with_event_tee(options, None).await
+    }
+
+    /// Open the local host with an additional event receiver (a protocol
+    /// server's bridge). Ordinary behavior is unchanged without one.
+    pub async fn open_with_event_tee(
+        options: LocalHostOptions,
+        event_tee: Option<Arc<dyn EventSink>>,
+    ) -> Result<Self, FlintError> {
         let workspace = crate::filesystem::canonicalize_or_create(&options.workspace_root)
             .map_err(|e| FlintError::new(flint_core::ErrorCode::IoDenied, e.to_string()))?;
         let prospective_state = crate::filesystem::canonicalize_for_create(&options.state_root)
@@ -48,7 +57,10 @@ impl LocalHost {
             path: state.join("evidence/events.jsonl"),
             lock: Mutex::new(()),
         });
-        let events = Arc::new(LocalEventSink);
+        let events: Arc<dyn EventSink> = match event_tee {
+            Some(tee) => Arc::new(TeeEventSink { sinks: vec![Arc::new(LocalEventSink), tee] }),
+            None => Arc::new(LocalEventSink),
+        };
         let policy = Arc::new(LocalPolicy { workspace: workspace.clone() });
         let resolver = Arc::new(LocalCapabilities { capabilities });
         let mutations = Arc::new(LocalMutationSink);
@@ -359,6 +371,18 @@ struct LocalEventSink;
 #[async_trait]
 impl EventSink for LocalEventSink {
     async fn emit(&self, _event: RuntimeEvent) -> Result<(), HostError> {
+        Ok(())
+    }
+}
+struct TeeEventSink {
+    sinks: Vec<Arc<dyn EventSink>>,
+}
+#[async_trait]
+impl EventSink for TeeEventSink {
+    async fn emit(&self, event: RuntimeEvent) -> Result<(), HostError> {
+        for sink in &self.sinks {
+            sink.emit(event.clone()).await?;
+        }
         Ok(())
     }
 }
