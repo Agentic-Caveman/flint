@@ -1240,18 +1240,24 @@ pub(crate) fn uri_path(root: &Path, uri: &str) -> Result<(PathBuf, bool), Symbol
     } else {
         PathBuf::from(format!("/{decoded}"))
     };
-    let root_key = root.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-    let path_key = absolute.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-    if path_key == root_key || path_key.starts_with(&(root_key + "/")) {
-        let relative = absolute.strip_prefix(root).map(Path::to_path_buf).unwrap_or_else(|_| {
-            let root_parts = root.components().count();
-            absolute.components().skip(root_parts).collect()
-        });
+    let root_text = normalized_path_key(root);
+    let path_text = normalized_path_key(&absolute);
+    if path_text == root_text || path_text.starts_with(&(root_text.clone() + "/")) {
+        let relative = PathBuf::from(path_text[root_text.len()..].trim_start_matches('/'));
         validate_relative(&relative)?;
         Ok((relative, false))
     } else {
         Ok((absolute, true))
     }
+}
+
+fn normalized_path_key(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let path = path
+        .strip_prefix("//?/UNC/")
+        .map(|path| format!("//{path}"))
+        .unwrap_or_else(|| path.strip_prefix("//?/").unwrap_or(&path).to_string());
+    path.trim_end_matches('/').to_ascii_lowercase()
 }
 
 fn percent_decode(value: &str) -> Result<String, SymbolError> {

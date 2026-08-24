@@ -50,6 +50,7 @@ fn cargo_metadata_and_path_dependencies_are_workspace_local() {
             "flint-cli",
             BTreeSet::from([
                 "flint-core",
+                "flint-mcp",
                 "flint-protocol",
                 "flint-runtime",
                 "flint-symbols",
@@ -57,7 +58,10 @@ fn cargo_metadata_and_path_dependencies_are_workspace_local() {
             ]),
         ),
         ("flint-core", BTreeSet::new()),
-        ("flint-mcp", BTreeSet::from(["flint-runtime", "flint-symbols"])),
+        (
+            "flint-mcp",
+            BTreeSet::from(["flint-core", "flint-runtime", "flint-symbols", "flint-testkit"]),
+        ),
         (
             "flint-protocol",
             BTreeSet::from(["flint-core", "flint-runtime", "flint-symbols", "flint-testkit"]),

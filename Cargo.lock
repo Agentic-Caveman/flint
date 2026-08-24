@@ -413,6 +413,7 @@ dependencies = [
  "clap",
  "directories",
  "flint-core",
+ "flint-mcp",
  "flint-protocol",
  "flint-runtime",
  "flint-symbols",
@@ -434,8 +435,16 @@ dependencies = [
 name = "flint-mcp"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "directories",
+ "flint-core",
  "flint-runtime",
  "flint-symbols",
+ "flint-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

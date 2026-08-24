@@ -44,6 +44,13 @@ pub enum Command {
         #[arg(long = "state-dir")]
         state_dir: Option<PathBuf>,
     },
+    /// Thin MCP stdio entrypoint (delegates to the flint-mcp adapter).
+    Mcp {
+        #[arg(long = "project")]
+        project: PathBuf,
+        #[arg(long = "state-dir")]
+        state_dir: Option<PathBuf>,
+    },
     /// Symbol Intelligence operator workflows (specification Section 22.3).
     Symbols {
         /// Project root; defaults to the current directory.
@@ -236,6 +243,9 @@ pub async fn run(cli: Cli) -> Result<i32, CommandFailure> {
         }
         Command::Serve { project, state_dir } => {
             commands::serve::run(project, state_dir.unwrap_or_else(default_state_root)).await
+        }
+        Command::Mcp { project, state_dir } => {
+            commands::mcp::run(project, state_dir.unwrap_or_else(default_state_root)).await
         }
         Command::Symbols { path, command } => {
             let workspace_root = path.unwrap_or_else(|| PathBuf::from("."));

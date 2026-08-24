@@ -57,8 +57,45 @@ async fn main() {
                     "selectionRange": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 15}}
                 }])).await
             }
-            "workspace/symbol" => respond(&mut writer, &message, json!([])).await,
+            "workspace/symbol" => {
+                if message["params"]["query"] == "slow" {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+                respond(&mut writer, &message, json!([])).await
+            }
             "textDocument/references" => respond(&mut writer, &message, json!([])).await,
+            "textDocument/prepareRename" => {
+                respond(
+                    &mut writer,
+                    &message,
+                    json!({
+                        "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 15}},
+                        "placeholder": "fixture_main"
+                    }),
+                )
+                .await
+            }
+            "textDocument/rename" => {
+                let uri = message["params"]["textDocument"]["uri"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let new_text = message["params"]["newName"].clone();
+                let mut changes = serde_json::Map::new();
+                changes.insert(
+                    uri,
+                    json!([{
+                        "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 15}},
+                        "newText": new_text
+                    }]),
+                );
+                respond(
+                    &mut writer,
+                    &message,
+                    json!({"changes": changes}),
+                )
+                .await
+            }
             "fixture/delay" => {
                 let millis = message["params"]["millis"].as_u64().unwrap_or(0);
                 tokio::time::sleep(std::time::Duration::from_millis(millis)).await;

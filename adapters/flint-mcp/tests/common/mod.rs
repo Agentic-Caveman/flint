@@ -1,0 +1,243 @@
+//! Shared harness for MCP contract tests: fixture-backed runtime plus a
+//! line-protocol peer.
+
+#![allow(dead_code)]
+
+use async_trait::async_trait;
+use flint_mcp::serve;
+use flint_runtime::process::host_execution_form;
+use flint_runtime::symbols::{SymbolApprovalBroker, SymbolSessionProvider, SymbolTrustProvider};
+use flint_runtime::{
+    AuthorizationRequest, CapabilityResolution, CapabilityResolver, EventSink, EvidenceSink,
+    FlintRuntime, HostError, PolicyDecision, PolicyEngine, RuntimeEvent, WorkspaceMutationEvent,
+    WorkspaceMutationSink,
+};
+use flint_symbols::{
+    CatalogRecord, ComponentArtifactProvider, LanguageKey, LanguageSessionConfig, ServerCapability,
+    ServerIdentity, SymbolError, SymbolErrorCode, SymbolProcessSpec,
+};
+use flint_testkit::fixture_lsp_path;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::path::Path;
+use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+
+pub struct AllowAll;
+#[async_trait]
+impl PolicyEngine for AllowAll {
+    async fn evaluate(&self, _request: AuthorizationRequest) -> Result<PolicyDecision, HostError> {
+        Ok(PolicyDecision::Allow)
+    }
+}
+
+pub struct NoCapabilities;
+#[async_trait]
+impl CapabilityResolver for NoCapabilities {
+    async fn resolve(
+        &self,
+        _request: flint_runtime::CapabilityRequest,
+    ) -> Result<CapabilityResolution, HostError> {
+        Ok(CapabilityResolution::Unknown)
+    }
+}
+
+pub struct NoopEvidence;
+#[async_trait]
+impl EvidenceSink for NoopEvidence {
+    async fn append(&self, _event: flint_runtime::evidence::EvidenceEvent) -> Result<(), HostError> {
+        Ok(())
+    }
+}
+
+pub struct NoopEvents;
+#[async_trait]
+impl EventSink for NoopEvents {
+    async fn emit(&self, _event: RuntimeEvent) -> Result<(), HostError> {
+        Ok(())
+    }
+}
+
+pub struct NoopMutations;
+#[async_trait]
+impl WorkspaceMutationSink for NoopMutations {
+    async fn append(&self, _event: WorkspaceMutationEvent) -> Result<(), HostError> {
+        Ok(())
+    }
+}
+
+pub struct NoArtifacts;
+#[async_trait]
+impl ComponentArtifactProvider for NoArtifacts {
+    async fn fetch_manifest(&self, _record: &CatalogRecord) -> Result<Vec<u8>, SymbolError> {
+        Err(SymbolError::new(SymbolErrorCode::ComponentMissing, "not used"))
+    }
+    async fn fetch_artifact(&self, _record: &CatalogRecord) -> Result<Vec<u8>, SymbolError> {
+        Err(SymbolError::new(SymbolErrorCode::ComponentMissing, "not used"))
+    }
+}
+
+pub struct Trusted;
+#[async_trait]
+impl SymbolTrustProvider for Trusted {
+    async fn is_trusted(&self, _project: &CanonicalProjectIdentityAlias) -> bool {
+        true
+    }
+}
+
+pub type CanonicalProjectIdentityAlias = flint_core::CanonicalProjectIdentity;
+
+pub struct FixtureSessions(pub std::sync::atomic::AtomicUsize);
+#[async_trait]
+impl SymbolSessionProvider for FixtureSessions {
+    async fn session_config(
+        &self,
+        project: &CanonicalProjectIdentityAlias,
+        language: LanguageKey,
+    ) -> Result<LanguageSessionConfig, SymbolError> {
+        use std::sync::atomic::Ordering;
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Ok(LanguageSessionConfig {
+            project: project.clone(),
+            language,
+            process: SymbolProcessSpec {
+                executable: fixture_lsp_path(),
+                args: vec!["normal".into()],
+                working_directory: host_execution_form(&project.canonical_root),
+                environment: BTreeMap::new(),
+            },
+            initialization_options: json!({}),
+            server_configuration: json!([]),
+            workspace_folders: json!([]),
+            required_capabilities: vec![
+                ServerCapability::DocumentSymbols,
+                ServerCapability::References,
+                ServerCapability::Rename,
+                ServerCapability::PrepareRename,
+            ],
+            optional_capabilities: vec![ServerCapability::WorkspaceSymbols],
+            expected_notifications: Vec::new(),
+            initial_gaps: Vec::new(),
+            adapter_version: 1,
+            server_identity: ServerIdentity {
+                component_id: "fixture".into(),
+                version: "1".into(),
+                entrypoint_sha256: "a".repeat(64),
+            },
+            catalog_version: "fixture-catalog".into(),
+            policy_fingerprint: "fixture-policy".into(),
+            settings_fingerprint: "fixture-settings".into(),
+            operation_id: "mcp-fixture-session".into(),
+        })
+    }
+}
+
+pub fn base_builder() -> flint_runtime::FlintRuntimeBuilder {
+    FlintRuntime::builder()
+        .policy_engine(Arc::new(AllowAll))
+        .capability_resolver(Arc::new(NoCapabilities))
+        .evidence_sink(Arc::new(NoopEvidence))
+        .event_sink(Arc::new(NoopEvents))
+        .mutation_sink(Arc::new(NoopMutations))
+        .symbol_session_provider(Arc::new(FixtureSessions(
+            std::sync::atomic::AtomicUsize::new(0),
+        )))
+        .symbol_trust_provider(Arc::new(Trusted))
+        .symbol_approval_broker(Arc::new(SymbolApprovalBroker::default()))
+        .symbol_artifact_provider(Arc::new(NoArtifacts))
+        .symbol_state_root(std::env::temp_dir().join("flint-mcp-test-state"))
+}
+
+pub fn rust_workspace() -> tempfile::TempDir {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir(workspace.path().join("src")).unwrap();
+    std::fs::write(workspace.path().join("Cargo.toml"), b"[package]\nname='fixture'\n").unwrap();
+    std::fs::write(workspace.path().join("src/main.rs"), b"fn fixture_main() {}\n").unwrap();
+    workspace
+}
+
+/// One live MCP session over a duplex pair.
+pub struct McpSession {
+    pub reader: flint_mcp::wire::LineReader<ReadHalf<DuplexStream>>,
+    pub writer: WriteHalf<DuplexStream>,
+    pub server: tokio::task::JoinHandle<Result<(), SymbolError>>,
+}
+
+pub async fn start_session(runtime: &FlintRuntime, workspace: &Path) -> McpSession {
+    let project = runtime.open_project(workspace).await.unwrap();
+    start_with_symbols(project.symbols())
+}
+
+pub fn start_with_symbols(symbols: flint_runtime::symbols::ProjectSymbols) -> McpSession {
+    let (client_io, peer_io) = tokio::io::duplex(4096);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (peer_read, peer_writer) = tokio::io::split(peer_io);
+    let server = tokio::spawn(serve(client_read, client_write, symbols));
+    McpSession {
+        reader: flint_mcp::wire::LineReader::new(peer_read),
+        writer: peer_writer,
+        server,
+    }
+}
+
+impl McpSession {
+    pub async fn send_value(&mut self, message: &Value) {
+        self.send_line(message).await;
+    }
+
+    pub async fn send_request(&mut self, id: u64, method: &str, params: Value) {
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.send_line(&message).await;
+    }
+
+    pub async fn send_line(&mut self, message: &Value) {
+        use tokio::io::AsyncWriteExt;
+        let mut line = serde_json::to_vec(message).unwrap();
+        line.push(b'\n');
+        self.writer.write_all(&line).await.unwrap();
+        self.writer.flush().await.unwrap();
+    }
+
+    pub async fn send_raw(&mut self, bytes: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        self.writer.write_all(bytes).await.unwrap();
+        self.writer.flush().await.unwrap();
+    }
+
+    /// Reads one complete line and parses it; tolerates (and skips over)
+    /// notifications when `expect_notification` is false.
+    pub async fn recv_message(&mut self) -> Value {
+        loop {
+            let value = self
+                .reader
+                .read_message()
+                .await
+                .expect("bounded read")
+                .expect("a present line");
+            if value.get("method").is_none() {
+                return value;
+            }
+        }
+    }
+
+    pub async fn recv_any(&mut self) -> Value {
+        self
+            .reader
+            .read_message()
+            .await
+            .expect("bounded read")
+            .expect("a present line")
+    }
+
+    pub async fn finish(self) -> Result<(), SymbolError> {
+        drop(self.writer);
+        drop(self.reader);
+        self.server.await.unwrap()
+    }
+}
+
+pub fn modern_discover_params() -> Value {
+    json!({
+        "_meta": {"io.modelcontextprotocol": {"protocolVersion": "2026-07-28"}},
+    })
+}

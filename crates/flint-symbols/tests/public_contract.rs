@@ -101,6 +101,25 @@ fn mutation_kinds_match_the_normative_v2_wire_names() {
 }
 
 #[test]
+fn opaque_and_name_path_targets_use_public_camel_case_fields() {
+    assert_eq!(
+        serde_json::to_value(flint_symbols::SymbolTarget::SymbolId {
+            symbol_id: "sym_v1_fixture".into(),
+        })
+        .unwrap(),
+        json!({"symbolId": "sym_v1_fixture"})
+    );
+    assert_eq!(
+        serde_json::to_value(flint_symbols::SymbolTarget::NamePath {
+            path: std::path::PathBuf::from("src/lib.rs"),
+            name_path: "Service/run".into(),
+        })
+        .unwrap(),
+        json!({"path": "src/lib.rs", "namePath": "Service/run"})
+    );
+}
+
+#[test]
 fn normalized_symbol_and_completeness_json_match_public_schema() {
     let symbol: NormalizedSymbol = serde_json::from_value(json!({
         "symbolId": "sym_v1_example",

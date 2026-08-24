@@ -656,8 +656,19 @@ impl LanguageSession {
     }
 
     pub(crate) fn document_uri(&self, path: &Path) -> String {
-        let path = self.config.project.canonical_root.join(path).to_string_lossy().replace('\\', "/");
-        format!("file:///{}", path.trim_start_matches('/'))
+        let path = self
+            .config
+            .project
+            .canonical_root
+            .join(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if let Some(unc) = path.strip_prefix("//?/UNC/") {
+            format!("file://{unc}")
+        } else {
+            let path = path.strip_prefix("//?/").unwrap_or(&path);
+            format!("file:///{}", path.trim_start_matches('/'))
+        }
     }
 
     async fn close_document(&mut self, path: &Path) -> Result<(), SymbolError> {

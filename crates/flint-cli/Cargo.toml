@@ -11,6 +11,7 @@ directories.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 flint-core = { path = "../flint-core" }
+flint-mcp = { path = "../../adapters/flint-mcp" }
 flint-protocol = { path = "../flint-protocol" }
 flint-runtime = { path = "../flint-runtime", features = ["symbols"] }
 flint-symbols = { path = "../flint-symbols" }

@@ -167,9 +167,11 @@ pub enum SymbolTarget {
     },
     NamePath {
         path: PathBuf,
+        #[serde(rename = "namePath")]
         name_path: String,
     },
     SymbolId {
+        #[serde(rename = "symbolId")]
         symbol_id: String,
     },
 }

@@ -38,7 +38,15 @@ pub fn fixture_lsp_path() -> std::path::PathBuf {
     let path = target.join("flint-fixture-lsp.exe");
     #[cfg(not(windows))]
     let path = target.join("flint-fixture-lsp");
-    if !path.exists() {
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("bin")
+        .join("flint-fixture-lsp.rs");
+    let stale = match (std::fs::metadata(&source), std::fs::metadata(&path)) {
+        (Ok(source), Ok(binary)) => source.modified().ok() > binary.modified().ok(),
+        _ => true,
+    };
+    if stale {
         let status = std::process::Command::new(
             std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()),
         )
