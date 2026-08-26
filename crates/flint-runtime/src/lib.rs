@@ -11,6 +11,7 @@ pub mod evidence;
 pub mod executor;
 pub mod fetch;
 pub mod filesystem;
+pub mod find;
 pub mod host;
 pub mod local_host;
 pub mod policy;

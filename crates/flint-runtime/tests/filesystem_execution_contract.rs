@@ -26,7 +26,7 @@ async fn filesystem_builtins_redirections_globs_and_search_are_governed() {
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(std::fs::read(workspace.path().join("combined.txt")).unwrap(), b"Flint\nRuntime\n");
     assert!(workspace.path().join("moved.txt").is_file());
-    assert_eq!(String::from_utf8(result.stdout.retained).unwrap(), "combined.txt\nmoved.txt\n");
+    assert_eq!(String::from_utf8(result.stdout.retained).unwrap(), "./combined.txt\n./moved.txt\n");
 
     let result = host.runtime().execute(request("rm moved.txt; test -e moved.txt", workspace.path(), state.path())).await.unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Completed);

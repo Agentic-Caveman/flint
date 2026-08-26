@@ -60,7 +60,7 @@ async fn builtin_options_and_pipeline_semantics_are_executable() {
     assert_eq!(run(&host, "grep -r -E 'Flint|agent' dir", workspace.path(), state.path()).await, b"Flint nested\n");
     assert_eq!(run(&host, "grep -v runtime words.txt", workspace.path(), state.path()).await, b"flint agent\n");
     assert_eq!(run(&host, "printf 'b\\0a\\0' | xargs -0 -n 1 echo", workspace.path(), state.path()).await, b"b\na\n");
-    assert_eq!(run(&host, "find . -name '*.txt' -type f -maxdepth 1", workspace.path(), state.path()).await, b"a.txt\nwords.txt\n");
+    assert_eq!(run(&host, "find . -name '*.txt' -type f -maxdepth 1", workspace.path(), state.path()).await, b"./a.txt\n./words.txt\n");
     assert_eq!(run(&host, "test 7 -ge 7 && test Flint != flint && true", workspace.path(), state.path()).await, b"");
     assert!(String::from_utf8(run(&host, "sha256sum a.txt", workspace.path(), state.path()).await).unwrap().ends_with("  a.txt\n"));
     assert_eq!(run(&host, "wc -l -w -c words.txt", workspace.path(), state.path()).await, b"2 4 26 words.txt\n");

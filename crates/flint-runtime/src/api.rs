@@ -1043,8 +1043,13 @@ fn builtin_authorizations(
             if paths.is_empty() { requests.push(read(".")?); } else { for path in paths { requests.push(read(path)?); } }
         }
         "find" => {
-            let roots = args.iter().take_while(|arg| !arg.starts_with('-')).collect::<Vec<_>>();
-            if roots.is_empty() { requests.push(read(".")?); } else { for root in roots { requests.push(read(root)?); } }
+            // Roots come from the AUTHORITATIVE parse, never a take-while
+            // guess: expression tokens (`(`, `)`, `!`) and predicate values
+            // are not paths, and asking policy about them fabricates denials.
+            let roots = crate::find::parse_find(args)
+                .map(|validated| validated.starts)
+                .unwrap_or_else(|_| vec![".".to_string()]);
+            if roots.is_empty() { requests.push(read(".")?); } else { for root in &roots { requests.push(read(root)?); } }
         }
         "test" if args.first().map(|arg| matches!(arg.as_str(), "-e" | "-f" | "-d" | "-s")).unwrap_or(false) => if let Some(path) = args.get(1) { requests.push(read(path)?); },
         "mkdir" | "touch" => for path in positional() { requests.push(write(path)?); },

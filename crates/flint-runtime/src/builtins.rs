@@ -913,34 +913,8 @@ pub fn run_builtin(
             let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
         }
         "find" => {
-            let mut roots = Vec::new(); let mut name = None; let mut entry_type = None; let mut max_depth = None; let mut index = 0;
-            while index < args.len() { match args[index].as_str() {
-                "-name" => { index += 1; name = Some(args.get(index).ok_or_else(|| FlintError::new(ErrorCode::ParseError, "find -name requires a pattern"))?.as_str()); }
-                "-type" => { index += 1; entry_type = Some(crate::search::parse_type(args.get(index).ok_or_else(|| FlintError::new(ErrorCode::ParseError, "find -type requires f or d"))?)?); }
-                "-maxdepth" => { index += 1; max_depth = Some(args.get(index).ok_or_else(|| FlintError::new(ErrorCode::ParseError, "find -maxdepth requires a number"))?.parse().map_err(|_| FlintError::new(ErrorCode::ParseError, "invalid find maxdepth"))?); }
-                "-a" => {}
-                value if value.starts_with('-') => return Err(unsupported_option(value)),
-                value => roots.push(value),
-            } index += 1; }
-            if roots.is_empty() { roots.push("."); }
-            let mut found = Vec::new();
-            for root in roots { found.extend(crate::search::find(filesystem, cwd, Path::new(root), name, entry_type, max_depth)?); }
-            found.sort(); found.dedup();
-            let display_root = filesystem.resolve_existing(cwd, Path::new("."))?;
-            let mut bytes = found
-                .into_iter()
-                .map(|path| {
-                    let relative = path.strip_prefix(&display_root).unwrap_or(&path);
-                    if relative.as_os_str().is_empty() {
-                        ".".to_string()
-                    } else {
-                        relative.to_string_lossy().into_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-                .into_bytes();
-            if !bytes.is_empty() { bytes.push(b'\n'); }
+            let validated = crate::find::parse_find(args)?;
+            let bytes = crate::find::run_find(filesystem, cwd, &validated)?;
             Ok(output(bytes, 0, cwd))
         }
         "test" => {
