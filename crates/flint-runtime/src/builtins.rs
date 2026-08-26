@@ -19,6 +19,8 @@ pub const FOUNDATION_BUILTINS: &[&str] = &[
     "head",
     "tail",
     "wc",
+    "diff",
+    "du",
     "sort",
     "uniq",
     "grep",
@@ -117,6 +119,252 @@ fn output(stdout: Vec<u8>, code: i32, cwd: &Path) -> BuiltinOutput {
         code,
         cwd: cwd.to_path_buf(),
         mutations: Vec::new(),
+    }
+}
+
+fn output_with_stderr(stderr: Vec<u8>, code: i32, cwd: &Path) -> BuiltinOutput {
+    BuiltinOutput {
+        stdout: Vec::new(),
+        stderr,
+        code,
+        cwd: cwd.to_path_buf(),
+        mutations: Vec::new(),
+    }
+}
+
+fn diff_range(start: usize, len: usize) -> String {
+    if len == 1 {
+        start.to_string()
+    } else {
+        format!("{start},{}", start + len - 1)
+    }
+}
+
+fn push_diff_line(out: &mut Vec<u8>, prefix: &[u8], line: &[u8]) {
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(line);
+    if !line.ends_with(b"\n") {
+        out.push(b'\n');
+        out.extend_from_slice(b"\\ No newline at end of file\n");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DiffOp {
+    Equal,
+    Delete,
+    Insert,
+}
+
+fn diff_ops(left: &[&[u8]], right: &[&[u8]]) -> Vec<DiffOp> {
+    let n = left.len() as isize;
+    let m = right.len() as isize;
+    let max = (n + m) as usize;
+    if max == 0 {
+        return Vec::new();
+    }
+
+    let offset = max as isize + 1;
+    let index = |k: isize| (k + offset) as usize;
+    let mut frontier = vec![0isize; max * 2 + 3];
+    frontier[index(1)] = 0;
+    let mut trace = Vec::new();
+
+    for distance in 0..=max as isize {
+        trace.push(frontier.clone());
+        for k in (-distance..=distance).step_by(2) {
+            let mut x = if k == -distance
+                || (k != distance && frontier[index(k - 1)] < frontier[index(k + 1)])
+            {
+                frontier[index(k + 1)]
+            } else {
+                frontier[index(k - 1)] + 1
+            };
+            let mut y = x - k;
+            while x < n && y < m && left[x as usize] == right[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            frontier[index(k)] = x;
+            if x == n && y == m {
+                let mut x = n;
+                let mut y = m;
+                let mut reversed = Vec::with_capacity(max);
+                for previous_distance in (1..=distance).rev() {
+                    let previous = &trace[previous_distance as usize];
+                    let k = x - y;
+                    let previous_k = if k == -previous_distance
+                        || (k != previous_distance
+                            && previous[index(k - 1)] < previous[index(k + 1)])
+                    {
+                        k + 1
+                    } else {
+                        k - 1
+                    };
+                    let previous_x = previous[index(previous_k)];
+                    let previous_y = previous_x - previous_k;
+                    while x > previous_x && y > previous_y {
+                        reversed.push(DiffOp::Equal);
+                        x -= 1;
+                        y -= 1;
+                    }
+                    if x == previous_x {
+                        reversed.push(DiffOp::Insert);
+                        y -= 1;
+                    } else {
+                        reversed.push(DiffOp::Delete);
+                        x -= 1;
+                    }
+                }
+                while x > 0 && y > 0 {
+                    reversed.push(DiffOp::Equal);
+                    x -= 1;
+                    y -= 1;
+                }
+                while x > 0 {
+                    reversed.push(DiffOp::Delete);
+                    x -= 1;
+                }
+                while y > 0 {
+                    reversed.push(DiffOp::Insert);
+                    y -= 1;
+                }
+                reversed.reverse();
+                return reversed;
+            }
+        }
+    }
+    unreachable!("Myers diff must reach the end of both inputs")
+}
+
+fn push_diff_hunk(
+    out: &mut Vec<u8>,
+    left_lines: &[&[u8]],
+    right_lines: &[&[u8]],
+    left_start: usize,
+    left_end: usize,
+    right_start: usize,
+    right_end: usize,
+) {
+    let left_len = left_end - left_start;
+    let right_len = right_end - right_start;
+    match (left_len, right_len) {
+        (0, 0) => {}
+        (0, _) => {
+            out.extend_from_slice(
+                format!("{left_start}a{}\n", diff_range(right_start + 1, right_len)).as_bytes(),
+            );
+            for line in &right_lines[right_start..right_end] {
+                push_diff_line(out, b"> ", line);
+            }
+        }
+        (_, 0) => {
+            out.extend_from_slice(
+                format!("{}d{right_start}\n", diff_range(left_start + 1, left_len)).as_bytes(),
+            );
+            for line in &left_lines[left_start..left_end] {
+                push_diff_line(out, b"< ", line);
+            }
+        }
+        _ => {
+            out.extend_from_slice(
+                format!(
+                    "{}c{}\n",
+                    diff_range(left_start + 1, left_len),
+                    diff_range(right_start + 1, right_len)
+                )
+                .as_bytes(),
+            );
+            for line in &left_lines[left_start..left_end] {
+                push_diff_line(out, b"< ", line);
+            }
+            out.extend_from_slice(b"---\n");
+            for line in &right_lines[right_start..right_end] {
+                push_diff_line(out, b"> ", line);
+            }
+        }
+    }
+}
+
+fn normal_diff(left: &[u8], right: &[u8]) -> Vec<u8> {
+    let left_lines = left.split_inclusive(|byte| *byte == b'\n').collect::<Vec<_>>();
+    let right_lines = right.split_inclusive(|byte| *byte == b'\n').collect::<Vec<_>>();
+    let mut out = Vec::new();
+    let mut left_position = 0usize;
+    let mut right_position = 0usize;
+    let mut hunk_start = None;
+
+    for op in diff_ops(&left_lines, &right_lines) {
+        match op {
+            DiffOp::Equal => {
+                if let Some((left_start, right_start)) = hunk_start.take() {
+                    push_diff_hunk(
+                        &mut out,
+                        &left_lines,
+                        &right_lines,
+                        left_start,
+                        left_position,
+                        right_start,
+                        right_position,
+                    );
+                }
+                left_position += 1;
+                right_position += 1;
+            }
+            DiffOp::Delete => {
+                hunk_start.get_or_insert((left_position, right_position));
+                left_position += 1;
+            }
+            DiffOp::Insert => {
+                hunk_start.get_or_insert((left_position, right_position));
+                right_position += 1;
+            }
+        }
+    }
+    if let Some((left_start, right_start)) = hunk_start {
+        push_diff_hunk(
+            &mut out,
+            &left_lines,
+            &right_lines,
+            left_start,
+            left_position,
+            right_start,
+            right_position,
+        );
+    }
+    out
+}
+
+fn du_size(filesystem: &FileSystem, cwd: &Path, path: &Path) -> Result<u64, FlintError> {
+    let metadata = filesystem.entry_metadata(cwd, path)?;
+    if metadata.is_file() {
+        return Ok(metadata.len());
+    }
+    if !metadata.is_dir() {
+        return Ok(metadata.len());
+    }
+    let mut total = 0u64;
+    for entry in filesystem.read_dir(cwd, path)? {
+        total = total.saturating_add(du_size(filesystem, cwd, &entry)?);
+    }
+    Ok(total)
+}
+
+fn human_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return bytes.to_string();
+    }
+    const UNITS: &[&str] = &["K", "M", "G", "T", "P"];
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value < 10.0 {
+        format!("{value:.1}{}", UNITS[unit])
+    } else {
+        format!("{:.0}{}", value.ceil(), UNITS[unit])
     }
 }
 
@@ -354,6 +602,56 @@ pub fn run_builtin(
             }
             vals.push(paths.first().cloned().unwrap_or_default().to_string());
             Ok(output(format!("{}\n", vals.join(" ")).into_bytes(), 0, cwd))
+        }
+        "diff" => {
+            if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
+                return Err(unsupported_option(option));
+            }
+            if args.len() != 2 {
+                return Err(FlintError::new(ErrorCode::ParseError, "diff requires two files"));
+            }
+            let left = match read_path(filesystem, &args[0], cwd) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return Ok(output_with_stderr(
+                        format!("diff: {}: unable to read\n", args[0]).into_bytes(),
+                        2,
+                        cwd,
+                    ))
+                }
+            };
+            let right = match read_path(filesystem, &args[1], cwd) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return Ok(output_with_stderr(
+                        format!("diff: {}: unable to read\n", args[1]).into_bytes(),
+                        2,
+                        cwd,
+                    ))
+                }
+            };
+            if left == right {
+                Ok(output(Vec::new(), 0, cwd))
+            } else {
+                Ok(output(normal_diff(&left, &right), 1, cwd))
+            }
+        }
+        "du" => {
+            if args.len() != 2 || args[0] != "-sh" {
+                if let Some(option) = args.iter().find(|arg| arg.starts_with('-') && *arg != "-sh") {
+                    return Err(unsupported_option(option));
+                }
+                return Err(FlintError::new(ErrorCode::ParseError, "du supports only -sh <path>"));
+            }
+            let path = &args[1];
+            match du_size(filesystem, cwd, Path::new(path)) {
+                Ok(bytes) => Ok(output(format!("{}\t{path}\n", human_size(bytes)).into_bytes(), 0, cwd)),
+                Err(_) => Ok(output_with_stderr(
+                    format!("du: {path}: unable to read\n").into_bytes(),
+                    1,
+                    cwd,
+                )),
+            }
         }
         "sort" => {
             let mut reverse = false;

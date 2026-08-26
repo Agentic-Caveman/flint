@@ -1034,6 +1034,8 @@ fn builtin_authorizations(
             if let Some(path) = path { requests.push(read(path)?); }
         }
         "wc" | "sort" => if let Some(path) = positional().last() { requests.push(read(path)?); },
+        "diff" => for path in positional() { requests.push(read(path)?); },
+        "du" => if let Some(path) = positional().last() { requests.push(read(path)?); },
         "sha256sum" => if let Some(path) = args.first().filter(|path| !path.starts_with('-')) { requests.push(read(path)?); },
         "grep" => for path in positional().into_iter().skip(1) { requests.push(read(path)?); },
         "ls" => {
@@ -1051,13 +1053,13 @@ fn builtin_authorizations(
         "mv" if positional().len() == 2 => { let paths = positional(); requests.push(read(paths[0])?); requests.push(delete(paths[0])?); requests.push(write(paths[1])?); }
         "fetch" => if let Some(index) = args.iter().position(|arg| arg == "-o") { if let Some(path) = args.get(index + 1) { requests.push(write(path)?); } }
         "zip" if args.len() >= 2 && !args[0].starts_with('-') && args[1..].iter().all(|value| !value.starts_with('-')) => { requests.push(write(&args[0])?); for path in &args[1..] { requests.push(read(path)?); } }
-        "unzip" if !args.is_empty() && !args[0].starts_with('-') => {
-            requests.push(read(&args[0])?);
-            let destination = args.iter().position(|arg| arg == "-d").and_then(|index| args.get(index + 1)).map(String::as_str).unwrap_or(".");
+        "unzip" => {
+            let (source, destination) = parse_unzip_args(args)?;
+            requests.push(read(source)?);
             requests.push(write(destination)?);
             requests.push(AuthorizationRequest::ArchiveExpand {
                 execution_id: execution_id.to_string(),
-                source: filesystem.lexical(cwd, std::path::Path::new(&args[0])),
+                source: filesystem.lexical(cwd, std::path::Path::new(source)),
                 destination: filesystem.lexical(cwd, std::path::Path::new(destination)),
             });
         }
@@ -1091,6 +1093,50 @@ async fn run_fetch_builtin(execution_id: &str, args: &[String], cwd: &std::path:
     Ok((result, response.authorized_urls))
 }
 
+fn parse_unzip_args(args: &[String]) -> Result<(&str, &str), FlintError> {
+    let mut index = 0usize;
+    while matches!(args.get(index).map(String::as_str), Some("-o" | "-q")) {
+        index += 1;
+    }
+    let source = args
+        .get(index)
+        .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "unzip requires an archive"))?;
+    if source.starts_with('-') {
+        return Err(FlintError::new(
+            ErrorCode::UnsupportedOption,
+            format!("unsupported option: {source}"),
+        ));
+    }
+    index += 1;
+    let destination = match args.get(index).map(String::as_str) {
+        None => ".",
+        Some("-d") => {
+            let destination = args
+                .get(index + 1)
+                .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "unzip -d requires a directory"))?;
+            if index + 2 != args.len() {
+                let extra = &args[index + 2];
+                if extra.starts_with('-') {
+                    return Err(FlintError::new(
+                        ErrorCode::UnsupportedOption,
+                        format!("unsupported option: {extra}"),
+                    ));
+                }
+                return Err(FlintError::new(ErrorCode::ParseError, "unzip accepts one archive"));
+            }
+            destination.as_str()
+        }
+        Some(option) if option.starts_with('-') => {
+            return Err(FlintError::new(
+                ErrorCode::UnsupportedOption,
+                format!("unsupported option: {option}"),
+            ))
+        }
+        Some(_) => return Err(FlintError::new(ErrorCode::ParseError, "unzip accepts one archive")),
+    };
+    Ok((source.as_str(), destination))
+}
+
 fn run_archive_builtin(name: &str, args: &[String], cwd: &std::path::Path, limits: &ExecutionLimits, filesystem: &crate::filesystem::FileSystem) -> Result<BuiltinOutput, FlintError> {
     let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: cwd.to_path_buf(), mutations: Vec::new() };
     match name {
@@ -1102,9 +1148,7 @@ fn run_archive_builtin(name: &str, args: &[String], cwd: &std::path::Path, limit
             result.mutations.push(filesystem.write(cwd, std::path::Path::new(&args[0]), &bytes, false)?);
         }
         "unzip" => {
-            let source = args.first().ok_or_else(|| FlintError::new(ErrorCode::ParseError, "unzip requires an archive"))?;
-            if source.starts_with('-') { return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {source}"))); }
-            let destination = match args.get(1).map(String::as_str) { None => ".", Some("-d") => args.get(2).ok_or_else(|| FlintError::new(ErrorCode::ParseError, "unzip -d requires a directory"))?, Some(option) => return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {option}"))) };
+            let (source, destination) = parse_unzip_args(args)?;
             let entries = crate::archive::extract_zip(&filesystem.read(cwd, std::path::Path::new(source))?, limits.archive_entries, limits.archive_expanded_bytes)?;
             result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?;
         }

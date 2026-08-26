@@ -4,7 +4,7 @@ use flint_runtime::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn install_capability(state: &Path, executable: &Path, digest: &str) {
@@ -205,4 +205,101 @@ async fn cancellation_and_ordered_descriptor_duplication_are_owned() {
     let result = handle.wait().await.unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Cancelled);
     assert_eq!(result.runtime_error.unwrap().cleanup_complete, Some(true));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "manual probe; set FLINT_RUFF_PATH and FLINT_PIP_PATH to run"]
+async fn real_installed_external_capabilities() {
+    let Some(ruff) = std::env::var_os("FLINT_RUFF_PATH").map(PathBuf::from) else {
+        return;
+    };
+    let Some(pip) = std::env::var_os("FLINT_PIP_PATH").map(PathBuf::from) else {
+        return;
+    };
+
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let ruff_sha256 = digest(&ruff);
+    let pip_sha256 = digest(&pip);
+
+    let registry = serde_json::json!({
+        "schemaVersion": 1,
+        "commands": {
+            "ruff": {
+                "executable": &ruff,
+                "sha256": ruff_sha256,
+                "environment": {}
+            },
+            "pip": {
+                "executable": &pip,
+                "sha256": pip_sha256,
+                "environment": {}
+            }
+        }
+    });
+    std::fs::write(
+        state.path().join("capabilities-v1.json"),
+        serde_json::to_vec(&registry).unwrap(),
+    )
+    .unwrap();
+
+    let host = host(workspace.path(), state.path()).await;
+    let mut environment = BTreeMap::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        environment.insert("PATH".into(), path.to_string_lossy().into_owned());
+    }
+
+    for (name, executable) in [("ruff", ruff), ("pip", pip)] {
+        let mut flint_request = request(
+            &format!("{name} --version"),
+            workspace.path(),
+            state.path(),
+        );
+        flint_request.environment = environment.clone();
+        let flint = host
+            .runtime()
+            .execute(flint_request)
+            .await
+            .unwrap_or_else(|error| panic!("{name} Flint execution failed: {error:?}"));
+
+        assert_eq!(
+            flint.outcome,
+            ExecutionOutcome::Completed,
+            "{name} did not complete through Flint: {:?}",
+            flint.runtime_error
+        );
+
+        let direct = std::process::Command::new(executable)
+            .arg("--version")
+            .current_dir(workspace.path())
+            .env_clear()
+            .envs(&environment)
+            .output()
+            .unwrap_or_else(|error| panic!("{name} direct execution failed: {error}"));
+        let direct_exit = direct
+            .status
+            .code()
+            .unwrap_or_else(|| panic!("{name} direct execution ended without an exit code"));
+
+        assert_eq!(
+            flint.shell_exit_code,
+            Some(direct_exit),
+            "{name} exit status differs between Flint and direct execution"
+        );
+        assert_eq!(
+            flint.stdout.retained, direct.stdout,
+            "{name} stdout differs between Flint and direct execution"
+        );
+        assert_eq!(
+            flint.stderr.retained, direct.stderr,
+            "{name} stderr differs between Flint and direct execution"
+        );
+
+        println!(
+            "{name}: exit={direct_exit}, stdout={:?}, stderr={:?}",
+            String::from_utf8_lossy(&flint.stdout.retained),
+            String::from_utf8_lossy(&flint.stderr.retained),
+        );
+    }
 }

@@ -54,6 +54,35 @@ async fn zip_and_tar_round_trip_through_the_filesystem_broker() {
 }
 
 #[tokio::test]
+async fn unzip_accepts_overwrite_and_quiet_flags_before_archive() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("source.txt"), "Flint").unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "zip bundle.zip source.txt; unzip -o -q bundle.zip -d out; cat out/source.txt".into(),
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert_eq!(result.stdout.retained, b"Flint");
+    assert!(result.stderr.retained.is_empty());
+}
+
+#[tokio::test]
 async fn unsafe_archive_fails_before_destination_mutation() {
     let workspace = tempfile::tempdir().unwrap(); let state = tempfile::tempdir().unwrap();
     let archive = std::fs::File::create(workspace.path().join("bad.zip")).unwrap(); let mut writer = zip::ZipWriter::new(archive);

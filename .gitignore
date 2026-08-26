@@ -6,4 +6,5 @@
 /vendor-config.txt
 /the_cave/
 /vendor/
+/reports/
 *.rs.bk

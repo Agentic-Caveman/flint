@@ -35,6 +35,134 @@ async fn filesystem_builtins_redirections_globs_and_search_are_governed() {
 }
 
 #[tokio::test]
+async fn diff_two_files_preserves_normal_output_and_exit_convention() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("same-a.txt"), "same\n").unwrap();
+    std::fs::write(workspace.path().join("same-b.txt"), "same\n").unwrap();
+    std::fs::write(workspace.path().join("before.txt"), "before\n").unwrap();
+    std::fs::write(workspace.path().join("after.txt"), "after\n").unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let same = host
+        .runtime()
+        .execute(request("diff same-a.txt same-b.txt", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(same.outcome, ExecutionOutcome::Completed, "{same:?}");
+    assert_eq!(same.shell_exit_code, Some(0));
+    assert!(same.stdout.retained.is_empty());
+    assert!(same.stderr.retained.is_empty());
+
+    let different = host
+        .runtime()
+        .execute(request("diff before.txt after.txt", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(different.outcome, ExecutionOutcome::Completed, "{different:?}");
+    assert_eq!(different.shell_exit_code, Some(1));
+    assert_eq!(different.stdout.retained, b"1c1\n< before\n---\n> after\n");
+    assert!(different.stderr.retained.is_empty());
+}
+
+#[tokio::test]
+async fn diff_two_files_emits_separate_normal_diff_hunks() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("before.txt"), "a\nb\nc\nd\ne\n").unwrap();
+    std::fs::write(workspace.path().join("after.txt"), "a\nB\nc\nD\ne\n").unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request("diff before.txt after.txt", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.shell_exit_code, Some(1));
+    assert_eq!(
+        result.stdout.retained,
+        b"2c2\n< b\n---\n> B\n4c4\n< d\n---\n> D\n"
+    );
+    assert!(result.stderr.retained.is_empty());
+}
+
+#[tokio::test]
+async fn diff_read_error_returns_shell_error_status_and_deterministic_stderr() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("present.txt"), "present\n").unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request("diff present.txt missing.txt", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.shell_exit_code, Some(2));
+    assert!(result.stdout.retained.is_empty());
+    assert_eq!(result.stderr.retained, b"diff: missing.txt: unable to read\n");
+}
+
+#[tokio::test]
+async fn du_sh_reports_recursive_workspace_size_in_human_readable_form() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("one.bin"), vec![b'a'; 1024]).unwrap();
+    std::fs::create_dir(workspace.path().join("nested")).unwrap();
+    std::fs::write(workspace.path().join("nested/two.bin"), vec![b'b'; 512]).unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request("du -sh .", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert_eq!(result.stdout.retained, b"1.5K\t.\n");
+    assert!(result.stderr.retained.is_empty());
+
+    let small = host
+        .runtime()
+        .execute(request("du -sh nested/two.bin", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(small.outcome, ExecutionOutcome::Completed, "{small:?}");
+    assert_eq!(small.shell_exit_code, Some(0));
+    assert_eq!(small.stdout.retained, b"512\tnested/two.bin\n");
+    assert!(small.stderr.retained.is_empty());
+}
+
+#[tokio::test]
 async fn workspace_escape_fails_closed_with_a_steer() {
     let parent = tempfile::tempdir().unwrap();
     let workspace = parent.path().join("workspace"); let state = parent.path().join("state");
