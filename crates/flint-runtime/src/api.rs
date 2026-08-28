@@ -382,11 +382,10 @@ async fn execute_request(
 ) -> Result<ExecutionResult, FlintError> {
     let ast = parse(&request.script)?;
     let filesystem = crate::filesystem::FileSystem::new(&request.cwd)?;
-    let variables = request.environment.clone();
-    let context = ExpansionContext {
-        variables: &variables,
-        home: variables.get("HOME").map(String::as_str),
-    };
+    // The shell's variable state. Seeded from the request environment and
+    // mutated by assignment words for the rest of the script, exactly as
+    // embedded's state.env persists across commands and pipelines.
+    let mut variables = request.environment.clone();
     let mut cwd = request.cwd.clone();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -422,6 +421,14 @@ async fn execute_request(
                 // completed pipeline.
                 let mut expansion_status = ExpansionStatus {
                     current: last_code,
+                    last_substitution: None,
+                };
+                // Word expansion sees the PRE-assignment environment:
+                // embedded expands every word before stripping assignment
+                // prefixes, so `X=1 Y=$X` gives Y the old X.
+                let context = ExpansionContext {
+                    variables: &variables,
+                    home: variables.get("HOME").map(String::as_str),
                 };
                 let mut words: Vec<String> = Vec::new();
                 for word in &command.words {
@@ -438,6 +445,7 @@ async fn execute_request(
                         &cancel_reason,
                         &mut evidence,
                         budget,
+                        &variables,
                         last_code,
                     )
                     .await
@@ -509,11 +517,30 @@ async fn execute_request(
                         }
                     }
                 }
+                // Assignment prefixes (embedded contract): the words were
+                // expanded with the pre-assignment environment; leading
+                // `NAME=value` words are now stripped and applied
+                // PERSISTENTLY — embedded's model has no temporary
+                // command-prefix scope (`X=1 cmd` and a bare `X=1` both
+                // mutate the shell env, "exactly as export does"). The
+                // command actually authorized is the post-assignment argv.
+                while words.first().is_some_and(|word| is_assignment(word)) {
+                    let assignment = words.remove(0);
+                    let (key, value) = assignment.split_once('=').unwrap();
+                    variables.insert(key.to_string(), value.to_string());
+                }
                 let name = words.first().cloned().unwrap_or_default();
                 let args = words.into_iter().skip(1).collect::<Vec<_>>();
+                // Redirection targets expand with the POST-assignment
+                // environment, exactly as embedded expands them after the
+                // assignment loop.
+                let redirect_context = ExpansionContext {
+                    variables: &variables,
+                    home: variables.get("HOME").map(String::as_str),
+                };
                 let redirections = prepare_redirections(
                     command,
-                    &context,
+                    &redirect_context,
                     &pipeline_cwd,
                     &filesystem,
                     &expansion_status,
@@ -530,7 +557,47 @@ async fn execute_request(
                     }
                 }
                 let (command_input, routes) = apply_input_redirections(&pipeline_input, &redirections, &filesystem, &pipeline_cwd)?;
-                let (result, command_kind) = if !FOUNDATION_BUILTINS.contains(&name.as_str()) {
+                let (result, command_kind) = if name.is_empty() {
+                    // An assignment-only command has no command of its own, so
+                    // it reports the status of the last substitution that
+                    // produced its value:
+                    //
+                    //   x=plain       -> 0
+                    //   x=$(false)    -> 1
+                    //
+                    // Returning a flat 0 would let `x=$(cmd)` claim success no
+                    // matter what the command did. (An argv that emptied for
+                    // other reasons — every word expanded to nothing — lands
+                    // here too, exactly as embedded's `if argv.is_empty()`.)
+                    let status = expansion_status.last_substitution.unwrap_or(0);
+                    record_evidence(
+                        &services,
+                        &events,
+                        &mut evidence,
+                        &budget.evidence,
+                        EvidenceEvent {
+                            execution_id: id.clone(),
+                            sequence: 0,
+                            kind: "command_finished".into(),
+                            fields: BTreeMap::from([
+                                ("command".into(), serde_json::Value::String("assignment".into())),
+                                ("kind".into(), serde_json::Value::String("builtin".into())),
+                                ("exitCode".into(), serde_json::Value::from(status)),
+                            ]),
+                        },
+                    )
+                    .await?;
+                    (
+                        BuiltinOutput {
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            code: status,
+                            cwd: pipeline_cwd.clone(),
+                            mutations: Vec::new(),
+                        },
+                        "builtin",
+                    )
+                } else if !FOUNDATION_BUILTINS.contains(&name.as_str()) {
                     let resolution = services
                         .capabilities
                         .resolve(CapabilityRequest {
@@ -1003,6 +1070,19 @@ struct SubstitutionOutput {
     stderr: Vec<u8>,
 }
 
+/// Whether an EXPANDED word is an assignment prefix (`NAME=value`): non-empty
+/// name of alphanumerics/underscores not starting with a digit. Mirrors
+/// embedded's `is_assignment` exactly.
+fn is_assignment(value: &str) -> bool {
+    value.split_once('=').is_some_and(|(key, _)| {
+        !key.is_empty()
+            && key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && !key.starts_with(|ch: char| ch.is_ascii_digit())
+    })
+}
+
 /// Why a command substitution could not produce its output. The caller turns
 /// these into the same structured results the outer execution would produce
 /// for the equivalent failure — a denial inside a substitution denies the
@@ -1027,6 +1107,10 @@ async fn run_command_substitutions(
     cancel_reason: &Arc<AtomicU8>,
     evidence: &mut Vec<EvidenceEvent>,
     budget: &ExecutionBudget,
+    // The enclosing shell's variable state at substitution time: the nested
+    // body sees a SNAPSHOT (embedded clones state.env per word), so inner
+    // assignments cannot leak outward.
+    variables: &BTreeMap<String, String>,
     // The enclosing shell's last completed pipeline status: the nested body's
     // `$?` starts here, exactly as embedded's `sub_state = state.clone()` does.
     outer_status: i32,
@@ -1051,7 +1135,7 @@ async fn run_command_substitutions(
             script: body,
             cwd: cwd.to_path_buf(),
             state_root: request.state_root.clone(),
-            environment: request.environment.clone(),
+            environment: variables.clone(),
             limits: nested_limits,
             correlation: request.correlation.clone(),
         };
@@ -1555,7 +1639,15 @@ fn prepare_redirections(
             )
             .at(redirection.target.span.clone()));
         }
-        let expanded = expand_word(&redirection.target, context, &[], &mut ExpansionStatus { current: status.current })?;
+        let expanded = expand_word(
+            &redirection.target,
+            context,
+            &[],
+            &mut ExpansionStatus {
+                current: status.current,
+                last_substitution: None,
+            },
+        )?;
         if expanded.fields.len() != 1 { return Err(FlintError::new(ErrorCode::InvalidExpansion, "redirection target must expand to one field").construct("redirection")); }
         let target = expanded.fields[0].clone();
         let fd = redirection.fd.unwrap_or(match redirection.kind { RedirectionKind::Read | RedirectionKind::DuplicateInput => 0, _ => 1 });

@@ -23,6 +23,10 @@ use std::collections::BTreeMap;
 pub struct ExpansionStatus {
     /// What `$?` expands to at this point in the expansion.
     pub current: i32,
+    /// The status of the last completed substitution in this command. An
+    /// assignment-only command reports it as its own status:
+    /// `x=$(false)` exits 1, `x=plain` exits 0.
+    pub last_substitution: Option<i32>,
 }
 
 /// A pre-executed `$(...)`: the captured stdout the expansion splices, and
@@ -304,6 +308,7 @@ pub fn expand_word(
                     // splice time: a `$?` earlier in the word keeps the
                     // pre-substitution value.
                     status.current = output.status;
+                    status.last_substitution = Some(output.status);
                     // Unquoted output is subject to field splitting and
                     // globbing like any other unquoted expansion; quoted
                     // output stays one literal field.
