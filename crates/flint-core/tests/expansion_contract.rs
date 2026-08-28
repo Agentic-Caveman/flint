@@ -13,32 +13,32 @@ fn word(raw: &str) -> Word {
 
 #[test]
 fn deterministic_expansion_forms() {
-    let vars = BTreeMap::from([(String::from("NAME"), String::from("hello world"))]);
-    let context = ExpansionContext {
-        variables: &vars,
+    let mut vars = BTreeMap::from([(String::from("NAME"), String::from("hello world"))]);
+    let mut context = ExpansionContext {
+        variables: &mut vars,
         home: Some("/home/flint"),
     };
     assert_eq!(
-        expand_word(&word("$NAME"), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap().fields,
+        expand_word(&word("$NAME"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap().fields,
         vec!["hello".to_string(), "world".to_string()]
     );
     assert_eq!(
-        expand_word(&word("\"$NAME\""), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap().fields,
+        expand_word(&word("\"$NAME\""), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap().fields,
         vec!["hello world".to_string()]
     );
     assert_eq!(
-        expand_word(&word("${MISSING:-fallback}"), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
+        expand_word(&word("${MISSING:-fallback}"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
             .unwrap()
             .fields,
         vec!["fallback".to_string()]
     );
     assert_eq!(
-        expand_word(&word("~/*.rs"), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap().fields,
+        expand_word(&word("~/*.rs"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap().fields,
         vec!["/home/flint/*.rs".to_string()]
     );
-    assert!(expand_word(&word("*.rs"), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap().requests_glob);
+    assert!(expand_word(&word("*.rs"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap().requests_glob);
     assert_eq!(
-        expand_word(&word("$((2 + 3 * 4))"), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
+        expand_word(&word("$((2 + 3 * 4))"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
             .unwrap()
             .fields,
         vec!["14".to_string()]
@@ -47,9 +47,9 @@ fn deterministic_expansion_forms() {
 
 #[test]
 fn backslashes_only_escape_language_metacharacters() {
-    let vars = BTreeMap::new();
-    let context = ExpansionContext {
-        variables: &vars,
+    let mut vars = BTreeMap::new();
+    let mut context = ExpansionContext {
+        variables: &mut vars,
         home: None,
     };
     let cases = [
@@ -65,7 +65,7 @@ fn backslashes_only_escape_language_metacharacters() {
 
     for (raw, expected) in cases {
         assert_eq!(
-            expand_word(&word(raw), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap().fields,
+            expand_word(&word(raw), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap().fields,
             vec![expected.to_string()],
             "input: {raw}"
         );
@@ -74,17 +74,17 @@ fn backslashes_only_escape_language_metacharacters() {
 
 #[test]
 fn expansion_errors_are_typed() {
-    let vars = BTreeMap::new();
-    let context = ExpansionContext {
-        variables: &vars,
+    let mut vars = BTreeMap::new();
+    let mut context = ExpansionContext {
+        variables: &mut vars,
         home: None,
     };
     assert_eq!(
-        expand_word(&word("$((1/0))"), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap_err().code,
+        expand_word(&word("$((1/0))"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap_err().code,
         ErrorCode::ArithmeticError
     );
     assert_eq!(
-        expand_word(&word("$((9223372036854775807+1))"), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
+        expand_word(&word("$((9223372036854775807+1))"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
             .unwrap_err()
             .code,
         ErrorCode::ArithmeticError
@@ -103,19 +103,19 @@ fn spliced(substitutions: &[&str]) -> Vec<SubstitutionResult> {
 
 #[test]
 fn command_substitution_output_is_spliced_with_bash_quoting_semantics() {
-    let vars = BTreeMap::new();
-    let context = ExpansionContext {
-        variables: &vars,
+    let mut vars = BTreeMap::new();
+    let mut context = ExpansionContext {
+        variables: &mut vars,
         home: None,
     };
     // Unquoted output is field-split and glob-marked.
-    let expanded = expand_word(&word("$(printf 'a b')"), &context, &spliced(&["a b\n"]), &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap();
+    let expanded = expand_word(&word("$(printf 'a b')"), &mut context, &spliced(&["a b\n"]), &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap();
     assert_eq!(expanded.fields, vec!["a", "b"]);
     assert!(expanded.requests_glob);
     // Quoted output stays one field, newlines intact after trailing trim.
     let expanded = expand_word(
         &word("\"$(printf 'a b')\""),
-        &context,
+        &mut context,
         &spliced(&["a b\n"]),
         &mut ExpansionStatus { current: 0, last_substitution: None },
     )
@@ -125,7 +125,7 @@ fn command_substitution_output_is_spliced_with_bash_quoting_semantics() {
     // Joined into an ordinary word.
     let expanded = expand_word(
         &word("pre$(printf mid)post"),
-        &context,
+        &mut context,
         &spliced(&["mid\n"]),
         &mut ExpansionStatus { current: 0, last_substitution: None },
     )
@@ -134,7 +134,7 @@ fn command_substitution_output_is_spliced_with_bash_quoting_semantics() {
     // ALL trailing newlines are stripped, matching bash.
     let expanded = expand_word(
         &word("[$(printf 'x\n\n\n')]"),
-        &context,
+        &mut context,
         &spliced(&["x\n\n\n"]),
         &mut ExpansionStatus { current: 0, last_substitution: None },
     )
@@ -142,14 +142,14 @@ fn command_substitution_output_is_spliced_with_bash_quoting_semantics() {
     assert_eq!(expanded.fields, vec!["[x]"]);
     // Empty output: quoted yields one empty field, unquoted yields one empty
     // field too (the word survives, as `echo $(printf '')` needs).
-    let expanded = expand_word(&word("\"$(printf '')\""), &context, &spliced(&[""]), &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap();
+    let expanded = expand_word(&word("\"$(printf '')\""), &mut context, &spliced(&[""]), &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap();
     assert_eq!(expanded.fields, vec![""]);
-    let expanded = expand_word(&word("$(printf '')"), &context, &spliced(&[""]), &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap();
+    let expanded = expand_word(&word("$(printf '')"), &mut context, &spliced(&[""]), &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap();
     assert_eq!(expanded.fields, vec![""]);
     // Two substitutions splice in scan order.
     let expanded = expand_word(
         &word("$(printf a)$(printf b)"),
-        &context,
+        &mut context,
         &spliced(&["a\n", "b\n"]),
         &mut ExpansionStatus { current: 0, last_substitution: None },
     )
@@ -159,30 +159,30 @@ fn command_substitution_output_is_spliced_with_bash_quoting_semantics() {
 
 #[test]
 fn single_quotes_suppress_every_expansion_including_substitution() {
-    let vars = BTreeMap::from([(String::from("NAME"), String::from("val"))]);
-    let context = ExpansionContext {
-        variables: &vars,
+    let mut vars = BTreeMap::from([(String::from("NAME"), String::from("val"))]);
+    let mut context = ExpansionContext {
+        variables: &mut vars,
         home: None,
     };
     assert_eq!(
-        expand_word(&word("'$NAME'"), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap().fields,
+        expand_word(&word("'$NAME'"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap().fields,
         vec!["$NAME"]
     );
     assert_eq!(
-        expand_word(&word("'$(printf x)'"), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
+        expand_word(&word("'$(printf x)'"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
             .unwrap()
             .fields,
         vec!["$(printf x)"]
     );
     // Escaped dollars stay literal, quoted or not.
     assert_eq!(
-        expand_word(&word(r"\$(printf x)"), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
+        expand_word(&word(r"\$(printf x)"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
             .unwrap()
             .fields,
         vec!["$(printf x)"]
     );
     assert_eq!(
-        expand_word(&word(r#""\$(printf x)""#), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
+        expand_word(&word(r#""\$(printf x)""#), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
             .unwrap()
             .fields,
         vec!["$(printf x)"]
@@ -223,30 +223,30 @@ fn command_substitution_scanner_extracts_balanced_bodies_in_order() {
 
 #[test]
 fn unclosed_substitution_refuses_rather_than_truncating() {
-    let vars = BTreeMap::new();
-    let context = ExpansionContext {
-        variables: &vars,
+    let mut vars = BTreeMap::new();
+    let mut context = ExpansionContext {
+        variables: &mut vars,
         home: None,
     };
-    let error = expand_word(&word("$(printf x"), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap_err();
+    let error = expand_word(&word("$(printf x"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidExpansion);
     // A substitution found in the word with no executed output is refused —
     // never silently expanded to empty text.
-    let error = expand_word(&word("$(printf x)"), &context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap_err();
+    let error = expand_word(&word("$(printf x)"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidExpansion);
 }
 
 #[test]
 fn status_flows_through_expansion_like_bash() {
-    let vars = BTreeMap::new();
-    let context = ExpansionContext {
-        variables: &vars,
+    let mut vars = BTreeMap::new();
+    let mut context = ExpansionContext {
+        variables: &mut vars,
         home: None,
     };
     // `$?` reads the status the command was seeded with.
     let mut status = ExpansionStatus { current: 7, last_substitution: None };
     assert_eq!(
-        expand_word(&word("$?"), &context, &[], &mut status)
+        expand_word(&word("$?"), &mut context, &[], &mut status)
             .unwrap()
             .fields,
         vec!["7"]
@@ -257,7 +257,7 @@ fn status_flows_through_expansion_like_bash() {
     let mut status = ExpansionStatus { current: 1, last_substitution: None };
     let expanded = expand_word(
         &word("$(printf a)$?"),
-        &context,
+        &mut context,
         &[SubstitutionResult {
             stdout: "a\n".into(),
             status: 0,
@@ -270,25 +270,281 @@ fn status_flows_through_expansion_like_bash() {
 
 #[test]
 fn braced_special_parameters_route_like_bare_ones() {
-    let vars = BTreeMap::new();
-    let context = ExpansionContext {
-        variables: &vars,
+    let mut vars = BTreeMap::new();
+    let mut context = ExpansionContext {
+        variables: &mut vars,
         home: None,
     };
     let mut status = ExpansionStatus { current: 3, last_substitution: None };
     assert_eq!(
-        expand_word(&word("${?}"), &context, &[], &mut status)
+        expand_word(&word("${?}"), &mut context, &[], &mut status)
             .unwrap()
             .fields,
         vec!["3"]
     );
     assert_eq!(
-        expand_word(&word("${1}"), &context, &[], &mut status)
+        expand_word(&word("${1}"), &mut context, &[], &mut status)
             .unwrap()
             .fields,
         vec![""]
     );
     // Braced unmodelled forms refuse with the same honesty as bare ones.
-    let error = expand_word(&word("${0}"), &context, &[], &mut status).unwrap_err();
+    let error = expand_word(&word("${0}"), &mut context, &[], &mut status).unwrap_err();
     assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
+}
+
+#[test]
+fn braced_parameter_defaults_and_length_follow_the_embedded_contract() {
+    let mut vars = BTreeMap::from([
+        (String::from("EMPTY"), String::new()),
+        (String::from("ASCII"), String::from("abc")),
+        (String::from("UNICODE"), String::from("é")),
+        (String::from("SPACES"), String::from("a b")),
+        (String::from("Y"), String::from("expanded")),
+    ]);
+    let mut context = ExpansionContext {
+        variables: &mut vars,
+        home: None,
+    };
+
+    assert_eq!(
+        expand_word(
+            &word("${MISSING:-fallback}"),
+            &mut context,
+            &[],
+            &mut ExpansionStatus {
+                current: 0,
+                last_substitution: None,
+            },
+        )
+        .unwrap()
+        .fields,
+        vec!["fallback"]
+    );
+    assert_eq!(
+        expand_word(
+            &word("${EMPTY:-fallback}"),
+            &mut context,
+            &[],
+            &mut ExpansionStatus {
+                current: 0,
+                last_substitution: None,
+            },
+        )
+        .unwrap()
+        .fields,
+        vec!["fallback"]
+    );
+    assert_eq!(
+        expand_word(
+            &word("${ASCII:+present}"),
+            &mut context,
+            &[],
+            &mut ExpansionStatus {
+                current: 0,
+                last_substitution: None,
+            },
+        )
+        .unwrap()
+        .fields,
+        vec!["present"]
+    );
+    assert_eq!(
+        expand_word(
+            &word("${EMPTY:+present}"),
+            &mut context,
+            &[],
+            &mut ExpansionStatus {
+                current: 0,
+                last_substitution: None,
+            },
+        )
+        .unwrap()
+        .fields,
+        vec![""]
+    );
+
+    for (raw, expected) in [
+        ("${#MISSING}", "0"),
+        ("${#EMPTY}", "0"),
+        ("${#ASCII}", "3"),
+        ("${#UNICODE}", "1"),
+        ("${#SPACES}", "3"),
+        ("\"${#SPACES}\"", "3"),
+    ] {
+        assert_eq!(
+            expand_word(
+                &word(raw),
+                &mut context,
+                &[],
+                &mut ExpansionStatus {
+                    current: 0,
+                    last_substitution: None,
+                },
+            )
+            .unwrap()
+            .fields,
+            vec![expected],
+            "input: {raw}"
+        );
+    }
+
+    // Replacement words are not recursively expanded; the outer quote
+    // controls splitting and glob eligibility.
+    assert_eq!(
+        expand_word(
+            &word("${MISSING:-$Y}"),
+            &mut context,
+            &[],
+            &mut ExpansionStatus {
+                current: 0,
+                last_substitution: None,
+            },
+        )
+        .unwrap()
+        .fields,
+        vec!["$Y"]
+    );
+    assert_eq!(
+        expand_word(
+            &word("${MISSING:-a b}"),
+            &mut context,
+            &[],
+            &mut ExpansionStatus {
+                current: 0,
+                last_substitution: None,
+            },
+        )
+        .unwrap()
+        .fields,
+        vec!["a", "b"]
+    );
+    assert_eq!(
+        expand_word(
+            &word("\"${MISSING:-a b}\""),
+            &mut context,
+            &[],
+            &mut ExpansionStatus {
+                current: 0,
+                last_substitution: None,
+            },
+        )
+        .unwrap()
+        .fields,
+        vec!["a b"]
+    );
+    assert_eq!(
+        expand_word(
+            &word("'${MISSING:-a b}'"),
+            &mut context,
+            &[],
+            &mut ExpansionStatus {
+                current: 0,
+                last_substitution: None,
+            },
+        )
+        .unwrap()
+        .fields,
+        vec!["${MISSING:-a b}"]
+    );
+
+    let expanded = expand_word(
+        &word("${MISSING:-*.rs}"),
+        &mut context,
+        &[],
+        &mut ExpansionStatus {
+            current: 0,
+            last_substitution: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(expanded.fields, vec!["*.rs"]);
+    assert!(expanded.requests_glob);
+    let expanded = expand_word(
+        &word("\"${MISSING:-*.rs}\""),
+        &mut context,
+        &[],
+        &mut ExpansionStatus {
+            current: 0,
+            last_substitution: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(expanded.fields, vec!["*.rs"]);
+    assert!(!expanded.requests_glob);
+}
+
+#[test]
+fn braced_assignment_mutates_left_to_right_without_changing_status() {
+    let mut vars = BTreeMap::new();
+    let mut context = ExpansionContext {
+        variables: &mut vars,
+        home: None,
+    };
+    let mut status = ExpansionStatus {
+        current: 7,
+        last_substitution: None,
+    };
+    let expanded = expand_word(
+        &word("${X:=one}:$X $?"),
+        &mut context,
+        &[],
+        &mut status,
+    )
+    .unwrap();
+    assert_eq!(expanded.fields, vec!["one:one", "7"]);
+    drop(context);
+    assert_eq!(vars.get("X").map(String::as_str), Some("one"));
+    assert_eq!(status.current, 7);
+    assert_eq!(status.last_substitution, None);
+
+    let mut vars = BTreeMap::new();
+    let mut context = ExpansionContext {
+        variables: &mut vars,
+        home: None,
+    };
+    let expanded = expand_word(
+        &word("${X:=one}${X:=two}$X"),
+        &mut context,
+        &[],
+        &mut ExpansionStatus {
+            current: 0,
+            last_substitution: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(expanded.fields, vec!["oneoneone"]);
+    drop(context);
+    assert_eq!(vars.get("X").map(String::as_str), Some("one"));
+}
+
+#[test]
+fn braced_replacement_words_do_not_become_command_substitutions() {
+    use flint_core::command_substitutions;
+
+    assert_eq!(
+        command_substitutions("${MISSING:=$(printf two)}").unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn advanced_braced_affixes_are_explicitly_refused() {
+    let mut vars = BTreeMap::new();
+    let mut context = ExpansionContext {
+        variables: &mut vars,
+        home: None,
+    };
+    let error = expand_word(
+        &word("${X%.txt}"),
+        &mut context,
+        &[],
+        &mut ExpansionStatus {
+            current: 0,
+            last_substitution: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
+    assert_eq!(error.construct.as_deref(), Some("braced-affix"));
 }

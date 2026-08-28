@@ -39,7 +39,7 @@ pub struct SubstitutionResult {
 }
 
 pub struct ExpansionContext<'a> {
-    pub variables: &'a BTreeMap<String, String>,
+    pub variables: &'a mut BTreeMap<String, String>,
     pub home: Option<&'a str>,
 }
 
@@ -87,6 +87,18 @@ pub fn command_substitutions(raw: &str) -> Result<Vec<String>, FlintError> {
                 i += 1;
                 continue;
             }
+            if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                // The replacement word of a braced parameter is literal in
+                // the embedded contract, even inside double quotes.
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'}' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            }
             if c == b'$' && raw[i..].starts_with("$(") && !raw[i..].starts_with("$((") {
                 let (body_start, body_end, after) = substitution_span(raw, i + 2)?;
                 bodies.push(raw[body_start..body_end].to_string());
@@ -112,6 +124,19 @@ pub fn command_substitutions(raw: &str) -> Result<Vec<String>, FlintError> {
             b'"' => {
                 double = true;
                 i += 1;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                // Braced parameter words are opaque to this pre-execution
+                // scanner. The embedded expander handles `${...}` as one
+                // parameter operation and does not recursively expand a
+                // `$()` appearing in its replacement word.
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'}' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
             }
             b'$' if raw[i..].starts_with("$(") && !raw[i..].starts_with("$((") => {
                 let (body_start, body_end, after) = substitution_span(raw, i + 2)?;
@@ -200,7 +225,7 @@ fn substitution_span(raw: &str, open: usize) -> Result<(usize, usize, usize), Fl
 
 pub fn expand_word(
     word: &Word,
-    context: &ExpansionContext<'_>,
+    context: &mut ExpansionContext<'_>,
     substitutions: &[SubstitutionResult],
     status: &mut ExpansionStatus,
 ) -> Result<ExpandedWord, FlintError> {
@@ -331,13 +356,18 @@ pub fn expand_word(
                 let (value, consumed) = variable_or_arithmetic(raw, i, context, status)?;
                 if quote.is_none() {
                     split = true;
+                    glob |= has_glob_meta(&value);
                 }
                 out.push_str(&value);
                 i += consumed;
             }
-            c => {
-                out.push(c as char);
-                i += 1;
+            _ => {
+                let ch = raw[i..]
+                    .chars()
+                    .next()
+                    .expect("byte index must point into valid UTF-8");
+                out.push(ch);
+                i += ch.len_utf8();
             }
         }
     }
@@ -362,6 +392,10 @@ pub fn expand_word(
         },
         requests_glob: glob,
     })
+}
+
+fn has_glob_meta(value: &str) -> bool {
+    value.contains('*') || value.contains('?') || value.contains('[')
 }
 
 /// Single-character special parameters, checked BEFORE the ordinary name
@@ -423,7 +457,7 @@ fn special_parameter_value(
 fn variable_or_arithmetic(
     raw: &str,
     start: usize,
-    context: &ExpansionContext<'_>,
+    context: &mut ExpansionContext<'_>,
     status: &ExpansionStatus,
 ) -> Result<(String, usize), FlintError> {
     let b = raw.as_bytes();
@@ -479,21 +513,62 @@ fn variable_or_arithmetic(
                 }
             }
         }
-        let (name, default, assign) = if let Some((n, d)) = body.split_once(":-") {
-            (n, Some(d), false)
+        if let Some(name) = body.strip_prefix('#') {
+            validate_name(name)?;
+            let length = context
+                .variables
+                .get(name)
+                .map(|value| value.chars().count())
+                .unwrap_or(0);
+            return Ok((length.to_string(), close + 1 - start));
+        }
+        let (name, operator, word) = if let Some((n, d)) = body.split_once(":-") {
+            (n, Some(":-"), Some(d))
         } else if let Some((n, d)) = body.split_once(":=") {
-            (n, Some(d), true)
+            (n, Some(":="), Some(d))
+        } else if let Some((n, d)) = body.split_once(":+") {
+            (n, Some(":+"), Some(d))
         } else {
-            (body, None, false)
+            (body, None, None)
         };
+        if body.contains(['%', '#', '/']) {
+            return Err(
+                FlintError::new(
+                    ErrorCode::UnsupportedConstruct,
+                    "advanced parameter pattern expansion",
+                )
+                .construct("braced-affix"),
+            );
+        }
         validate_name(name)?;
         let current = context.variables.get(name).cloned().unwrap_or_default();
-        let value = if current.is_empty() {
-            default.unwrap_or("").to_string()
-        } else {
-            current
+        let value = match operator {
+            Some(":-") => {
+                if current.is_empty() {
+                    word.unwrap_or("").to_string()
+                } else {
+                    current
+                }
+            }
+            Some(":=") => {
+                if current.is_empty() {
+                    let value = word.unwrap_or("").to_string();
+                    context.variables.insert(name.to_string(), value.clone());
+                    value
+                } else {
+                    current
+                }
+            }
+            Some(":+") => {
+                if current.is_empty() {
+                    String::new()
+                } else {
+                    word.unwrap_or("").to_string()
+                }
+            }
+            None => current,
+            _ => unreachable!(),
         };
-        let _ = assign;
         return Ok((value, close + 1 - start));
     }
     let mut end = start + 1;

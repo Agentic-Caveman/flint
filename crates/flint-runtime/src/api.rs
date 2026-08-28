@@ -423,13 +423,6 @@ async fn execute_request(
                     current: last_code,
                     last_substitution: None,
                 };
-                // Word expansion sees the PRE-assignment environment:
-                // embedded expands every word before stripping assignment
-                // prefixes, so `X=1 Y=$X` gives Y the old X.
-                let context = ExpansionContext {
-                    variables: &variables,
-                    home: variables.get("HOME").map(String::as_str),
-                };
                 let mut words: Vec<String> = Vec::new();
                 for word in &command.words {
                     // `$(...)` bodies execute through the SAME authorization,
@@ -482,9 +475,19 @@ async fn execute_request(
                         .iter()
                         .map(|output| output.result.clone())
                         .collect();
+                    // Word expansion sees the PRE-assignment environment at
+                    // the start of this word, while braced `:=` mutations
+                    // update the shared shell state at their scan position.
+                    // The home value is copied so the mutable variable map
+                    // can be held by the expansion context without aliasing.
+                    let home = variables.get("HOME").cloned();
+                    let mut context = ExpansionContext {
+                        variables: &mut variables,
+                        home: home.as_deref(),
+                    };
                     let expanded = expand_word(
                         word,
-                        &context,
+                        &mut context,
                         &substitution_results,
                         &mut expansion_status,
                     )?;
@@ -534,13 +537,14 @@ async fn execute_request(
                 // Redirection targets expand with the POST-assignment
                 // environment, exactly as embedded expands them after the
                 // assignment loop.
-                let redirect_context = ExpansionContext {
-                    variables: &variables,
-                    home: variables.get("HOME").map(String::as_str),
+                let home = variables.get("HOME").cloned();
+                let mut redirect_context = ExpansionContext {
+                    variables: &mut variables,
+                    home: home.as_deref(),
                 };
                 let redirections = prepare_redirections(
                     command,
-                    &redirect_context,
+                    &mut redirect_context,
                     &pipeline_cwd,
                     &filesystem,
                     &expansion_status,
@@ -1624,7 +1628,7 @@ struct OutputRoutes { stdout: OutputSink, stderr: OutputSink }
 
 fn prepare_redirections(
     command: &flint_core::SimpleCommand,
-    context: &ExpansionContext<'_>,
+    context: &mut ExpansionContext<'_>,
     cwd: &std::path::Path,
     filesystem: &crate::filesystem::FileSystem,
     status: &ExpansionStatus,
