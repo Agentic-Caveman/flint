@@ -303,3 +303,75 @@ async fn real_installed_external_capabilities() {
         );
     }
 }
+
+#[tokio::test]
+async fn process_count_is_shared_across_command_substitutions() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = flint_testkit::fixture_child!();
+    install_capability(state.path(), &executable, &digest(&executable));
+    let host = host(workspace.path(), state.path()).await;
+
+    let make = |script: &'static str, process_count: u32| {
+        let mut execution = request(script, workspace.path(), state.path());
+        execution.limits = ExecutionLimits {
+            process_count,
+            ..ExecutionLimits::default()
+        };
+        execution
+    };
+
+    // Two nested spawns against a request-wide budget of exactly two: allowed.
+    let result = host
+        .runtime()
+        .execute(make(
+            "echo $(fixture repeat a 1) $(fixture repeat a 1)",
+            2,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.stdout.retained, b"a a\n");
+
+    // A third nested spawn must draw on the SAME exhausted budget — it must
+    // not get a fresh count merely because it happens inside $().
+    let result = host
+        .runtime()
+        .execute(make(
+            "echo $(fixture repeat a 1) $(fixture repeat a 1) $(fixture repeat a 1)",
+            2,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    let error = result.runtime_error.expect("budget refusal");
+    assert_eq!(error.code, ErrorCode::CapabilitySpawnFailed);
+    assert!(error.message.contains("process count limit exceeded: 2"));
+}
+
+#[tokio::test]
+async fn timeout_propagates_into_a_running_nested_substitution() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = flint_testkit::fixture_child!();
+    install_capability(state.path(), &executable, &digest(&executable));
+    let host = host(workspace.path(), state.path()).await;
+
+    let mut execution = request(
+        "echo $(fixture sleep-ms 60000)",
+        workspace.path(),
+        state.path(),
+    );
+    execution.limits = ExecutionLimits {
+        timeout: Duration::from_millis(500),
+        ..ExecutionLimits::default()
+    };
+    let result = host.runtime().execute(execution).await.unwrap();
+    // The relay forwards the coordinator's deadline into the nested
+    // execution, so the substitution cannot outlive its request.
+    assert_eq!(result.outcome, ExecutionOutcome::TimedOut);
+    assert_eq!(
+        result.runtime_error.map(|error| error.code),
+        Some(ErrorCode::TimedOut)
+    );
+}

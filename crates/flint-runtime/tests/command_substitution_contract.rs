@@ -13,9 +13,10 @@ use flint_runtime::{
     LocalHostOptions, PolicyDecision, PolicyEngine, RuntimeEvent, WorkspaceMutationEvent,
     WorkspaceMutationSink,
 };
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 async fn host() -> (LocalHost, tempfile::TempDir, tempfile::TempDir) {
@@ -248,6 +249,174 @@ async fn inner_commands_leave_evidence_in_the_outer_run() {
     assert_eq!(sequences, sorted, "evidence sequence stays monotonic");
     assert!(result.evidence.iter().all(|event| event.execution_id
         == result.execution_id));
+}
+
+// --- Request-wide accounting and semantic/presentation separation. ---
+
+#[tokio::test]
+async fn substitution_text_is_independent_of_retention_cap() {
+    // Default stdout_retained_bytes is 1 MiB. The substitution produces MORE
+    // than that; the command text must still be the complete semantic stdout,
+    // with the retention cap visible only as `truncated` on the descriptor.
+    let (host, workspace, state) = host().await;
+    let content = vec![b'A'; 1024 * 1024 + 16];
+    std::fs::write(workspace.path().join("big.txt"), &content).unwrap();
+    let result = host
+        .runtime()
+        .execute(request(
+            r#"echo "$(cat big.txt)""#,
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    // Exactly the file plus echo's newline — every byte spliced.
+    assert_eq!(result.stdout.observed_bytes, (content.len() + 1) as u64);
+    let mut full_output = content.clone();
+    full_output.push(b'\n');
+    let expected = Sha256::digest(&full_output);
+    assert_eq!(result.stdout.sha256, format!("{expected:x}"));
+    // The presentation cap is still honest about the FINAL payload.
+    assert!(result.stdout.truncated);
+}
+
+#[tokio::test]
+async fn nested_observed_bytes_debit_the_request_budget() {
+    let (host, workspace, state) = host().await;
+    std::fs::write(workspace.path().join("f.txt"), "x".repeat(90)).unwrap();
+    // Nested `cat` observes 90 bytes; the outer `echo` re-emits 91. The
+    // request-wide total is 181 — no fresh budget for work inside $().
+    let mut limits = ExecutionLimits::default();
+    limits.combined_observed_bytes = 100;
+    let mut execution = request(
+        r#"echo "$(cat f.txt)""#,
+        workspace.path(),
+        state.path(),
+    );
+    execution.limits = limits;
+    let result = host.runtime().execute(execution).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    let error = result.runtime_error.as_ref().expect("budget refusal");
+    assert_eq!(error.code, ErrorCode::OutputLimitExceeded);
+}
+
+#[tokio::test]
+async fn observed_budget_boundary_counts_nested_and_outer_together() {
+    let (host, workspace, state) = host().await;
+    std::fs::write(workspace.path().join("f.txt"), "x".repeat(90)).unwrap();
+    let make = |budget: u64| {
+        let mut limits = ExecutionLimits::default();
+        limits.combined_observed_bytes = budget;
+        let mut execution = request(
+            r#"echo "$(cat f.txt)""#,
+            workspace.path(),
+            state.path(),
+        );
+        execution.limits = limits;
+        execution
+    };
+    // Exactly at the request-wide total: allowed (failure is strictly over).
+    let result = host.runtime().execute(make(181)).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    // Comfortably over nested output alone but within the request total.
+    let result = host.runtime().execute(make(400)).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+}
+
+#[tokio::test]
+async fn mutation_epochs_are_request_wide_and_monotonic() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let mutations: Arc<Mutex<Vec<WorkspaceMutationEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
+    struct Allow;
+    #[async_trait]
+    impl PolicyEngine for Allow {
+        async fn evaluate(
+            &self,
+            _request: AuthorizationRequest,
+        ) -> Result<PolicyDecision, HostError> {
+            Ok(PolicyDecision::Allow)
+        }
+    }
+    struct NeverAsked;
+    #[async_trait]
+    impl CapabilityResolver for NeverAsked {
+        async fn resolve(
+            &self,
+            _request: CapabilityRequest,
+        ) -> Result<CapabilityResolution, HostError> {
+            Ok(CapabilityResolution::Unknown)
+        }
+    }
+    struct NoopEvidence;
+    #[async_trait]
+    impl flint_runtime::EvidenceSink for NoopEvidence {
+        async fn append(&self, _event: EvidenceEvent) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+    struct NoopEvents;
+    #[async_trait]
+    impl flint_runtime::EventSink for NoopEvents {
+        async fn emit(&self, _event: RuntimeEvent) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+    struct RecordingMutations(Arc<Mutex<Vec<WorkspaceMutationEvent>>>);
+    #[async_trait]
+    impl WorkspaceMutationSink for RecordingMutations {
+        async fn append(&self, event: WorkspaceMutationEvent) -> Result<(), HostError> {
+            self.0.lock().unwrap().push(event);
+            Ok(())
+        }
+    }
+
+    let runtime = FlintRuntime::builder()
+        .policy_engine(Arc::new(Allow))
+        .capability_resolver(Arc::new(NeverAsked))
+        .evidence_sink(Arc::new(NoopEvidence))
+        .event_sink(Arc::new(NoopEvents))
+        .mutation_sink(Arc::new(RecordingMutations(mutations.clone())))
+        .build()
+        .unwrap();
+    let result = runtime
+        .execute(request(
+            r#"echo "$(touch inner_a)" && touch outer_b && echo "$(touch inner_c)""#,
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+
+    let events = mutations.lock().unwrap().clone();
+    let names: Vec<String> = events
+        .iter()
+        .map(|event| {
+            event.paths[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    // Completion order: inner, outer, inner again.
+    assert_eq!(names, vec!["inner_a", "outer_b", "inner_c"]);
+    // Epochs never restart for nested execution, and operation ids stay
+    // unique per mutation batch.
+    let epochs: Vec<u64> = events.iter().map(|event| event.epoch).collect();
+    assert_eq!(epochs, vec![1, 2, 3]);
+    let mut operation_ids: Vec<&str> =
+        events.iter().map(|event| event.operation_id.as_str()).collect();
+    operation_ids.sort_unstable();
+    operation_ids.dedup();
+    assert_eq!(operation_ids.len(), 3);
+    // One execution identity across nested and outer mutations.
+    assert!(events
+        .iter()
+        .all(|event| event.operation_id.starts_with(&result.execution_id)));
 }
 
 #[tokio::test]

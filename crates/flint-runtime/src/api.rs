@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -254,6 +254,7 @@ impl FlintRuntime {
                 execution_cancel_rx,
                 cancel_reason,
                 public_events.clone(),
+                &ExecutionBudget::default(),
             )
             .await;
             coordinator.abort();
@@ -332,6 +333,33 @@ impl ExecutionHandle {
     }
 }
 
+/// Request-wide resource accounting, shared by the outer execution and every
+/// nested command substitution. Work must not gain a fresh budget merely
+/// because it happens inside `$()`.
+struct ExecutionBudget {
+    /// Processes spawned across the whole request, nested bodies included.
+    processes: AtomicU32,
+    /// stdout+stderr bytes observed across the whole request. Substitution
+    /// text that is spliced into a later command's output is legitimately
+    /// observed twice (captured, then re-emitted); the protection is an
+    /// upper bound, so conservative counting is acceptable.
+    observed_bytes: AtomicU64,
+    /// Mutation batches recorded across the whole request; drives globally
+    /// monotonic epochs and unique operation ids even when the mutation
+    /// happens inside a nested execution.
+    mutations: AtomicU64,
+}
+
+impl Default for ExecutionBudget {
+    fn default() -> Self {
+        Self {
+            processes: AtomicU32::new(0),
+            observed_bytes: AtomicU64::new(0),
+            mutations: AtomicU64::new(0),
+        }
+    }
+}
+
 async fn execute_request(
     request: ExecutionRequest,
     id: String,
@@ -339,6 +367,7 @@ async fn execute_request(
     mut cancel: oneshot::Receiver<()>,
     cancel_reason: Arc<AtomicU8>,
     events: broadcast::Sender<RuntimeEvent>,
+    budget: &ExecutionBudget,
 ) -> Result<ExecutionResult, FlintError> {
     let ast = parse(&request.script)?;
     let filesystem = crate::filesystem::FileSystem::new(&request.cwd)?;
@@ -353,8 +382,6 @@ async fn execute_request(
     let mut last_code = 0;
     let mut evidence = Vec::new();
     let mut evidence_sequence = 0;
-    let mut mutation_epoch = 0;
-    let mut process_count = 0u32;
 
     for list in ast.lists {
         for (index, pipeline) in std::iter::once(&list.first)
@@ -394,6 +421,7 @@ async fn execute_request(
                         &cancel_reason,
                         &mut evidence,
                         &mut evidence_sequence,
+                        budget,
                     )
                     .await
                     {
@@ -623,7 +651,9 @@ async fn execute_request(
                             .iter()
                             .map(|(key, value)| (key.into(), value.into())),
                     );
-                    if process_count >= request.limits.process_count {
+                    // Debit the REQUEST-wide budget: nested substitutions
+                    // draw on the same allowance as flat commands.
+                    if budget.processes.load(Ordering::Relaxed) >= request.limits.process_count {
                         return Ok(failed_result_with_evidence(
                             id,
                             ExecutionOutcome::Failed,
@@ -636,7 +666,7 @@ async fn execute_request(
                             evidence,
                         ));
                     }
-                    process_count += 1;
+                    budget.processes.fetch_add(1, Ordering::Relaxed);
                     let process = match crate::process::run(
                         crate::process::ProcessSpec {
                             executable: grant.executable,
@@ -802,7 +832,7 @@ async fn execute_request(
                                     &services,
                                     &mut cancel,
                                     &cancel_reason,
-                                    &mut process_count,
+                                    budget,
                                 ).await {
                                     Ok(result) => result,
                                     Err(error) => {
@@ -869,10 +899,13 @@ async fn execute_request(
                 .await?;
                 result.mutations.retain(|path| !crate::filesystem::is_null(path));
                 if !result.mutations.is_empty() {
-                    mutation_epoch += 1;
+                    // Epochs are request-wide and monotonic: a mutation inside
+                    // a substitution must never reuse an outer epoch or
+                    // operation id.
+                    let epoch = budget.mutations.fetch_add(1, Ordering::Relaxed) + 1;
                     services.mutations.append(crate::host::WorkspaceMutationEvent {
-                        project_root: filesystem.root().to_path_buf(), epoch: mutation_epoch,
-                        operation_id: format!("{id}:{mutation_epoch}"), paths: result.mutations.clone(), complete: true,
+                        project_root: filesystem.root().to_path_buf(), epoch,
+                        operation_id: format!("{id}:{epoch}"), paths: result.mutations.clone(), complete: true,
                     }).await.map_err(host_error)?;
                 }
                 pipeline_input = result.stdout;
@@ -887,7 +920,10 @@ async fn execute_request(
         }
     }
     let observed = stdout.len() as u64 + stderr.len() as u64;
-    if observed > request.limits.combined_observed_bytes {
+    // The check is against the REQUEST-wide total: nested executions already
+    // debited their observed bytes while running.
+    let total_observed = budget.observed_bytes.fetch_add(observed, Ordering::Relaxed) + observed;
+    if total_observed > request.limits.combined_observed_bytes {
         return Ok(failed_result_with_output_evidence(
             id,
             ExecutionOutcome::Failed,
@@ -967,18 +1003,30 @@ async fn run_command_substitutions(
     cancel_reason: &Arc<AtomicU8>,
     evidence: &mut Vec<EvidenceEvent>,
     evidence_sequence: &mut u64,
+    budget: &ExecutionBudget,
 ) -> Result<Vec<SubstitutionOutput>, SubstitutionFailure> {
     let mut outputs = Vec::new();
     for body in command_substitutions(raw).map_err(|error| SubstitutionFailure::Execution {
         outcome: ExecutionOutcome::Failed,
         error,
     })? {
+        // Nested output is CONSUMED semantically — spliced into command text
+        // and forwarded as stderr — never merely presented. Its retention
+        // therefore floors at the semantic observed limit, so a presentation
+        // cap can never silently truncate the command text a substitution
+        // produces. The semantic limit itself (combined_observed_bytes) and
+        // everything else inherit unchanged.
+        let semantic_retention =
+            usize::try_from(request.limits.combined_observed_bytes).unwrap_or(usize::MAX);
+        let mut nested_limits = request.limits.clone();
+        nested_limits.stdout_retained_bytes = nested_limits.stdout_retained_bytes.max(semantic_retention);
+        nested_limits.stderr_retained_bytes = nested_limits.stderr_retained_bytes.max(semantic_retention);
         let nested_request = ExecutionRequest {
             script: body,
             cwd: cwd.to_path_buf(),
             state_root: request.state_root.clone(),
             environment: request.environment.clone(),
-            limits: request.limits.clone(),
+            limits: nested_limits,
             correlation: request.correlation.clone(),
         };
         // Relay the outer cancellation/timeout into the nested execution so a
@@ -1013,6 +1061,7 @@ async fn run_command_substitutions(
             nested_cancel_rx,
             cancel_reason.clone(),
             broadcast::channel(64).0,
+            budget,
         ))
         .await;
         relay_done.store(true, Ordering::Release);
@@ -1353,7 +1402,7 @@ async fn run_xargs_capability(
     services: &RuntimeServices,
     cancel: &mut oneshot::Receiver<()>,
     cancel_reason: &AtomicU8,
-    process_count: &mut u32,
+    budget: &ExecutionBudget,
 ) -> Result<BuiltinOutput, FlintError> {
     let resolution = services
         .capabilities
@@ -1404,14 +1453,14 @@ async fn run_xargs_capability(
         }
     }
     verify_capability_digest(&grant)?;
-    if *process_count >= request.limits.process_count {
+    if budget.processes.load(Ordering::Relaxed) >= request.limits.process_count {
         return Err(FlintError::new(
             ErrorCode::CapabilitySpawnFailed,
             format!("process count limit exceeded: {}", request.limits.process_count),
         )
         .construct("process_count"));
     }
-    *process_count += 1;
+    budget.processes.fetch_add(1, Ordering::Relaxed);
     let mut environment: BTreeMap<OsString, OsString> = request
         .environment
         .iter()
