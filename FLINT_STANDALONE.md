@@ -3598,7 +3598,9 @@ Supported options are intentionally narrow:
 
 - `printf`: format plus `%s`, `%d`, `%c`, `%%`, and backslash escapes.
 - `echo`: `-n` only.
-- `ls`: `-a`, `-1`, and combinations.
+- `ls`: `-a`, `-A`, `-d`, `-1`, and combinations; plain listings are
+  newline-delimited, and multiple operands list files first followed by
+  labelled directory sections.
 - `mkdir`: `-p`.
 - `rm`: `-f`, `-r`, `-rf`; root deletion and workspace escape are always denied.
 - `cp`: files and `-r` directories; no metadata-preservation claims.

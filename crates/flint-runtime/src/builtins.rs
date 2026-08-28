@@ -1054,36 +1054,7 @@ pub fn run_builtin(
                 cwd,
             ))
         }
-        "ls" => {
-            let mut all = false;
-            let mut one = false;
-            let mut paths = Vec::new();
-            for arg in args {
-                match arg.as_str() {
-                    "-a" => all = true,
-                    "-1" => one = true,
-                    "-a1" | "-1a" => { all = true; one = true; }
-                    x if x.starts_with('-') => return Err(unsupported_option(x)),
-                    x => paths.push(x),
-                }
-            }
-            let p = paths
-                .first()
-                .map(|x| cwd.join(x))
-                .unwrap_or_else(|| cwd.to_path_buf());
-            let mut entries: Vec<String> = filesystem.read_dir(cwd, &p)?
-                .into_iter()
-                .filter(|entry| all || !entry.file_name().unwrap_or_default().to_string_lossy().starts_with('.'))
-                .map(|entry| entry.file_name().unwrap_or_default().to_string_lossy().into_owned())
-                .collect();
-            entries.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-            let sep = if one { "\n" } else { "\t" };
-            Ok(output(
-                format!("{}\n", entries.join(sep)).into_bytes(),
-                0,
-                cwd,
-            ))
-        }
+        "ls" => run_ls(args, cwd, filesystem),
         "mkdir" => {
             let mut parents = false;
             let mut paths = Vec::new();
@@ -1191,4 +1162,131 @@ pub fn run_builtin(
         .construct("command")
         .with_steer(flint_core::Steer::new("request_capability").detail("command", name))),
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LsOptions {
+    all: bool,
+    almost_all: bool,
+    directory: bool,
+}
+
+fn parse_ls_args(args: &[String]) -> Result<(LsOptions, Vec<String>), FlintError> {
+    let mut options = LsOptions::default();
+    let mut paths = Vec::new();
+    let mut options_enabled = true;
+    for arg in args {
+        if options_enabled && arg == "--" {
+            options_enabled = false;
+            continue;
+        }
+        if options_enabled && arg == "-a" {
+            options.all = true;
+            continue;
+        }
+        if options_enabled && arg == "-A" {
+            options.almost_all = true;
+            continue;
+        }
+        if options_enabled && arg == "-d" {
+            options.directory = true;
+            continue;
+        }
+        if options_enabled && matches!(arg.as_str(), "--all" | "--almost-all" | "--directory") {
+            match arg.as_str() {
+                "--all" => options.all = true,
+                "--almost-all" => options.almost_all = true,
+                "--directory" => options.directory = true,
+                _ => unreachable!(),
+            }
+            continue;
+        }
+        if options_enabled && arg.starts_with('-') && arg != "-" {
+            for flag in arg[1..].chars() {
+                match flag {
+                    'a' => options.all = true,
+                    'A' => options.almost_all = true,
+                    'd' => options.directory = true,
+                    '1' => {}
+                    _ => return Err(unsupported_option(arg)),
+                }
+            }
+            continue;
+        }
+        paths.push(arg.clone());
+    }
+    Ok((options, paths))
+}
+
+fn run_ls(
+    args: &[String],
+    cwd: &Path,
+    filesystem: &FileSystem,
+) -> Result<BuiltinOutput, FlintError> {
+    let (options, paths) = parse_ls_args(args)?;
+    let targets = if paths.is_empty() {
+        vec![String::from(".")]
+    } else {
+        paths
+    };
+
+    let mut files = Vec::new();
+    let mut directories = Vec::new();
+    let mut stderr = Vec::new();
+    for target in targets {
+        match filesystem.metadata(cwd, Path::new(&target)) {
+            Ok(metadata) if metadata.is_dir() && !options.directory => {
+                directories.push(target);
+            }
+            Ok(_) => files.push(target),
+            Err(_) => stderr.push(format!(
+                "ls: cannot access '{target}': No such file or directory"
+            )),
+        }
+    }
+
+    files.sort();
+    directories.sort();
+    let section_count = usize::from(!files.is_empty()) + directories.len();
+    let labelled = section_count > 1;
+    let mut sections = Vec::new();
+    if !files.is_empty() {
+        sections.push((None, files));
+    }
+    for directory in directories {
+        let mut entries = filesystem
+            .read_dir(cwd, Path::new(&directory))?
+            .into_iter()
+            .filter_map(|entry| entry.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .filter(|name| {
+                options.all || options.almost_all || !name.starts_with('.')
+            })
+            .collect::<Vec<_>>();
+        if options.all {
+            entries.extend([String::from("."), String::from("..")]);
+        }
+        entries.sort();
+        sections.push((labelled.then_some(directory), entries));
+    }
+
+    let mut out = String::new();
+    for (index, (label, entries)) in sections.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        if let Some(label) = label {
+            out.push_str(label);
+            out.push_str(":\n");
+        }
+        for entry in entries {
+            out.push_str(entry);
+            out.push('\n');
+        }
+    }
+    let status = if stderr.is_empty() { 0 } else { 2 };
+    let mut result = output(out.into_bytes(), status, cwd);
+    if !stderr.is_empty() {
+        result.stderr = format!("{}\n", stderr.join("\n")).into_bytes();
+    }
+    Ok(result)
 }
