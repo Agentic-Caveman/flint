@@ -1,4 +1,4 @@
-use crate::ast::Word;
+use crate::ast::{Span, Word};
 use crate::error::{ErrorCode, FlintError};
 use crate::lexer::{double_quoted_backslash_consumes, unquoted_backslash_consumes};
 use serde::{Deserialize, Serialize};
@@ -16,9 +16,158 @@ pub struct ExpandedWord {
     pub requests_glob: bool,
 }
 
+/// The `$(...)` bodies in a raw word, in source order.
+///
+/// Scanning is quoting-aware: single quotes suppress, double quotes carry,
+/// and a body is matched to its balanced closing `)` so nested substitutions
+/// and inner quotes stay inside one body. `$((` is arithmetic and is not a
+/// substitution. An unclosed `$(` is refused here rather than silently
+/// producing a truncated word.
+pub fn command_substitutions(raw: &str) -> Result<Vec<String>, FlintError> {
+    let mut bodies = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut single = false;
+    let mut double = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if single {
+            if c == b'\'' {
+                single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if double {
+            if c == b'\\'
+                && bytes
+                    .get(i + 1)
+                    .copied()
+                    .is_some_and(double_quoted_backslash_consumes)
+            {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                double = false;
+                i += 1;
+                continue;
+            }
+            if c == b'$' && raw[i..].starts_with("$(") && !raw[i..].starts_with("$((") {
+                let (body_start, body_end, after) = substitution_span(raw, i + 2)?;
+                bodies.push(raw[body_start..body_end].to_string());
+                i = after;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\\'
+                if bytes
+                    .get(i + 1)
+                    .copied()
+                    .is_some_and(unquoted_backslash_consumes) =>
+            {
+                i += 2;
+            }
+            b'\'' => {
+                single = true;
+                i += 1;
+            }
+            b'"' => {
+                double = true;
+                i += 1;
+            }
+            b'$' if raw[i..].starts_with("$(") && !raw[i..].starts_with("$((") => {
+                let (body_start, body_end, after) = substitution_span(raw, i + 2)?;
+                bodies.push(raw[body_start..body_end].to_string());
+                i = after;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(bodies)
+}
+
+/// Given the offset just after a `$(`, find the balanced closing `)`.
+/// Returns `(body_start, body_end, index_after_close)`.
+fn substitution_span(raw: &str, open: usize) -> Result<(usize, usize, usize), FlintError> {
+    let bytes = raw.as_bytes();
+    let mut depth = 1usize;
+    let mut single = false;
+    let mut double = false;
+    let mut i = open;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if single {
+            if c == b'\'' {
+                single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if double {
+            if c == b'\\'
+                && bytes
+                    .get(i + 1)
+                    .copied()
+                    .is_some_and(double_quoted_backslash_consumes)
+            {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\\'
+                if bytes
+                    .get(i + 1)
+                    .copied()
+                    .is_some_and(unquoted_backslash_consumes) =>
+            {
+                i += 2;
+            }
+            b'\'' => {
+                single = true;
+                i += 1;
+            }
+            b'"' => {
+                double = true;
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((open, i, i + 1));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Err(FlintError::new(
+        ErrorCode::InvalidExpansion,
+        "unterminated command substitution",
+    )
+    .at(Span {
+        start: open.saturating_sub(2),
+        end: open,
+    }))
+}
+
 pub fn expand_word(
     word: &Word,
     context: &ExpansionContext<'_>,
+    substitutions: &[String],
 ) -> Result<ExpandedWord, FlintError> {
     let raw = word.raw.as_str();
     let mut out = String::new();
@@ -27,6 +176,8 @@ pub fn expand_word(
     let mut quote: Option<u8> = None;
     let mut glob = false;
     let mut split = false;
+    // The n-th `$(...)` in scan order pairs with the n-th pre-executed output.
+    let mut next_substitution = 0usize;
     while i < b.len() {
         match b[i] {
             b'\'' if quote == Some(b'\'') => {
@@ -77,6 +228,38 @@ pub fn expand_word(
                 i += 1;
             }
             b'$' => {
+                // POSIX: inside single quotes nothing expands. The `$` arm
+                // previously fired here too, so `'$HOME'` expanded — keep it
+                // literal, exactly as embedded Flint does.
+                if quote == Some(b'\'') {
+                    out.push('$');
+                    i += 1;
+                    continue;
+                }
+                if raw[i..].starts_with("$(") && !raw[i..].starts_with("$((") {
+                    let (_body_start, _body_end, after) = substitution_span(raw, i + 2)?;
+                    let output = substitutions.get(next_substitution).ok_or_else(|| {
+                        FlintError::new(
+                            ErrorCode::InvalidExpansion,
+                            "command substitution has no host execution result",
+                        )
+                        .at(word.span.clone())
+                    })?;
+                    next_substitution += 1;
+                    // Bash strips ALL trailing newlines (and Flint's embedded
+                    // proven behavior also strips a trailing `\r`) from the
+                    // captured stdout before splicing.
+                    out.push_str(output.trim_end_matches(['\r', '\n']));
+                    // Unquoted output is subject to field splitting and
+                    // globbing like any other unquoted expansion; quoted
+                    // output stays one literal field.
+                    if quote.is_none() {
+                        split = true;
+                        glob = true;
+                    }
+                    i = after;
+                    continue;
+                }
                 let (value, consumed) = variable_or_arithmetic(raw, i, context)?;
                 if quote.is_none() {
                     split = true;

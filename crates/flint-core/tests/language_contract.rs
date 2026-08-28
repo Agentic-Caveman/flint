@@ -45,7 +45,11 @@ fn foundation_rejects_unsupported_constructs() {
         "if true; then echo x; fi",
         "echo x &",
         "! echo x",
-        "echo $(pwd)",
+        // Backticks have no execution path here; the `$(...)` spelling is the
+        // supported form of command substitution.
+        "echo `pwd`",
+        // An unclosed substitution must refuse, never truncate.
+        "echo $(printf x",
     ] {
         let error = check(script).unwrap_err();
         assert!(matches!(
@@ -53,5 +57,11 @@ fn foundation_rejects_unsupported_constructs() {
             ErrorCode::UnsupportedConstruct | ErrorCode::ParseError
         ));
     }
+    // Command substitution IS foundation language now, suppressed or escaped
+    // or live.
     assert!(check("echo '$(pwd)' \"\\$(pwd)\"").is_ok());
+    assert!(check("echo $(pwd)").is_ok());
+    assert!(check("echo $(printf 'a b' | sort)").is_ok());
+    assert!(check("echo $(true && printf ok)").is_ok());
+    assert!(check("echo \"pre$(printf mid)post\"").is_ok());
 }

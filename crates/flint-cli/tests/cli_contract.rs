@@ -25,14 +25,25 @@ fn json_check_has_canonical_envelope() {
 
 #[test]
 fn invalid_check_returns_structured_error_and_exit_64() {
+    // An UNCLOSED substitution is a parse error: refuse honestly, never
+    // truncate. A closed one is valid foundation-1 language now.
     let output = cli()
-        .args(["--json", "check", "echo $(pwd)"])
+        .args(["--json", "check", "echo $(printf x"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(64));
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["ok"], false);
     assert!(value["error"]["code"].is_string());
+
+    let output = cli()
+        .args(["--json", "check", "echo $(printf x)"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["check"]["languageProfile"], "foundation-1");
 }
 
 #[test]
@@ -83,7 +94,7 @@ fn run_structural_and_capability_errors_use_canonical_classes() {
         .args([
             "--json",
             "run",
-            "echo $(pwd)",
+            "echo $(pwd",
             "--cwd",
             path,
             "--state-dir",
@@ -94,7 +105,7 @@ fn run_structural_and_capability_errors_use_canonical_classes() {
     assert_eq!(structural.status.code(), Some(64));
     let value: serde_json::Value = serde_json::from_slice(&structural.stdout).unwrap();
     assert_eq!(value["ok"], false);
-    assert_eq!(value["error"]["code"], "unsupported_construct");
+    assert_eq!(value["error"]["code"], "parse_error");
 
     let denied = cli()
         .args([

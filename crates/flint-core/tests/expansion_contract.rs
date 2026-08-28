@@ -19,26 +19,26 @@ fn deterministic_expansion_forms() {
         home: Some("/home/flint"),
     };
     assert_eq!(
-        expand_word(&word("$NAME"), &context).unwrap().fields,
+        expand_word(&word("$NAME"), &context, &[]).unwrap().fields,
         vec!["hello".to_string(), "world".to_string()]
     );
     assert_eq!(
-        expand_word(&word("\"$NAME\""), &context).unwrap().fields,
+        expand_word(&word("\"$NAME\""), &context, &[]).unwrap().fields,
         vec!["hello world".to_string()]
     );
     assert_eq!(
-        expand_word(&word("${MISSING:-fallback}"), &context)
+        expand_word(&word("${MISSING:-fallback}"), &context, &[])
             .unwrap()
             .fields,
         vec!["fallback".to_string()]
     );
     assert_eq!(
-        expand_word(&word("~/*.rs"), &context).unwrap().fields,
+        expand_word(&word("~/*.rs"), &context, &[]).unwrap().fields,
         vec!["/home/flint/*.rs".to_string()]
     );
-    assert!(expand_word(&word("*.rs"), &context).unwrap().requests_glob);
+    assert!(expand_word(&word("*.rs"), &context, &[]).unwrap().requests_glob);
     assert_eq!(
-        expand_word(&word("$((2 + 3 * 4))"), &context)
+        expand_word(&word("$((2 + 3 * 4))"), &context, &[])
             .unwrap()
             .fields,
         vec!["14".to_string()]
@@ -65,7 +65,7 @@ fn backslashes_only_escape_language_metacharacters() {
 
     for (raw, expected) in cases {
         assert_eq!(
-            expand_word(&word(raw), &context).unwrap().fields,
+            expand_word(&word(raw), &context, &[]).unwrap().fields,
             vec![expected.to_string()],
             "input: {raw}"
         );
@@ -80,13 +80,148 @@ fn expansion_errors_are_typed() {
         home: None,
     };
     assert_eq!(
-        expand_word(&word("$((1/0))"), &context).unwrap_err().code,
+        expand_word(&word("$((1/0))"), &context, &[]).unwrap_err().code,
         ErrorCode::ArithmeticError
     );
     assert_eq!(
-        expand_word(&word("$((9223372036854775807+1))"), &context)
+        expand_word(&word("$((9223372036854775807+1))"), &context, &[])
             .unwrap_err()
             .code,
         ErrorCode::ArithmeticError
     );
+}
+
+fn spliced(substitutions: &[&str]) -> Vec<String> {
+    substitutions.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn command_substitution_output_is_spliced_with_bash_quoting_semantics() {
+    let vars = BTreeMap::new();
+    let context = ExpansionContext {
+        variables: &vars,
+        home: None,
+    };
+    // Unquoted output is field-split and glob-marked.
+    let expanded = expand_word(&word("$(printf 'a b')"), &context, &spliced(&["a b\n"])).unwrap();
+    assert_eq!(expanded.fields, vec!["a", "b"]);
+    assert!(expanded.requests_glob);
+    // Quoted output stays one field, newlines intact after trailing trim.
+    let expanded = expand_word(
+        &word("\"$(printf 'a b')\""),
+        &context,
+        &spliced(&["a b\n"]),
+    )
+    .unwrap();
+    assert_eq!(expanded.fields, vec!["a b"]);
+    assert!(!expanded.requests_glob);
+    // Joined into an ordinary word.
+    let expanded = expand_word(
+        &word("pre$(printf mid)post"),
+        &context,
+        &spliced(&["mid\n"]),
+    )
+    .unwrap();
+    assert_eq!(expanded.fields, vec!["premidpost"]);
+    // ALL trailing newlines are stripped, matching bash.
+    let expanded = expand_word(
+        &word("[$(printf 'x\n\n\n')]"),
+        &context,
+        &spliced(&["x\n\n\n"]),
+    )
+    .unwrap();
+    assert_eq!(expanded.fields, vec!["[x]"]);
+    // Empty output: quoted yields one empty field, unquoted yields one empty
+    // field too (the word survives, as `echo $(printf '')` needs).
+    let expanded = expand_word(&word("\"$(printf '')\""), &context, &spliced(&[""])).unwrap();
+    assert_eq!(expanded.fields, vec![""]);
+    let expanded = expand_word(&word("$(printf '')"), &context, &spliced(&[""])).unwrap();
+    assert_eq!(expanded.fields, vec![""]);
+    // Two substitutions splice in scan order.
+    let expanded = expand_word(
+        &word("$(printf a)$(printf b)"),
+        &context,
+        &spliced(&["a\n", "b\n"]),
+    )
+    .unwrap();
+    assert_eq!(expanded.fields, vec!["ab"]);
+}
+
+#[test]
+fn single_quotes_suppress_every_expansion_including_substitution() {
+    let vars = BTreeMap::from([(String::from("NAME"), String::from("val"))]);
+    let context = ExpansionContext {
+        variables: &vars,
+        home: None,
+    };
+    assert_eq!(
+        expand_word(&word("'$NAME'"), &context, &[]).unwrap().fields,
+        vec!["$NAME"]
+    );
+    assert_eq!(
+        expand_word(&word("'$(printf x)'"), &context, &[])
+            .unwrap()
+            .fields,
+        vec!["$(printf x)"]
+    );
+    // Escaped dollars stay literal, quoted or not.
+    assert_eq!(
+        expand_word(&word(r"\$(printf x)"), &context, &[])
+            .unwrap()
+            .fields,
+        vec!["$(printf x)"]
+    );
+    assert_eq!(
+        expand_word(&word(r#""\$(printf x)""#), &context, &[])
+            .unwrap()
+            .fields,
+        vec!["$(printf x)"]
+    );
+}
+
+#[test]
+fn command_substitution_scanner_extracts_balanced_bodies_in_order() {
+    use flint_core::command_substitutions;
+    assert_eq!(
+        command_substitutions("$(printf x)").unwrap(),
+        vec!["printf x"]
+    );
+    assert_eq!(
+        command_substitutions("pre$(echo a)b$(echo c)").unwrap(),
+        vec!["echo a", "echo c"]
+    );
+    // Nested substitution stays INSIDE one body.
+    assert_eq!(
+        command_substitutions("$(echo $(printf deep))").unwrap(),
+        vec!["echo $(printf deep)"]
+    );
+    // Inner quotes, pipes, and separators stay inside one body.
+    assert_eq!(
+        command_substitutions("$(printf 'a b' | tr a z && echo done)").unwrap(),
+        vec!["printf 'a b' | tr a z && echo done"]
+    );
+    // Arithmetic is not a substitution.
+    assert_eq!(command_substitutions("$((1+2))").unwrap(), Vec::<String>::new());
+    // Single quotes suppress; double quotes carry; escapes defeat.
+    assert_eq!(command_substitutions("'$(x)'").unwrap(), Vec::<String>::new());
+    assert_eq!(command_substitutions(r"\$(x)").unwrap(), Vec::<String>::new());
+    assert_eq!(command_substitutions("\"$(x)\"").unwrap(), vec!["x"]);
+    // Unclosed substitution refuses honestly.
+    let error = command_substitutions("$(printf x").unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidExpansion);
+}
+
+#[test]
+fn unclosed_substitution_refuses_rather_than_truncating() {
+    let vars = BTreeMap::new();
+    let context = ExpansionContext {
+        variables: &vars,
+        home: None,
+    };
+    let error = expand_word(&word("$(printf x"), &context, &[]).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidExpansion);
+    // A substitution found in the word with no executed output is refused —
+    // never silently expanded to empty text.
+    let error = expand_word(&word("$(printf x)"), &context, &[]).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidExpansion);
 }

@@ -5,14 +5,17 @@ use crate::host::{
     EvidenceSink, HostError, PolicyDecision, PolicyEngine, RuntimeEvent, WorkspaceMutationSink,
 };
 use async_trait::async_trait;
-use flint_core::{check, expand_word, parse, ErrorCode, ExpansionContext, FlintError, RedirectionKind, Steer};
+use flint_core::{
+    check, command_substitutions, expand_word, parse, ErrorCode, ExpansionContext, FlintError,
+    RedirectionKind, Steer,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -378,7 +381,54 @@ async fn execute_request(
             for command in &pipeline.commands {
                 let mut words: Vec<String> = Vec::new();
                 for word in &command.words {
-                    let expanded = expand_word(word, &context)?;
+                    // `$(...)` bodies execute through the SAME authorization,
+                    // policy, and effect path as the outer command: each body
+                    // is parsed, gated, and run as a nested execution before
+                    // its captured stdout is spliced into the word.
+                    let substitution_outputs = match run_command_substitutions(
+                        &word.raw,
+                        &id,
+                        &pipeline_cwd,
+                        &request,
+                        &services,
+                        &cancel_reason,
+                        &mut evidence,
+                        &mut evidence_sequence,
+                    )
+                    .await
+                    {
+                        Ok(outputs) => {
+                            // A substitution's stderr belongs to the outer
+                            // command's stderr, exactly as bash forwards it.
+                            for output in &outputs {
+                                stderr.extend_from_slice(&output.stderr);
+                            }
+                            outputs
+                                .into_iter()
+                                .map(|output| output.stdout)
+                                .collect::<Vec<String>>()
+                        }
+                        Err(SubstitutionFailure::Execution { error, outcome }) => {
+                            return Ok(failed_result_with_evidence(
+                                id,
+                                outcome,
+                                error,
+                                &request.limits,
+                                evidence,
+                            ));
+                        }
+                        Err(SubstitutionFailure::Cancelled) => {
+                            return Ok(cancellation_result(
+                                id,
+                                &request.limits,
+                                &cancel_reason,
+                                Vec::new(),
+                                Vec::new(),
+                                evidence,
+                            ));
+                        }
+                    };
+                    let expanded = expand_word(word, &context, &substitution_outputs)?;
                     for field in expanded.fields {
                         if expanded.requests_glob && !words.is_empty() {
                             let parent = std::path::Path::new(&field)
@@ -885,6 +935,126 @@ async fn execute_request(
     Ok(result)
 }
 
+/// One output struct per `$(...)` body: captured stdout for splicing, plus
+/// the body's stderr, which bash forwards to the outer command's stderr
+/// (only stdout is captured).
+struct SubstitutionOutput {
+    stdout: String,
+    stderr: Vec<u8>,
+}
+
+/// Why a command substitution could not produce its output. The caller turns
+/// these into the same structured results the outer execution would produce
+/// for the equivalent failure — a denial inside a substitution denies the
+/// whole command, exactly as if it had been written flat.
+enum SubstitutionFailure {
+    Execution { error: FlintError, outcome: ExecutionOutcome },
+    Cancelled,
+}
+
+/// Execute every `$(...)` in a raw word, left to right, and return the
+/// captured stdout of each body. Each body runs as a FULL nested execution —
+/// parsed, policy-gated, capability-resolved, evidenced — never as a shortcut
+/// around the broker. The command actually authorized is the command actually
+/// executed, for the substitution's contents too.
+#[allow(clippy::too_many_arguments)]
+async fn run_command_substitutions(
+    raw: &str,
+    id: &str,
+    cwd: &std::path::Path,
+    request: &ExecutionRequest,
+    services: &RuntimeServices,
+    cancel_reason: &Arc<AtomicU8>,
+    evidence: &mut Vec<EvidenceEvent>,
+    evidence_sequence: &mut u64,
+) -> Result<Vec<SubstitutionOutput>, SubstitutionFailure> {
+    let mut outputs = Vec::new();
+    for body in command_substitutions(raw).map_err(|error| SubstitutionFailure::Execution {
+        outcome: ExecutionOutcome::Failed,
+        error,
+    })? {
+        let nested_request = ExecutionRequest {
+            script: body,
+            cwd: cwd.to_path_buf(),
+            state_root: request.state_root.clone(),
+            environment: request.environment.clone(),
+            limits: request.limits.clone(),
+            correlation: request.correlation.clone(),
+        };
+        // Relay the outer cancellation/timeout into the nested execution so a
+        // substitution can never outlive the command that contains it.
+        let (nested_cancel_tx, nested_cancel_rx) = oneshot::channel();
+        let relay_done = Arc::new(AtomicBool::new(false));
+        let relay = {
+            let done = relay_done.clone();
+            let reason = cancel_reason.clone();
+            tokio::spawn(async move {
+                loop {
+                    if done.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if reason.load(Ordering::Acquire) != 0 {
+                        let _ = nested_cancel_tx.send(());
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        // Nested runs keep the outer execution id and reuse the outer
+        // services; their public event stream is discarded because the
+        // substitution's stdout is captured, not streamed.
+        // Boxed to break the recursion cycle: a substitution body can itself
+        // contain substitutions, so the future graph is genuinely recursive.
+        let nested = Box::pin(execute_request(
+            nested_request,
+            id.to_string(),
+            services.clone(),
+            nested_cancel_rx,
+            cancel_reason.clone(),
+            broadcast::channel(64).0,
+        ))
+        .await;
+        relay_done.store(true, Ordering::Release);
+        relay.abort();
+        let nested = nested.map_err(|error| SubstitutionFailure::Execution {
+            outcome: ExecutionOutcome::Failed,
+            error,
+        })?;
+        // Nested evidence joins the outer run's evidence, renumbered to
+        // continue the outer sequence so the merged trail stays monotonic.
+        for event in &nested.evidence {
+            let mut event = event.clone();
+            event.sequence += *evidence_sequence;
+            evidence.push(event);
+        }
+        *evidence_sequence += nested.evidence.len() as u64;
+        match nested.outcome {
+            // A nonzero inner status does NOT fail the outer command — bash
+            // splices the captured output and carries on.
+            ExecutionOutcome::Completed => outputs.push(SubstitutionOutput {
+                stdout: String::from_utf8_lossy(&nested.stdout.retained).into_owned(),
+                stderr: nested.stderr.retained,
+            }),
+            ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut => {
+                return Err(SubstitutionFailure::Cancelled);
+            }
+            outcome => {
+                return Err(SubstitutionFailure::Execution {
+                    error: nested.runtime_error.unwrap_or_else(|| {
+                        FlintError::new(
+                            ErrorCode::InternalError,
+                            "nested command substitution failed",
+                        )
+                    }),
+                    outcome,
+                });
+            }
+        }
+    }
+    Ok(outputs)
+}
+
 fn failed_result(
     id: String,
     outcome: ExecutionOutcome,
@@ -1289,7 +1459,16 @@ struct OutputRoutes { stdout: OutputSink, stderr: OutputSink }
 
 fn prepare_redirections(command: &flint_core::SimpleCommand, context: &ExpansionContext<'_>, cwd: &std::path::Path, filesystem: &crate::filesystem::FileSystem) -> Result<Vec<PreparedRedirection>, FlintError> {
     command.redirections.iter().map(|redirection| {
-        let expanded = expand_word(&redirection.target, context)?;
+        // Redirection targets never run substitutions — matching embedded
+        // Flint, they are refused rather than half-expanded.
+        if !command_substitutions(&redirection.target.raw)?.is_empty() {
+            return Err(FlintError::new(
+                ErrorCode::UnsupportedConstruct,
+                "command substitution in redirection targets",
+            )
+            .at(redirection.target.span.clone()));
+        }
+        let expanded = expand_word(&redirection.target, context, &[])?;
         if expanded.fields.len() != 1 { return Err(FlintError::new(ErrorCode::InvalidExpansion, "redirection target must expand to one field").construct("redirection")); }
         let target = expanded.fields[0].clone();
         let fd = redirection.fd.unwrap_or(match redirection.kind { RedirectionKind::Read | RedirectionKind::DuplicateInput => 0, _ => 1 });

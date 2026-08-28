@@ -32,10 +32,10 @@ pub fn validate_foundation(script: &Script) -> Result<(), FlintError> {
                         .iter()
                         .map(|redirection| &redirection.target),
                 ) {
-                    if let Some((start, end)) = command_substitution(&word.raw) {
+                    if let Some((start, end)) = backtick_substitution(&word.raw) {
                         return Err(FlintError::new(
                             ErrorCode::UnsupportedConstruct,
-                            "command substitution is outside foundation-1",
+                            "backtick command substitution is outside foundation-1; use $(...)",
                         )
                         .at(Span {
                             start: word.span.start + start,
@@ -51,7 +51,10 @@ pub fn validate_foundation(script: &Script) -> Result<(), FlintError> {
     Ok(())
 }
 
-fn command_substitution(raw: &str) -> Option<(usize, usize)> {
+/// `$(...)` is language: the lexer, expander, and runtime execute it. A
+/// backtick has no such path in this implementation, so it is refused at check
+/// time instead of silently running as literal text.
+fn backtick_substitution(raw: &str) -> Option<(usize, usize)> {
     let bytes = raw.as_bytes();
     let mut index = 0;
     let mut single = false;
@@ -74,12 +77,6 @@ fn command_substitution(raw: &str) -> Option<(usize, usize)> {
             b'\'' if !double => single = !single,
             b'"' if !single => double = !double,
             b'`' if !single => return Some((index, index + 1)),
-            b'$' if !single
-                && bytes.get(index + 1) == Some(&b'(')
-                && bytes.get(index + 2) != Some(&b'(') =>
-            {
-                return Some((index, index + 2))
-            }
             _ => {}
         }
         index += 1;

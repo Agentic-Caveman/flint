@@ -169,6 +169,12 @@ fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), 
     let start = *i;
     let mut single = false;
     let mut double = false;
+    // A `$( ... )` body stays ONE word token no matter what it contains:
+    // spaces, pipes, `&&`, `;`. Otherwise `echo $(printf x | tr x y)` would
+    // lex as a pipeline of the outer command and the substitution could never
+    // carry an inner one. `(` depth is counted from the opening `$(`.
+    let mut command_sub_depth = 0usize;
+    let mut arithmetic_depth = 0usize;
     let mut has = false;
     while *i < b.len() {
         let c = b[*i];
@@ -223,6 +229,30 @@ fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), 
                 }
                 has = true;
             }
+            b'$' if b.get(*i + 1) == Some(&b'(') => {
+                if b.get(*i + 2) == Some(&b'(') {
+                    arithmetic_depth += 1;
+                    *i += 3;
+                } else {
+                    command_sub_depth += 1;
+                    *i += 2;
+                }
+                has = true;
+            }
+            b')' if arithmetic_depth > 0 && b.get(*i + 1) == Some(&b')') => {
+                arithmetic_depth -= 1;
+                *i += 2;
+                has = true;
+            }
+            b')' if command_sub_depth > 0 => {
+                command_sub_depth -= 1;
+                *i += 1;
+                has = true;
+            }
+            _ if command_sub_depth > 0 || arithmetic_depth > 0 => {
+                *i += 1;
+                has = true;
+            }
             b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' => break,
             _ => {
                 *i += 1;
@@ -233,6 +263,13 @@ fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), 
     if single || double {
         return Err(FlintError::new(ErrorCode::ParseError, "unterminated quote")
             .at(Span { start, end: *i }));
+    }
+    if command_sub_depth > 0 || arithmetic_depth > 0 {
+        return Err(FlintError::new(
+            ErrorCode::ParseError,
+            "unterminated command or arithmetic substitution",
+        )
+        .at(Span { start, end: *i }));
     }
     if !has {
         return Err(
