@@ -6,8 +6,8 @@ use crate::host::{
 };
 use async_trait::async_trait;
 use flint_core::{
-    check, command_substitutions, expand_word, parse, ErrorCode, ExpansionContext, FlintError,
-    RedirectionKind, Steer,
+    check, command_substitutions, expand_word, parse, ErrorCode, ExpansionContext,
+    ExpansionStatus, FlintError, RedirectionKind, Steer, SubstitutionResult,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -255,6 +255,7 @@ impl FlintRuntime {
                 cancel_reason,
                 public_events.clone(),
                 &ExecutionBudget::default(),
+                0,
             )
             .await;
             coordinator.abort();
@@ -365,6 +366,7 @@ impl Default for ExecutionBudget {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_request(
     request: ExecutionRequest,
     id: String,
@@ -373,6 +375,10 @@ async fn execute_request(
     cancel_reason: Arc<AtomicU8>,
     events: broadcast::Sender<RuntimeEvent>,
     budget: &ExecutionBudget,
+    // The status `$?` starts from. A top-level request starts fresh at 0; a
+    // nested command substitution inherits the enclosing shell's last
+    // completed pipeline status, exactly as embedded's sub_state clone does.
+    initial_status: i32,
 ) -> Result<ExecutionResult, FlintError> {
     let ast = parse(&request.script)?;
     let filesystem = crate::filesystem::FileSystem::new(&request.cwd)?;
@@ -384,7 +390,7 @@ async fn execute_request(
     let mut cwd = request.cwd.clone();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let mut last_code = 0;
+    let mut last_code = initial_status;
     let mut evidence = Vec::new();
 
     for list in ast.lists {
@@ -410,6 +416,13 @@ async fn execute_request(
             let pipeline_cwd = cwd.clone();
             let mut pipeline_code = 0;
             for command in &pipeline.commands {
+                // One status per COMMAND, shared by every word it expands: a
+                // substitution in word one is visible to `$?` in word two
+                // exactly as bash sequences it. Seeded from the last
+                // completed pipeline.
+                let mut expansion_status = ExpansionStatus {
+                    current: last_code,
+                };
                 let mut words: Vec<String> = Vec::new();
                 for word in &command.words {
                     // `$(...)` bodies execute through the SAME authorization,
@@ -425,6 +438,7 @@ async fn execute_request(
                         &cancel_reason,
                         &mut evidence,
                         budget,
+                        last_code,
                     )
                     .await
                     {
@@ -435,9 +449,6 @@ async fn execute_request(
                                 stderr.extend_from_slice(&output.stderr);
                             }
                             outputs
-                                .into_iter()
-                                .map(|output| output.stdout)
-                                .collect::<Vec<String>>()
                         }
                         Err(SubstitutionFailure::Execution { error, outcome }) => {
                             return Ok(failed_result_with_evidence(
@@ -459,7 +470,16 @@ async fn execute_request(
                             ));
                         }
                     };
-                    let expanded = expand_word(word, &context, &substitution_outputs)?;
+                    let substitution_results: Vec<SubstitutionResult> = substitution_outputs
+                        .iter()
+                        .map(|output| output.result.clone())
+                        .collect();
+                    let expanded = expand_word(
+                        word,
+                        &context,
+                        &substitution_results,
+                        &mut expansion_status,
+                    )?;
                     for field in expanded.fields {
                         if expanded.requests_glob && !words.is_empty() {
                             let parent = std::path::Path::new(&field)
@@ -491,7 +511,13 @@ async fn execute_request(
                 }
                 let name = words.first().cloned().unwrap_or_default();
                 let args = words.into_iter().skip(1).collect::<Vec<_>>();
-                let redirections = prepare_redirections(command, &context, &pipeline_cwd, &filesystem)?;
+                let redirections = prepare_redirections(
+                    command,
+                    &context,
+                    &pipeline_cwd,
+                    &filesystem,
+                    &expansion_status,
+                )?;
                 for authorization in redirection_authorizations(&id, &redirections) {
                     let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
                     record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
@@ -968,11 +994,12 @@ async fn execute_request(
     Ok(result)
 }
 
-/// One output struct per `$(...)` body: captured stdout for splicing, plus
-/// the body's stderr, which bash forwards to the outer command's stderr
-/// (only stdout is captured).
+/// One output struct per `$(...)` body: the splice payload (captured stdout
+/// plus the body's exit status, which becomes `$?` for the rest of the
+/// command at splice time), and the body's stderr, which bash forwards to
+/// the outer command's stderr (only stdout is captured).
 struct SubstitutionOutput {
-    stdout: String,
+    result: SubstitutionResult,
     stderr: Vec<u8>,
 }
 
@@ -1000,6 +1027,9 @@ async fn run_command_substitutions(
     cancel_reason: &Arc<AtomicU8>,
     evidence: &mut Vec<EvidenceEvent>,
     budget: &ExecutionBudget,
+    // The enclosing shell's last completed pipeline status: the nested body's
+    // `$?` starts here, exactly as embedded's `sub_state = state.clone()` does.
+    outer_status: i32,
 ) -> Result<Vec<SubstitutionOutput>, SubstitutionFailure> {
     let mut outputs = Vec::new();
     for body in command_substitutions(raw).map_err(|error| SubstitutionFailure::Execution {
@@ -1058,6 +1088,7 @@ async fn run_command_substitutions(
             cancel_reason.clone(),
             broadcast::channel(64).0,
             budget,
+            outer_status,
         ))
         .await;
         relay_done.store(true, Ordering::Release);
@@ -1074,7 +1105,10 @@ async fn run_command_substitutions(
             // A nonzero inner status does NOT fail the outer command — bash
             // splices the captured output and carries on.
             ExecutionOutcome::Completed => outputs.push(SubstitutionOutput {
-                stdout: String::from_utf8_lossy(&nested.stdout.retained).into_owned(),
+                result: SubstitutionResult {
+                    stdout: String::from_utf8_lossy(&nested.stdout.retained).into_owned(),
+                    status: nested.shell_exit_code.unwrap_or(0),
+                },
                 stderr: nested.stderr.retained,
             }),
             ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut => {
@@ -1504,7 +1538,13 @@ enum OutputSink { Stdout, Stderr, File { path: PathBuf, append: bool }, Closed }
 
 struct OutputRoutes { stdout: OutputSink, stderr: OutputSink }
 
-fn prepare_redirections(command: &flint_core::SimpleCommand, context: &ExpansionContext<'_>, cwd: &std::path::Path, filesystem: &crate::filesystem::FileSystem) -> Result<Vec<PreparedRedirection>, FlintError> {
+fn prepare_redirections(
+    command: &flint_core::SimpleCommand,
+    context: &ExpansionContext<'_>,
+    cwd: &std::path::Path,
+    filesystem: &crate::filesystem::FileSystem,
+    status: &ExpansionStatus,
+) -> Result<Vec<PreparedRedirection>, FlintError> {
     command.redirections.iter().map(|redirection| {
         // Redirection targets never run substitutions — matching embedded
         // Flint, they are refused rather than half-expanded.
@@ -1515,7 +1555,7 @@ fn prepare_redirections(command: &flint_core::SimpleCommand, context: &Expansion
             )
             .at(redirection.target.span.clone()));
         }
-        let expanded = expand_word(&redirection.target, context, &[])?;
+        let expanded = expand_word(&redirection.target, context, &[], &mut ExpansionStatus { current: status.current })?;
         if expanded.fields.len() != 1 { return Err(FlintError::new(ErrorCode::InvalidExpansion, "redirection target must expand to one field").construct("redirection")); }
         let target = expanded.fields[0].clone();
         let fd = redirection.fd.unwrap_or(match redirection.kind { RedirectionKind::Read | RedirectionKind::DuplicateInput => 0, _ => 1 });

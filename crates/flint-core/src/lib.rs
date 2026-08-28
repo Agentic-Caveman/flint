@@ -12,6 +12,9 @@ pub mod steer;
 
 pub use ast::*;
 pub use error::{ErrorCode, FlintError};
-pub use expand::{command_substitutions, expand_word, ExpandedWord, ExpansionContext};
+pub use expand::{
+    command_substitutions, expand_word, ExpansionStatus, ExpandedWord, ExpansionContext,
+    SubstitutionResult,
+};
 pub use parser::{check, parse, validate_foundation};
 pub use steer::Steer;

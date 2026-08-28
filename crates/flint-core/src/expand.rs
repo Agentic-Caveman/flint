@@ -4,6 +4,36 @@ use crate::lexer::{double_quoted_backslash_consumes, unquoted_backslash_consumes
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The shell status as word expansion sees it, one per COMMAND.
+///
+/// `$?` is not constant during one command: a command substitution updates it
+/// as each substitution completes, left to right, across every word of the
+/// command:
+///
+/// ```text
+///   false; printf '%s|%s' "$(true)" "$?"   ->  |0    substitution ran first
+///   false; printf '%s|%s' "$?" "$(true)"   ->  1|    $? read first
+/// ```
+///
+/// Seeded from the last completed pipeline. The substitution update is
+/// applied when the substitution's output is SPLICED, so a `$?` appearing
+/// earlier in the same word still sees the pre-substitution value — exactly
+/// the proven embedded contract.
+#[derive(Debug, Clone, Copy)]
+pub struct ExpansionStatus {
+    /// What `$?` expands to at this point in the expansion.
+    pub current: i32,
+}
+
+/// A pre-executed `$(...)`: the captured stdout the expansion splices, and
+/// the exit status of the body that produced it (which becomes `$?` for the
+/// rest of the command, at splice time).
+#[derive(Debug, Clone)]
+pub struct SubstitutionResult {
+    pub stdout: String,
+    pub status: i32,
+}
+
 pub struct ExpansionContext<'a> {
     pub variables: &'a BTreeMap<String, String>,
     pub home: Option<&'a str>,
@@ -167,9 +197,28 @@ fn substitution_span(raw: &str, open: usize) -> Result<(usize, usize, usize), Fl
 pub fn expand_word(
     word: &Word,
     context: &ExpansionContext<'_>,
-    substitutions: &[String],
+    substitutions: &[SubstitutionResult],
+    status: &mut ExpansionStatus,
 ) -> Result<ExpandedWord, FlintError> {
     let raw = word.raw.as_str();
+    // `$@` with no positional parameters expands to ZERO words, where `$*`
+    // expands to one empty word. The difference is only visible in argv
+    // cardinality:
+    //
+    //   printf '[%s]' a "$@" b   ->  [a][b]
+    //   printf '[%s]' a "$*" b   ->  [a][][b]
+    //
+    // Flint never has positional parameters, so this holds unconditionally
+    // rather than depending on state. Only the standalone word is dropped:
+    // `x"$@"y` still yields `xy`, which the empty-string expansion below
+    // already produces.
+    let bare = raw.trim();
+    if matches!(bare, "$@" | "\"$@\"" | "${@}" | "\"${@}\"") {
+        return Ok(ExpandedWord {
+            fields: Vec::new(),
+            requests_glob: false,
+        });
+    }
     let mut out = String::new();
     let mut i = 0;
     let b = raw.as_bytes();
@@ -249,7 +298,12 @@ pub fn expand_word(
                     // Bash strips ALL trailing newlines (and Flint's embedded
                     // proven behavior also strips a trailing `\r`) from the
                     // captured stdout before splicing.
-                    out.push_str(output.trim_end_matches(['\r', '\n']));
+                    out.push_str(output.stdout.trim_end_matches(['\r', '\n']));
+                    // The substitution has now completed, so `$?` after this
+                    // point in the command reports ITS status. Applied at
+                    // splice time: a `$?` earlier in the word keeps the
+                    // pre-substitution value.
+                    status.current = output.status;
                     // Unquoted output is subject to field splitting and
                     // globbing like any other unquoted expansion; quoted
                     // output stays one literal field.
@@ -260,7 +314,16 @@ pub fn expand_word(
                     i = after;
                     continue;
                 }
-                let (value, consumed) = variable_or_arithmetic(raw, i, context)?;
+                // Special parameters, checked BEFORE the ordinary name scan.
+                if let Some((value, consumed)) = special_parameter(raw, i, status, word)? {
+                    out.push_str(&value);
+                    if quote.is_none() {
+                        split = true;
+                    }
+                    i += consumed;
+                    continue;
+                }
+                let (value, consumed) = variable_or_arithmetic(raw, i, context, status)?;
                 if quote.is_none() {
                     split = true;
                 }
@@ -296,10 +359,67 @@ pub fn expand_word(
     })
 }
 
+/// Single-character special parameters, checked BEFORE the ordinary name
+/// scan. This is the proven embedded contract, not the full Bash set:
+///
+/// - `$?` — the status of the most recent foreground pipeline.
+/// - `$#` — `"0"`: no positional parameters can be passed to a Flint script.
+/// - `$@` / `$*` — empty; the bare-word `$@` zero-argument form is handled
+///   at the top of `expand_word`.
+/// - `$1`..`$9` — empty, for the same reason.
+/// - `$0`, `$$`, `$!`, `$-` — REFUSED: the shell's own name, process id,
+///   last background job, and option flags model things Flint does not have.
+/// - `$_` is deliberately NOT special here — it stays an ordinary variable
+///   lookup, exactly as embedded treats it.
+fn special_parameter(
+    raw: &str,
+    at: usize,
+    status: &ExpansionStatus,
+    word: &Word,
+) -> Result<Option<(String, usize)>, FlintError> {
+    let bytes = raw.as_bytes();
+    let Some(&name) = bytes.get(at + 1) else {
+        return Ok(None);
+    };
+    let value = special_parameter_value(name, status, || {
+        FlintError::new(
+            ErrorCode::UnsupportedConstruct,
+            format!(
+                "special parameter ${} (...); Flint does not model it",
+                name as char
+            ),
+        )
+        .at(Span {
+            start: word.span.start + at,
+            end: word.span.start + at + 2,
+        })
+    })?;
+    Ok(value.map(|value| (value, 2)))
+}
+
+fn special_parameter_value(
+    name: u8,
+    status: &ExpansionStatus,
+    refuse: impl FnOnce() -> FlintError,
+) -> Result<Option<String>, FlintError> {
+    Ok(match name {
+        b'?' => Some(status.current.to_string()),
+        b'#' => Some(String::from("0")),
+        b'@' | b'*' => Some(String::new()),
+        b'1'..=b'9' => Some(String::new()),
+        b'0' => return Err(refuse()),
+        b'$' => return Err(refuse()),
+        b'!' => return Err(refuse()),
+        b'-' => return Err(refuse()),
+        _ => None,
+    })
+}
+
 fn variable_or_arithmetic(
     raw: &str,
     start: usize,
     context: &ExpansionContext<'_>,
+    status: &ExpansionStatus,
 ) -> Result<(String, usize), FlintError> {
     let b = raw.as_bytes();
     if raw[start..].starts_with("$((") {
@@ -327,6 +447,33 @@ fn variable_or_arithmetic(
         })? + start
             + 2;
         let body = &raw[start + 2..close];
+        // `${?}` is the same parameter as `$?` and must not reach the plain
+        // name validation below. Single-character bodies route through the
+        // special map, exactly as embedded's expand_parameter does.
+        let mut body_chars = body.chars();
+        if let (Some(only), None) = (body_chars.next(), body_chars.next()) {
+            if only.is_ascii() {
+                let value = special_parameter_value(
+                    only as u8,
+                    status,
+                    || {
+                        FlintError::new(
+                            ErrorCode::UnsupportedConstruct,
+                            format!(
+                                "special parameter ${{{only}}} (...); Flint does not model it"
+                            ),
+                        )
+                        .at(Span {
+                            start,
+                            end: close + 1,
+                        })
+                    },
+                )?;
+                if let Some(value) = value {
+                    return Ok((value, close + 1 - start));
+                }
+            }
+        }
         let (name, default, assign) = if let Some((n, d)) = body.split_once(":-") {
             (n, Some(d), false)
         } else if let Some((n, d)) = body.split_once(":=") {

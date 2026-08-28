@@ -1,4 +1,4 @@
-use flint_core::{expand_word, ErrorCode, ExpansionContext, Span, Word};
+use flint_core::{expand_word, ErrorCode, ExpansionContext, ExpansionStatus, Span, SubstitutionResult, Word};
 use std::collections::BTreeMap;
 
 fn word(raw: &str) -> Word {
@@ -19,26 +19,26 @@ fn deterministic_expansion_forms() {
         home: Some("/home/flint"),
     };
     assert_eq!(
-        expand_word(&word("$NAME"), &context, &[]).unwrap().fields,
+        expand_word(&word("$NAME"), &context, &[], &mut ExpansionStatus { current: 0 }).unwrap().fields,
         vec!["hello".to_string(), "world".to_string()]
     );
     assert_eq!(
-        expand_word(&word("\"$NAME\""), &context, &[]).unwrap().fields,
+        expand_word(&word("\"$NAME\""), &context, &[], &mut ExpansionStatus { current: 0 }).unwrap().fields,
         vec!["hello world".to_string()]
     );
     assert_eq!(
-        expand_word(&word("${MISSING:-fallback}"), &context, &[])
+        expand_word(&word("${MISSING:-fallback}"), &context, &[], &mut ExpansionStatus { current: 0 })
             .unwrap()
             .fields,
         vec!["fallback".to_string()]
     );
     assert_eq!(
-        expand_word(&word("~/*.rs"), &context, &[]).unwrap().fields,
+        expand_word(&word("~/*.rs"), &context, &[], &mut ExpansionStatus { current: 0 }).unwrap().fields,
         vec!["/home/flint/*.rs".to_string()]
     );
-    assert!(expand_word(&word("*.rs"), &context, &[]).unwrap().requests_glob);
+    assert!(expand_word(&word("*.rs"), &context, &[], &mut ExpansionStatus { current: 0 }).unwrap().requests_glob);
     assert_eq!(
-        expand_word(&word("$((2 + 3 * 4))"), &context, &[])
+        expand_word(&word("$((2 + 3 * 4))"), &context, &[], &mut ExpansionStatus { current: 0 })
             .unwrap()
             .fields,
         vec!["14".to_string()]
@@ -65,7 +65,7 @@ fn backslashes_only_escape_language_metacharacters() {
 
     for (raw, expected) in cases {
         assert_eq!(
-            expand_word(&word(raw), &context, &[]).unwrap().fields,
+            expand_word(&word(raw), &context, &[], &mut ExpansionStatus { current: 0 }).unwrap().fields,
             vec![expected.to_string()],
             "input: {raw}"
         );
@@ -80,19 +80,25 @@ fn expansion_errors_are_typed() {
         home: None,
     };
     assert_eq!(
-        expand_word(&word("$((1/0))"), &context, &[]).unwrap_err().code,
+        expand_word(&word("$((1/0))"), &context, &[], &mut ExpansionStatus { current: 0 }).unwrap_err().code,
         ErrorCode::ArithmeticError
     );
     assert_eq!(
-        expand_word(&word("$((9223372036854775807+1))"), &context, &[])
+        expand_word(&word("$((9223372036854775807+1))"), &context, &[], &mut ExpansionStatus { current: 0 })
             .unwrap_err()
             .code,
         ErrorCode::ArithmeticError
     );
 }
 
-fn spliced(substitutions: &[&str]) -> Vec<String> {
-    substitutions.iter().map(|s| s.to_string()).collect()
+fn spliced(substitutions: &[&str]) -> Vec<SubstitutionResult> {
+    substitutions
+        .iter()
+        .map(|stdout| SubstitutionResult {
+            stdout: stdout.to_string(),
+            status: 0,
+        })
+        .collect()
 }
 
 #[test]
@@ -103,7 +109,7 @@ fn command_substitution_output_is_spliced_with_bash_quoting_semantics() {
         home: None,
     };
     // Unquoted output is field-split and glob-marked.
-    let expanded = expand_word(&word("$(printf 'a b')"), &context, &spliced(&["a b\n"])).unwrap();
+    let expanded = expand_word(&word("$(printf 'a b')"), &context, &spliced(&["a b\n"]), &mut ExpansionStatus { current: 0 }).unwrap();
     assert_eq!(expanded.fields, vec!["a", "b"]);
     assert!(expanded.requests_glob);
     // Quoted output stays one field, newlines intact after trailing trim.
@@ -111,6 +117,7 @@ fn command_substitution_output_is_spliced_with_bash_quoting_semantics() {
         &word("\"$(printf 'a b')\""),
         &context,
         &spliced(&["a b\n"]),
+        &mut ExpansionStatus { current: 0 },
     )
     .unwrap();
     assert_eq!(expanded.fields, vec!["a b"]);
@@ -120,6 +127,7 @@ fn command_substitution_output_is_spliced_with_bash_quoting_semantics() {
         &word("pre$(printf mid)post"),
         &context,
         &spliced(&["mid\n"]),
+        &mut ExpansionStatus { current: 0 },
     )
     .unwrap();
     assert_eq!(expanded.fields, vec!["premidpost"]);
@@ -128,20 +136,22 @@ fn command_substitution_output_is_spliced_with_bash_quoting_semantics() {
         &word("[$(printf 'x\n\n\n')]"),
         &context,
         &spliced(&["x\n\n\n"]),
+        &mut ExpansionStatus { current: 0 },
     )
     .unwrap();
     assert_eq!(expanded.fields, vec!["[x]"]);
     // Empty output: quoted yields one empty field, unquoted yields one empty
     // field too (the word survives, as `echo $(printf '')` needs).
-    let expanded = expand_word(&word("\"$(printf '')\""), &context, &spliced(&[""])).unwrap();
+    let expanded = expand_word(&word("\"$(printf '')\""), &context, &spliced(&[""]), &mut ExpansionStatus { current: 0 }).unwrap();
     assert_eq!(expanded.fields, vec![""]);
-    let expanded = expand_word(&word("$(printf '')"), &context, &spliced(&[""])).unwrap();
+    let expanded = expand_word(&word("$(printf '')"), &context, &spliced(&[""]), &mut ExpansionStatus { current: 0 }).unwrap();
     assert_eq!(expanded.fields, vec![""]);
     // Two substitutions splice in scan order.
     let expanded = expand_word(
         &word("$(printf a)$(printf b)"),
         &context,
         &spliced(&["a\n", "b\n"]),
+        &mut ExpansionStatus { current: 0 },
     )
     .unwrap();
     assert_eq!(expanded.fields, vec!["ab"]);
@@ -155,24 +165,24 @@ fn single_quotes_suppress_every_expansion_including_substitution() {
         home: None,
     };
     assert_eq!(
-        expand_word(&word("'$NAME'"), &context, &[]).unwrap().fields,
+        expand_word(&word("'$NAME'"), &context, &[], &mut ExpansionStatus { current: 0 }).unwrap().fields,
         vec!["$NAME"]
     );
     assert_eq!(
-        expand_word(&word("'$(printf x)'"), &context, &[])
+        expand_word(&word("'$(printf x)'"), &context, &[], &mut ExpansionStatus { current: 0 })
             .unwrap()
             .fields,
         vec!["$(printf x)"]
     );
     // Escaped dollars stay literal, quoted or not.
     assert_eq!(
-        expand_word(&word(r"\$(printf x)"), &context, &[])
+        expand_word(&word(r"\$(printf x)"), &context, &[], &mut ExpansionStatus { current: 0 })
             .unwrap()
             .fields,
         vec!["$(printf x)"]
     );
     assert_eq!(
-        expand_word(&word(r#""\$(printf x)""#), &context, &[])
+        expand_word(&word(r#""\$(printf x)""#), &context, &[], &mut ExpansionStatus { current: 0 })
             .unwrap()
             .fields,
         vec!["$(printf x)"]
@@ -218,10 +228,67 @@ fn unclosed_substitution_refuses_rather_than_truncating() {
         variables: &vars,
         home: None,
     };
-    let error = expand_word(&word("$(printf x"), &context, &[]).unwrap_err();
+    let error = expand_word(&word("$(printf x"), &context, &[], &mut ExpansionStatus { current: 0 }).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidExpansion);
     // A substitution found in the word with no executed output is refused —
     // never silently expanded to empty text.
-    let error = expand_word(&word("$(printf x)"), &context, &[]).unwrap_err();
+    let error = expand_word(&word("$(printf x)"), &context, &[], &mut ExpansionStatus { current: 0 }).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidExpansion);
+}
+
+#[test]
+fn status_flows_through_expansion_like_bash() {
+    let vars = BTreeMap::new();
+    let context = ExpansionContext {
+        variables: &vars,
+        home: None,
+    };
+    // `$?` reads the status the command was seeded with.
+    let mut status = ExpansionStatus { current: 7 };
+    assert_eq!(
+        expand_word(&word("$?"), &context, &[], &mut status)
+            .unwrap()
+            .fields,
+        vec!["7"]
+    );
+    // A substitution updates the status AT SPLICE TIME: `$?` later in the
+    // same word sees the substitution's exit status, `$?` in the prefix
+    // would have seen the old one.
+    let mut status = ExpansionStatus { current: 1 };
+    let expanded = expand_word(
+        &word("$(printf a)$?"),
+        &context,
+        &[SubstitutionResult {
+            stdout: "a\n".into(),
+            status: 0,
+        }],
+        &mut status,
+    )
+    .unwrap();
+    assert_eq!(expanded.fields, vec!["a0"]);
+}
+
+#[test]
+fn braced_special_parameters_route_like_bare_ones() {
+    let vars = BTreeMap::new();
+    let context = ExpansionContext {
+        variables: &vars,
+        home: None,
+    };
+    let mut status = ExpansionStatus { current: 3 };
+    assert_eq!(
+        expand_word(&word("${?}"), &context, &[], &mut status)
+            .unwrap()
+            .fields,
+        vec!["3"]
+    );
+    assert_eq!(
+        expand_word(&word("${1}"), &context, &[], &mut status)
+            .unwrap()
+            .fields,
+        vec![""]
+    );
+    // Braced unmodelled forms refuse with the same honesty as bare ones.
+    let error = expand_word(&word("${0}"), &context, &[], &mut status).unwrap_err();
+    assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
 }
