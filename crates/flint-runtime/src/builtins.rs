@@ -132,6 +132,68 @@ fn output_with_stderr(stderr: Vec<u8>, code: i32, cwd: &Path) -> BuiltinOutput {
     }
 }
 
+/// Why an operand could not be read. Mirrors embedded Flint's classifier:
+/// these are ORDINARY COMMAND FAILURES — a shell diagnostic plus a nonzero
+/// status that the list machinery and `$?` observe — not Flint execution
+/// failures. The script continues.
+enum OperandFailure {
+    Missing,
+    IsDirectory,
+    NotADirectory,
+    Unreadable(String),
+}
+
+impl OperandFailure {
+    fn reason(&self) -> &str {
+        match self {
+            Self::Missing => "No such file or directory",
+            Self::IsDirectory => "Is a directory",
+            Self::NotADirectory => "Not a directory",
+            Self::Unreadable(reason) => reason,
+        }
+    }
+}
+
+/// The shared read-path classifier: does this operand name something a
+/// builtin can read? Existence and kind come from metadata; the read itself
+/// can still fail (`Unreadable`).
+fn classify_operand(
+    filesystem: &FileSystem,
+    cwd: &Path,
+    path: &str,
+) -> Result<(), OperandFailure> {
+    match filesystem.metadata(cwd, Path::new(path)) {
+        Ok(metadata) if metadata.is_dir() => Err(OperandFailure::IsDirectory),
+        Ok(_) => Ok(()),
+        Err(_) => Err(OperandFailure::Missing),
+    }
+}
+
+/// The failed-operand result: diagnostic on stderr, nonzero status, script
+/// continues. Message shapes are embedded's (`operand_failure`).
+fn operand_failure(command: &str, name: &str, failure: OperandFailure, cwd: &Path) -> BuiltinOutput {
+    let (message, code) = match (command, &failure) {
+        ("head" | "tail", OperandFailure::Missing) => (
+            format!("{command}: cannot open '{name}' for reading: {}\n", failure.reason()),
+            1,
+        ),
+        ("head" | "tail", _) => (
+            format!("{command}: error reading '{name}': {}\n", failure.reason()),
+            1,
+        ),
+        ("sort", OperandFailure::Missing) => (
+            format!("sort: cannot read: {name}: {}\n", failure.reason()),
+            2,
+        ),
+        ("sort", _) => (
+            format!("sort: read failed: {name}: {}\n", failure.reason()),
+            2,
+        ),
+        _ => (format!("{command}: {name}: {}\n", failure.reason()), 1),
+    };
+    output_with_stderr(message.into_bytes(), code, cwd)
+}
+
 fn diff_range(start: usize, len: usize) -> String {
     if len == 1 {
         start.to_string()
@@ -487,17 +549,30 @@ pub fn run_builtin(
             } else {
                 cwd.join(target)
             };
-            let next = filesystem.resolve_existing(cwd, &next)?;
-            if !filesystem.metadata(cwd, &next)?.is_dir() {
-                return Err(FlintError::new(
-                    ErrorCode::IoDenied,
-                    format!("not a directory: {}", next.display()),
+            // Embedded: a cd that cannot happen is an operand-failure RESULT
+            // (`cd: nope: No such file or directory`, status 1) and the cwd
+            // stays put — the script continues.
+            let resolved = match filesystem.resolve_existing(cwd, &next) {
+                Ok(resolved) => resolved,
+                Err(_) => return Ok(operand_failure("cd", target, OperandFailure::Missing, cwd)),
+            };
+            if !filesystem.metadata(cwd, &resolved)?.is_dir() {
+                return Ok(operand_failure(
+                    "cd",
+                    target,
+                    OperandFailure::NotADirectory,
+                    cwd,
                 ));
             }
-            Ok(output(Vec::new(), 0, &next))
+            Ok(output(Vec::new(), 0, &resolved))
         }
         "cat" => {
+            // Embedded: each failed operand contributes its own diagnostic,
+            // operands that DID read still produce their output, and any
+            // failure fails the command — a shell result, not an abort.
             let mut out = Vec::new();
+            let mut stderr = Vec::new();
+            let mut code = 0;
             if args.is_empty() {
                 out.extend(input);
             } else {
@@ -505,10 +580,30 @@ pub fn run_builtin(
                     if path.starts_with('-') {
                         return Err(unsupported_option(path));
                     }
-                    out.extend(read_path(filesystem, path, cwd)?);
+                    if let Err(failure) = classify_operand(filesystem, cwd, path) {
+                        let reported = operand_failure("cat", path, failure, cwd);
+                        stderr.extend_from_slice(&reported.stderr);
+                        code = reported.code;
+                        continue;
+                    }
+                    match read_path(filesystem, path, cwd) {
+                        Ok(bytes) => out.extend(bytes),
+                        Err(error) => {
+                            let reported = operand_failure(
+                                "cat",
+                                path,
+                                OperandFailure::Unreadable(error.message),
+                                cwd,
+                            );
+                            stderr.extend_from_slice(&reported.stderr);
+                            code = reported.code;
+                        }
+                    }
                 }
             }
-            Ok(output(out, 0, cwd))
+            let mut result = output(out, code, cwd);
+            result.stderr = stderr;
+            Ok(result)
         }
         "head" | "tail" => {
             let mut count = 10usize;
@@ -534,7 +629,20 @@ pub fn run_builtin(
             let data = if paths.is_empty() {
                 input.to_vec()
             } else {
-                read_path(filesystem, &paths[0], cwd)?
+                if let Err(failure) = classify_operand(filesystem, cwd, &paths[0]) {
+                    return Ok(operand_failure(name, &paths[0], failure, cwd));
+                }
+                match read_path(filesystem, &paths[0], cwd) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        return Ok(operand_failure(
+                            name,
+                            &paths[0],
+                            OperandFailure::Unreadable(error.message),
+                            cwd,
+                        ))
+                    }
+                }
             };
             let selected = if bytes_mode {
                 if name == "head" {
@@ -576,7 +684,20 @@ pub fn run_builtin(
                 }
             }
             let data = if let Some(path) = paths.first() {
-                read_path(filesystem, path, cwd)?
+                if let Err(failure) = classify_operand(filesystem, cwd, path) {
+                    return Ok(operand_failure("wc", path, failure, cwd));
+                }
+                match read_path(filesystem, path, cwd) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        return Ok(operand_failure(
+                            "wc",
+                            path,
+                            OperandFailure::Unreadable(error.message),
+                            cwd,
+                        ))
+                    }
+                }
             } else {
                 input.to_vec()
             };
@@ -608,7 +729,13 @@ pub fn run_builtin(
                 return Err(unsupported_option(option));
             }
             if args.len() != 2 {
-                return Err(FlintError::new(ErrorCode::ParseError, "diff requires two files"));
+                // Embedded: `diff: expected exactly two files` is a shell
+                // result (status 1), not a Flint refusal.
+                return Ok(output_with_stderr(
+                    b"diff: expected exactly two files\n".to_vec(),
+                    1,
+                    cwd,
+                ));
             }
             let left = match read_path(filesystem, &args[0], cwd) {
                 Ok(bytes) => bytes,
@@ -668,7 +795,20 @@ pub fn run_builtin(
                 }
             }
             let data = if let Some(path) = paths.first() {
-                read_path(filesystem, path, cwd)?
+                if let Err(failure) = classify_operand(filesystem, cwd, path) {
+                    return Ok(operand_failure("sort", path, failure, cwd));
+                }
+                match read_path(filesystem, path, cwd) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        return Ok(operand_failure(
+                            "sort",
+                            path,
+                            OperandFailure::Unreadable(error.message),
+                            cwd,
+                        ))
+                    }
+                }
             } else {
                 input.to_vec()
             };
@@ -750,8 +890,14 @@ pub fn run_builtin(
                     x => paths.push(x.to_string()),
                 }
             }
-            let pattern = pattern
-                .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "grep requires a pattern"))?;
+            let pattern = match pattern {
+                Some(pattern) => pattern,
+                // Embedded: a missing pattern is a shell result, not a
+                // refusal (`grep: missing pattern`, status 1).
+                None => {
+                    return Ok(output_with_stderr(b"grep: missing pattern\n".to_vec(), 1, cwd))
+                }
+            };
             let expanded = if insensitive {
                 format!("(?i){pattern}")
             } else {
@@ -766,22 +912,69 @@ pub fn run_builtin(
                 )
             };
             let mut source = input.to_vec();
+            let mut grep_stderr: Vec<u8> = Vec::new();
             if let Some(path) = paths.first() {
-                let p = filesystem.resolve_existing(cwd, Path::new(path))?;
-                if filesystem.metadata(cwd, &p)?.is_dir() && recursive {
-                    source = Vec::new();
-                    for entry in crate::search::find(
-                        filesystem,
-                        cwd,
-                        &p,
-                        None,
-                        Some(crate::search::EntryType::File),
-                        None,
-                    )? {
-                        source.extend(filesystem.read(cwd, &entry)?);
+                // Embedded (FLINT-GREP-002): grep's status is three-valued —
+                // 0 selected, 1 nothing selected, 2 could not search. A read
+                // failure is status 2 with a diagnostic, never an abort, so
+                // `|| fallback` can tell the answers apart.
+                let read_failure = |failure: OperandFailure| {
+                    operand_failure("grep", path, failure, cwd)
+                };
+                let grep_could_not_search = |reported: BuiltinOutput| {
+                    Ok(BuiltinOutput {
+                        stdout: Vec::new(),
+                        stderr: reported.stderr,
+                        code: 2,
+                        cwd: reported.cwd,
+                        mutations: reported.mutations,
+                    })
+                };
+                let p = match filesystem.resolve_existing(cwd, Path::new(path)) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return grep_could_not_search(read_failure(OperandFailure::Missing));
+                    }
+                };
+                let metadata = match filesystem.metadata(cwd, &p) {
+                    Ok(metadata) => metadata,
+                    Err(_) => {
+                        return grep_could_not_search(read_failure(OperandFailure::Missing));
+                    }
+                };
+                if metadata.is_dir() {
+                    if recursive {
+                        source = Vec::new();
+                        for entry in crate::search::find(
+                            filesystem,
+                            cwd,
+                            &p,
+                            None,
+                            Some(crate::search::EntryType::File),
+                            None,
+                        )? {
+                            match filesystem.read(cwd, &entry) {
+                                Ok(bytes) => source.extend(bytes),
+                                Err(error) => {
+                                    grep_stderr.extend_from_slice(
+                                        format!("grep: {}: {}\n", entry.display(), error.message)
+                                            .as_bytes(),
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        return grep_could_not_search(read_failure(OperandFailure::IsDirectory));
                     }
                 } else {
-                    source = filesystem.read(cwd, &p)?;
+                    match filesystem.read(cwd, &p) {
+                        Ok(bytes) => source = bytes,
+                        Err(error) => {
+                            return grep_could_not_search(read_failure(
+                                OperandFailure::Unreadable(error.message),
+                            ));
+                        }
+                    }
                 }
             }
             let mut out = Vec::new();
@@ -809,7 +1002,21 @@ pub fn run_builtin(
                     out.extend(line);
                 }
             }
-            Ok(output(out.clone(), if out.is_empty() { 1 } else { 0 }, cwd))
+            // Embedded's three-valued grep status: 2 when a diagnostic was
+            // produced (could not search), else 0 selected / 1 none.
+            let mut result = output(
+                out.clone(),
+                if !grep_stderr.is_empty() {
+                    2
+                } else if !out.is_empty() {
+                    0
+                } else {
+                    1
+                },
+                cwd,
+            );
+            result.stderr = grep_stderr;
+            Ok(result)
         }
         "sha256sum" => {
             if let Some(option) = args.first().filter(|value| value.starts_with('-')) {
@@ -822,7 +1029,20 @@ pub fn run_builtin(
                 ));
             }
             let (data, label) = if let Some(path) = args.first() {
-                (read_path(filesystem, path, cwd)?, path.as_str())
+                if let Err(failure) = classify_operand(filesystem, cwd, path) {
+                    return Ok(operand_failure("sha256sum", path, failure, cwd));
+                }
+                match read_path(filesystem, path, cwd) {
+                    Ok(bytes) => (bytes, path.as_str()),
+                    Err(error) => {
+                        return Ok(operand_failure(
+                            "sha256sum",
+                            path,
+                            OperandFailure::Unreadable(error.message),
+                            cwd,
+                        ))
+                    }
+                }
             } else {
                 (input.to_vec(), "-")
             };
@@ -902,13 +1122,29 @@ pub fn run_builtin(
         "cp" => {
             let mut recursive = false; let mut paths = Vec::new();
             for arg in args { if arg == "-r" { recursive = true; } else if arg.starts_with('-') { return Err(unsupported_option(arg)); } else { paths.push(arg); } }
-            if paths.len() != 2 { return Err(FlintError::new(ErrorCode::ParseError, "cp requires source and destination")); }
+            if paths.len() != 2 {
+                // Embedded: `cp: expected source and destination` is a shell
+                // result (status 1), not a Flint refusal.
+                return Ok(output_with_stderr(
+                    b"cp: expected source and destination\n".to_vec(),
+                    1,
+                    cwd,
+                ));
+            }
             let mutations = filesystem.copy(cwd, Path::new(paths[0]), Path::new(paths[1]), recursive)?;
             let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
         }
         "mv" => {
             if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) { return Err(unsupported_option(option)); }
-            if args.len() != 2 { return Err(FlintError::new(ErrorCode::ParseError, "mv requires source and destination")); }
+            if args.len() != 2 {
+                // Embedded: `mv: expected source and destination` is a shell
+                // result (status 1), not a Flint refusal.
+                return Ok(output_with_stderr(
+                    b"mv: expected source and destination\n".to_vec(),
+                    1,
+                    cwd,
+                ));
+            }
             let mutations = filesystem.rename(cwd, Path::new(&args[0]), Path::new(&args[1]))?;
             let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
         }
