@@ -419,6 +419,121 @@ async fn mutation_epochs_are_request_wide_and_monotonic() {
         .all(|event| event.operation_id.starts_with(&result.execution_id)));
 }
 
+// --- Evidence sequencing: one authority across nested and outer. ---
+
+/// The three views of the evidence trail must agree exactly: the evidence
+/// returned in ExecutionResult, the sequence persisted by the EvidenceSink,
+/// and the sequence emitted as RuntimeEvent::Evidence — same execution id,
+/// globally monotonic, no duplicates, sink order == returned order.
+#[tokio::test]
+async fn evidence_sequences_agree_across_result_sink_and_events() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let persisted: Arc<Mutex<Vec<EvidenceEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let emitted: Arc<Mutex<Vec<EvidenceEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
+    struct Allow;
+    #[async_trait]
+    impl PolicyEngine for Allow {
+        async fn evaluate(
+            &self,
+            _request: AuthorizationRequest,
+        ) -> Result<PolicyDecision, HostError> {
+            Ok(PolicyDecision::Allow)
+        }
+    }
+    struct NeverAsked;
+    #[async_trait]
+    impl CapabilityResolver for NeverAsked {
+        async fn resolve(
+            &self,
+            _request: CapabilityRequest,
+        ) -> Result<CapabilityResolution, HostError> {
+            Ok(CapabilityResolution::Unknown)
+        }
+    }
+    struct RecordingEvidence(Arc<Mutex<Vec<EvidenceEvent>>>);
+    #[async_trait]
+    impl flint_runtime::EvidenceSink for RecordingEvidence {
+        async fn append(&self, event: EvidenceEvent) -> Result<(), HostError> {
+            self.0.lock().unwrap().push(event);
+            Ok(())
+        }
+    }
+    struct RecordingEvents(Arc<Mutex<Vec<EvidenceEvent>>>);
+    #[async_trait]
+    impl flint_runtime::EventSink for RecordingEvents {
+        async fn emit(&self, event: RuntimeEvent) -> Result<(), HostError> {
+            if let RuntimeEvent::Evidence(evidence) = event {
+                self.0.lock().unwrap().push(evidence);
+            }
+            Ok(())
+        }
+    }
+    struct NoopMutationsSink;
+    #[async_trait]
+    impl WorkspaceMutationSink for NoopMutationsSink {
+        async fn append(&self, _event: WorkspaceMutationEvent) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    let runtime = FlintRuntime::builder()
+        .policy_engine(Arc::new(Allow))
+        .capability_resolver(Arc::new(NeverAsked))
+        .evidence_sink(Arc::new(RecordingEvidence(persisted.clone())))
+        .event_sink(Arc::new(RecordingEvents(emitted.clone())))
+        .mutation_sink(Arc::new(NoopMutationsSink))
+        .build()
+        .unwrap();
+    // Outer evidence BEFORE a substitution, two substitutions, outer evidence
+    // AFTER. Every command is expected to contribute exactly one
+    // `command_finished` event.
+    let script = r#"echo start && echo "$(echo sub1)" && echo "$(echo sub2)" && echo end"#;
+    let result = runtime
+        .execute(request(script, workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+
+    let expected: Vec<u64> = (1..=6).collect();
+    let returned: Vec<u64> = result.evidence.iter().map(|event| event.sequence).collect();
+    let sink: Vec<u64> = persisted.lock().unwrap().iter().map(|event| event.sequence).collect();
+    let events: Vec<u64> = emitted.lock().unwrap().iter().map(|event| event.sequence).collect();
+
+    assert_eq!(returned, expected, "result.evidence must be 1..=6 in order");
+    assert_eq!(
+        sink, expected,
+        "EvidenceSink must persist the globally assigned sequence"
+    );
+    assert_eq!(
+        events, expected,
+        "RuntimeEvent::Evidence must emit the globally assigned sequence"
+    );
+    // Same identity and view-for-view agreement, element by element.
+    let signature = |event: &EvidenceEvent| {
+        (
+            event.execution_id.clone(),
+            event.sequence,
+            event.kind.clone(),
+            event
+                .fields
+                .get("command")
+                .and_then(|value| value.as_str().map(ToOwned::to_owned))
+                .unwrap_or_default(),
+        )
+    };
+    let returned_view: Vec<_> = result.evidence.iter().map(signature).collect();
+    let sink_view: Vec<_> = persisted.lock().unwrap().iter().map(signature).collect();
+    let events_view: Vec<_> = emitted.lock().unwrap().iter().map(signature).collect();
+    assert_eq!(returned_view, sink_view, "sink order == returned order");
+    assert_eq!(returned_view, events_view, "event order == returned order");
+    assert!(result
+        .evidence
+        .iter()
+        .all(|event| event.execution_id == result.execution_id));
+}
+
 #[tokio::test]
 async fn policy_denial_inside_a_substitution_denies_the_whole_command() {
     let workspace = tempfile::tempdir().unwrap();

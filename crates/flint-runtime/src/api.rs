@@ -348,6 +348,10 @@ struct ExecutionBudget {
     /// monotonic epochs and unique operation ids even when the mutation
     /// happens inside a nested execution.
     mutations: AtomicU64,
+    /// THE evidence sequence authority for the request. Assigned at record
+    /// time — before anything is persisted or emitted — so nested executions
+    /// publish the same globally monotonic sequence they return.
+    evidence: AtomicU64,
 }
 
 impl Default for ExecutionBudget {
@@ -356,6 +360,7 @@ impl Default for ExecutionBudget {
             processes: AtomicU32::new(0),
             observed_bytes: AtomicU64::new(0),
             mutations: AtomicU64::new(0),
+            evidence: AtomicU64::new(0),
         }
     }
 }
@@ -381,7 +386,6 @@ async fn execute_request(
     let mut stderr = Vec::new();
     let mut last_code = 0;
     let mut evidence = Vec::new();
-    let mut evidence_sequence = 0;
 
     for list in ast.lists {
         for (index, pipeline) in std::iter::once(&list.first)
@@ -420,7 +424,6 @@ async fn execute_request(
                         &services,
                         &cancel_reason,
                         &mut evidence,
-                        &mut evidence_sequence,
                         budget,
                     )
                     .await
@@ -471,9 +474,8 @@ async fn execute_request(
                                 })
                                 .await
                                 .map_err(host_error)?;
-                            evidence_sequence += 1;
-                            record_evidence(&services, &events, &mut evidence, EvidenceEvent {
-                                execution_id: id.clone(), sequence: evidence_sequence, kind: "authorization_decision".into(),
+                                    record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
+                                execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
                                 fields: BTreeMap::from([("command".into(), serde_json::Value::String(words[0].clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into())), ("effect".into(), serde_json::Value::String("glob".into()))]),
                             }).await?;
                             if let PolicyDecision::Deny { code, reason, steer } = decision {
@@ -492,9 +494,8 @@ async fn execute_request(
                 let redirections = prepare_redirections(command, &context, &pipeline_cwd, &filesystem)?;
                 for authorization in redirection_authorizations(&id, &redirections) {
                     let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
-                    evidence_sequence += 1;
-                    record_evidence(&services, &events, &mut evidence, EvidenceEvent {
-                        execution_id: id.clone(), sequence: evidence_sequence, kind: "authorization_decision".into(),
+                    record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
+                        execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
                         fields: BTreeMap::from([("command".into(), serde_json::Value::String(name.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
                     }).await?;
                     if let PolicyDecision::Deny { code, reason, steer } = decision {
@@ -512,14 +513,14 @@ async fn execute_request(
                         })
                         .await
                         .map_err(host_error)?;
-                    evidence_sequence += 1;
                     record_evidence(
                         &services,
                         &events,
                         &mut evidence,
+                        &budget.evidence,
                         EvidenceEvent {
                             execution_id: id.clone(),
-                            sequence: evidence_sequence,
+                            sequence: 0,
                             kind: "capability_resolution".into(),
                             fields: BTreeMap::from([
                                 ("command".into(), serde_json::Value::String(name.clone())),
@@ -589,14 +590,14 @@ async fn execute_request(
                         })
                         .await
                         .map_err(host_error)?;
-                    evidence_sequence += 1;
                     record_evidence(
                         &services,
                         &events,
                         &mut evidence,
+                        &budget.evidence,
                         EvidenceEvent {
                             execution_id: id.clone(),
-                            sequence: evidence_sequence,
+                            sequence: 0,
                             kind: "authorization_decision".into(),
                             fields: BTreeMap::from([
                                 ("command".into(), serde_json::Value::String(name.clone())),
@@ -732,9 +733,8 @@ async fn execute_request(
                 } else {
                     for authorization in builtin_authorizations(&id, &name, &args, &pipeline_cwd, &filesystem)? {
                         let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
-                        evidence_sequence += 1;
-                        record_evidence(&services, &events, &mut evidence, EvidenceEvent {
-                            execution_id: id.clone(), sequence: evidence_sequence, kind: "authorization_decision".into(),
+                            record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
+                            execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
                             fields: BTreeMap::from([("command".into(), serde_json::Value::String(name.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
                         }).await?;
                         if let PolicyDecision::Deny { code, reason, steer } = decision {
@@ -761,14 +761,14 @@ async fn execute_request(
                         match fetched {
                             Ok((result, authorized_urls)) => {
                                 for url in authorized_urls {
-                                    evidence_sequence += 1;
-                                    record_evidence(
+                                                    record_evidence(
                                         &services,
                                         &events,
                                         &mut evidence,
+                                        &budget.evidence,
                                         EvidenceEvent {
                                             execution_id: id.clone(),
-                                            sequence: evidence_sequence,
+                                            sequence: 0,
                                             kind: "authorization_decision".into(),
                                             fields: BTreeMap::from([
                                                 ("command".into(), serde_json::Value::String("fetch".into())),
@@ -798,9 +798,8 @@ async fn execute_request(
                             for invocation in plan.invocations {
                                 for authorization in builtin_authorizations(&id, &plan.command, &invocation, &pipeline_cwd, &filesystem)? {
                                     let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
-                                    evidence_sequence += 1;
-                                    record_evidence(&services, &events, &mut evidence, EvidenceEvent {
-                                        execution_id: id.clone(), sequence: evidence_sequence, kind: "authorization_decision".into(),
+                                                    record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
+                                        execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
                                         fields: BTreeMap::from([("command".into(), serde_json::Value::String(plan.command.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
                                     }).await?;
                                     if let PolicyDecision::Deny { code, reason, steer } = decision {
@@ -843,14 +842,12 @@ async fn execute_request(
                                         return Ok(failed_result_with_evidence(id, outcome, error, &request.limits, evidence));
                                     }
                                 };
-                                evidence_sequence += 1;
-                                record_evidence(&services, &events, &mut evidence, EvidenceEvent {
-                                    execution_id: id.clone(), sequence: evidence_sequence, kind: "capability_resolution".into(),
+                                            record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
+                                    execution_id: id.clone(), sequence: 0, kind: "capability_resolution".into(),
                                     fields: BTreeMap::from([("command".into(), serde_json::Value::String(plan.command.clone())), ("resolution".into(), serde_json::Value::String("granted".into()))]),
                                 }).await?;
-                                evidence_sequence += 1;
-                                record_evidence(&services, &events, &mut evidence, EvidenceEvent {
-                                    execution_id: id.clone(), sequence: evidence_sequence, kind: "authorization_decision".into(),
+                                            record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
+                                    execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
                                     fields: BTreeMap::from([("command".into(), serde_json::Value::String(plan.command.clone())), ("decision".into(), serde_json::Value::String("allow".into()))]),
                                 }).await?;
                                 combined.stdout.extend(result.stdout);
@@ -877,14 +874,14 @@ async fn execute_request(
                 let mut result = result;
                 let (routed_stdout, routed_stderr, redirected_paths) = route_outputs(result.stdout, result.stderr, routes, &filesystem, &pipeline_cwd)?;
                 result.stdout = routed_stdout; result.stderr = routed_stderr; result.mutations.extend(redirected_paths);
-                evidence_sequence += 1;
                 record_evidence(
                     &services,
                     &events,
                     &mut evidence,
+                    &budget.evidence,
                     EvidenceEvent {
                         execution_id: id.clone(),
-                        sequence: evidence_sequence,
+                        sequence: 0,
                         kind: "command_finished".into(),
                         fields: BTreeMap::from([
                             ("command".into(), serde_json::Value::String(name)),
@@ -1002,7 +999,6 @@ async fn run_command_substitutions(
     services: &RuntimeServices,
     cancel_reason: &Arc<AtomicU8>,
     evidence: &mut Vec<EvidenceEvent>,
-    evidence_sequence: &mut u64,
     budget: &ExecutionBudget,
 ) -> Result<Vec<SubstitutionOutput>, SubstitutionFailure> {
     let mut outputs = Vec::new();
@@ -1070,14 +1066,10 @@ async fn run_command_substitutions(
             outcome: ExecutionOutcome::Failed,
             error,
         })?;
-        // Nested evidence joins the outer run's evidence, renumbered to
-        // continue the outer sequence so the merged trail stays monotonic.
-        for event in &nested.evidence {
-            let mut event = event.clone();
-            event.sequence += *evidence_sequence;
-            evidence.push(event);
-        }
-        *evidence_sequence += nested.evidence.len() as u64;
+        // Nested evidence joins the outer result in assignment order: every
+        // sequence was already assigned globally at record time, so the merge
+        // is a plain append — no post-hoc renumbering anywhere.
+        evidence.extend(nested.evidence);
         match nested.outcome {
             // A nonzero inner status does NOT fail the outer command — bash
             // splices the captured output and carries on.
@@ -1177,8 +1169,14 @@ async fn record_evidence(
     services: &RuntimeServices,
     events: &broadcast::Sender<RuntimeEvent>,
     evidence: &mut Vec<EvidenceEvent>,
-    event: EvidenceEvent,
+    sequence: &AtomicU64,
+    mut event: EvidenceEvent,
 ) -> Result<(), FlintError> {
+    // The sequence is assigned HERE, once, from the request-wide counter —
+    // before persistence, emission, and the returned copy. Nested executions
+    // therefore publish exactly the sequence they were assigned; there is no
+    // post-hoc renumbering and no duplicate or restarted number anywhere.
+    event.sequence = sequence.fetch_add(1, Ordering::Relaxed) + 1;
     services
         .evidence
         .append(event.clone())
