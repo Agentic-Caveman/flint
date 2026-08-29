@@ -3609,7 +3609,11 @@ Supported options are intentionally narrow:
 - `wc`: `-l`, `-w`, `-c`.
 - `sort`: `-r`, `-n`, `-u`.
 - `uniq`: `-c`.
-- `grep`: `-n`, `-i`, `-v`, `-E`, `-F`, `-r`.
+- `grep`: `-n`, `-i`, `-v`, `-E`, `-F`, `-r`; ordinary file operands are
+  searched in written order, with `filename:` and optional `line:` prefixes
+  when more than one operand is successfully searchable. Operand failures are
+  reported in order while later operands continue; status is `0` for a match,
+  `1` for no match, and `2` when any operand could not be searched.
 - `find`: roots plus `-name`, `-type f|d`, `-maxdepth N`, and implicit `-a`.
 - `xargs`: `-0`, `-n N`; it dispatches only through the same builtin/capability registry.
 - `test`: unary `-e -f -d -s`, string `= !=`, integer `-eq -ne -lt -le -gt -ge`.
@@ -3624,8 +3628,9 @@ Every unlisted option returns `unsupported_option`. Builtins never invoke extern
 programs. Pipelines use bounded Tokio channels. Redirections apply left-to-right.
 `/dev/null` and `NUL` resolve to the same virtual null device on every platform.
 
-`grep` uses Rust `regex` syntax for default and `-E` modes; `-F` is literal. `find`
-does not follow directory symlinks. `xargs` performs no invocation for empty input and
+`grep` uses Rust `regex` syntax for default and `-E` modes; `-F` is literal. Its
+multi-file contract does not add `-o`, `-l`, `-L`, `-c`, `-h`, or `-H`; those remain
+honest refusals. `find` does not follow directory symlinks. `xargs` performs no invocation for empty input and
 splits non-`-0` input on ASCII whitespace with Flint quote parsing disabled. Recursive
 file operations never follow symlinks and apply lexical ordering before effects.
 

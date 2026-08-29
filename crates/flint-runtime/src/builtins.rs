@@ -911,40 +911,49 @@ pub fn run_builtin(
                         .map_err(|e| FlintError::new(ErrorCode::ParseError, e.to_string()))?,
                 )
             };
-            let mut source = input.to_vec();
+            // Embedded (FLINT-GREP-002): grep's status is three-valued —
+            // 0 selected, 1 nothing selected, 2 could not search. Keep every
+            // successfully opened operand in order, while collecting ordinary
+            // operand failures so later files still run.
+            let mut sources: Vec<(Option<String>, Vec<u8>)> = Vec::new();
             let mut grep_stderr: Vec<u8> = Vec::new();
-            if let Some(path) = paths.first() {
-                // Embedded (FLINT-GREP-002): grep's status is three-valued —
-                // 0 selected, 1 nothing selected, 2 could not search. A read
-                // failure is status 2 with a diagnostic, never an abort, so
-                // `|| fallback` can tell the answers apart.
-                let read_failure = |failure: OperandFailure| {
-                    operand_failure("grep", path, failure, cwd)
-                };
-                let grep_could_not_search = |reported: BuiltinOutput| {
-                    Ok(BuiltinOutput {
-                        stdout: Vec::new(),
-                        stderr: reported.stderr,
-                        code: 2,
-                        cwd: reported.cwd,
-                        mutations: reported.mutations,
-                    })
-                };
-                let p = match filesystem.resolve_existing(cwd, Path::new(path)) {
-                    Ok(p) => p,
-                    Err(_) => {
-                        return grep_could_not_search(read_failure(OperandFailure::Missing));
-                    }
-                };
-                let metadata = match filesystem.metadata(cwd, &p) {
-                    Ok(metadata) => metadata,
-                    Err(_) => {
-                        return grep_could_not_search(read_failure(OperandFailure::Missing));
-                    }
-                };
-                if metadata.is_dir() {
-                    if recursive {
-                        source = Vec::new();
+            let mut searchable_targets = 0usize;
+            if paths.is_empty() {
+                sources.push((None, input.to_vec()));
+            } else {
+                for path in &paths {
+                    let report_failure = |failure: OperandFailure| {
+                        operand_failure("grep", path, failure, cwd)
+                    };
+                    let p = match filesystem.resolve_existing(cwd, Path::new(path)) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            grep_stderr.extend_from_slice(
+                                &report_failure(OperandFailure::Missing).stderr,
+                            );
+                            continue;
+                        }
+                    };
+                    let metadata = match filesystem.metadata(cwd, &p) {
+                        Ok(metadata) => metadata,
+                        Err(_) => {
+                            grep_stderr.extend_from_slice(
+                                &report_failure(OperandFailure::Missing).stderr,
+                            );
+                            continue;
+                        }
+                    };
+                    if metadata.is_dir() {
+                        if !recursive {
+                            grep_stderr.extend_from_slice(
+                                &report_failure(OperandFailure::IsDirectory).stderr,
+                            );
+                            continue;
+                        }
+                        // Preserve the existing standalone recursive contract:
+                        // a recursive operand is one flattened input stream and
+                        // does not acquire multi-file prefixes in this slice.
+                        let mut source = Vec::new();
                         for entry in crate::search::find(
                             filesystem,
                             cwd,
@@ -963,43 +972,61 @@ pub fn run_builtin(
                                 }
                             }
                         }
+                        sources.push((None, source));
                     } else {
-                        return grep_could_not_search(read_failure(OperandFailure::IsDirectory));
-                    }
-                } else {
-                    match filesystem.read(cwd, &p) {
-                        Ok(bytes) => source = bytes,
-                        Err(error) => {
-                            return grep_could_not_search(read_failure(
-                                OperandFailure::Unreadable(error.message),
-                            ));
+                        // Embedded counts a metadata-valid target for prefix
+                        // selection even if its later open/read fails. Keep
+                        // that distinction from missing and directory
+                        // operands, which never enter the target set.
+                        searchable_targets += 1;
+                        match filesystem.read(cwd, &p) {
+                            Ok(bytes) => sources.push((Some(path.clone()), bytes)),
+                            Err(error) => {
+                                grep_stderr.extend_from_slice(
+                                    &report_failure(OperandFailure::Unreadable(error.message)).stderr,
+                                );
+                            }
                         }
                     }
                 }
             }
+            // Match embedded Flint's successful-target rule: an error that
+            // leaves only one searchable target does not force a filename
+            // prefix onto that remaining target.
+            let show_names = !recursive && searchable_targets > 1;
             let mut out = Vec::new();
-            for (idx, line) in source.split_inclusive(|b| *b == b'\n').enumerate() {
-                let text = String::from_utf8_lossy(line);
-                let matched = if let Some(re) = &regex {
-                    re.is_match(&text)
-                } else {
-                    let needle = if insensitive {
-                        pattern.to_ascii_lowercase()
+            let mut matched_any = false;
+            for (display, source) in sources {
+                for (idx, line) in source.split_inclusive(|b| *b == b'\n').enumerate() {
+                    let text = String::from_utf8_lossy(line);
+                    let matched = if let Some(re) = &regex {
+                        re.is_match(&text)
                     } else {
-                        pattern.clone()
+                        let needle = if insensitive {
+                            pattern.to_ascii_lowercase()
+                        } else {
+                            pattern.clone()
+                        };
+                        let hay = if insensitive {
+                            text.to_ascii_lowercase()
+                        } else {
+                            text.to_string()
+                        };
+                        hay.contains(&needle)
                     };
-                    let hay = if insensitive {
-                        text.to_ascii_lowercase()
-                    } else {
-                        text.to_string()
-                    };
-                    hay.contains(&needle)
-                };
-                if matched != invert {
-                    if number {
-                        out.extend(format!("{}:", idx + 1).as_bytes());
+                    if matched != invert {
+                        matched_any = true;
+                        if show_names {
+                            if let Some(display) = &display {
+                                out.extend_from_slice(display.as_bytes());
+                                out.push(b':');
+                            }
+                        }
+                        if number {
+                            out.extend(format!("{}:", idx + 1).as_bytes());
+                        }
+                        out.extend_from_slice(line);
                     }
-                    out.extend(line);
                 }
             }
             // Embedded's three-valued grep status: 2 when a diagnostic was
@@ -1008,7 +1035,7 @@ pub fn run_builtin(
                 out.clone(),
                 if !grep_stderr.is_empty() {
                     2
-                } else if !out.is_empty() {
+                } else if matched_any {
                     0
                 } else {
                     1
