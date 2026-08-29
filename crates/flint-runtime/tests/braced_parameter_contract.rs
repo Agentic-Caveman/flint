@@ -141,3 +141,50 @@ async fn nested_braced_assignment_is_isolated_from_the_outer_shell() {
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(stdout(&result), "inner\ninner\n\n");
 }
+
+#[tokio::test]
+async fn c06_invalid_name_refuses_before_command_execution() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+    let execute = |script: &str| ExecutionRequest {
+        script: script.into(),
+        cwd: workspace.path().into(),
+        state_root: state.path().into(),
+        environment: BTreeMap::new(),
+        limits: ExecutionLimits {
+            timeout: Duration::from_secs(10),
+            ..ExecutionLimits::default()
+        },
+        correlation: BTreeMap::new(),
+    };
+
+    let result = host
+        .runtime()
+        .execute(execute("printf '%s' ${1X:=value} > marker.txt"))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(
+        result.runtime_error.as_ref().map(|error| &error.code),
+        Some(&flint_core::ErrorCode::InvalidExpansion)
+    );
+    assert!(!workspace.path().join("marker.txt").exists());
+
+    let result = host
+        .runtime()
+        .execute(execute("printf '%s' \"$(printf '%s' \"${1X}\")\""))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(
+        result.runtime_error.as_ref().map(|error| &error.code),
+        Some(&flint_core::ErrorCode::InvalidExpansion)
+    );
+}

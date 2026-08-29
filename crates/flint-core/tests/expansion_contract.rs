@@ -667,3 +667,107 @@ fn advanced_braced_affixes_are_explicitly_refused() {
     assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
     assert_eq!(error.construct.as_deref(), Some("braced-affix"));
 }
+
+#[test]
+fn c06_braced_variable_names_are_ascii_identifiers() {
+    let mut vars = BTreeMap::from([
+        (String::from("X"), String::from("upper")),
+        (String::from("x"), String::from("lower")),
+        (String::from("_"), String::from("underscore")),
+        (String::from("_X"), String::from("prefixed")),
+        (String::from("X1"), String::from("numbered")),
+        (String::from("abc_123"), String::from("mixed")),
+        (String::from("1X"), String::from("must-not-leak")),
+        (String::from("é"), String::from("must-not-leak")),
+    ]);
+    let expand = |raw: &str, variables: &mut BTreeMap<String, String>| {
+        let mut context = ExpansionContext {
+            variables,
+            home: None,
+        };
+        expand_word(
+            &word(raw),
+            &mut context,
+            &[],
+            &mut ExpansionStatus {
+                current: 7,
+                last_substitution: None,
+            },
+        )
+    };
+
+    for (raw, expected) in [
+        ("${X}", "upper"),
+        ("${x}", "lower"),
+        ("${_}", "underscore"),
+        ("${_X}", "prefixed"),
+        ("${X1}", "numbered"),
+        ("${abc_123}", "mixed"),
+        ("${#X}", "5"),
+        ("${MISSING:-word}", "word"),
+        ("${X:+present}", "present"),
+    ] {
+        assert_eq!(
+            expand(raw, &mut vars).unwrap().fields,
+            vec![expected],
+            "raw={raw}"
+        );
+    }
+
+    assert_eq!(expand("${?}", &mut vars).unwrap().fields, vec!["7"]);
+    assert_eq!(expand("${#}", &mut vars).unwrap().fields, vec!["0"]);
+    for raw in ["${@}", "${*}", "${1}", "${9}"] {
+        assert!(expand(raw, &mut vars).unwrap().fields.is_empty(), "raw={raw}");
+    }
+    for raw in ["${0}", "${-}"] {
+        assert_eq!(
+            expand(raw, &mut vars).unwrap_err().code,
+            ErrorCode::UnsupportedConstruct,
+            "raw={raw}"
+        );
+    }
+    assert_eq!(
+        expand("${X/Y}", &mut vars).unwrap_err().code,
+        ErrorCode::UnsupportedConstruct
+    );
+
+    for raw in [
+        "${1X}",
+        "${X-Y}",
+        "${X.Y}",
+        "${X Y}",
+        "${X:}",
+        "${X!}",
+        "${10}",
+        "${}",
+        "${ }",
+        "${::}",
+        "${foo bar}",
+        "${é}",
+        "${变量}",
+        "\"${1X}\"",
+    ] {
+        let before = vars.clone();
+        let error = expand(raw, &mut vars).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidExpansion, "raw={raw}");
+        assert_eq!(error.message, "invalid variable name", "raw={raw}");
+        assert_eq!(vars, before, "invalid expansion mutated state: {raw}");
+    }
+
+    for raw in ["${1X:=value}", "${X-Y:=value}", "${:=value}"] {
+        let before = vars.clone();
+        let error = expand(raw, &mut vars).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidExpansion, "raw={raw}");
+        assert_eq!(vars, before, "invalid := mutated state: {raw}");
+    }
+
+    assert_eq!(
+        expand("'${1X}'", &mut vars).unwrap().fields,
+        vec!["${1X}"]
+    );
+    assert_eq!(
+        expand("${VALID:=value}", &mut vars).unwrap().fields,
+        vec!["value"]
+    );
+    assert_eq!(vars.get("VALID").map(String::as_str), Some("value"));
+}
