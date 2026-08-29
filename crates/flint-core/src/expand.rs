@@ -266,6 +266,7 @@ pub fn expand_word(
         && b[2] == b'\\';
     let mut quote: Option<u8> = None;
     let mut saw_quoted_fragment = false;
+    let mut saw_empty_tilde = false;
     // The n-th `$(...)` in scan order pairs with the n-th pre-executed output.
     let mut next_substitution = 0usize;
     while i < b.len() {
@@ -322,8 +323,14 @@ pub fn expand_word(
                 push_text(&mut out, "\\", false, false);
                 i += 1;
             }
-            b'~' if i == 0 && quote.is_none() => {
-                push_text(&mut out, context.home.unwrap_or("~"), false, false);
+            b'~'
+                if i == 0
+                    && quote.is_none()
+                    && matches!(b.get(i + 1), None | Some(b'/') | Some(b'\\')) =>
+            {
+                let home = context.home.unwrap_or("~");
+                saw_empty_tilde |= home.is_empty();
+                push_text(&mut out, home, false, false);
                 i += 1;
             }
             b'*' | b'?' | b'[' if quote.is_none() => {
@@ -397,7 +404,7 @@ pub fn expand_word(
         );
     }
     let mut fields = split_fields(&out);
-    if fields.is_empty() && saw_quoted_fragment {
+    if fields.is_empty() && (saw_quoted_fragment || saw_empty_tilde) {
         fields.push((String::new(), Vec::new()));
     }
     let requests_glob = fields

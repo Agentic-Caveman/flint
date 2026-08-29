@@ -480,7 +480,10 @@ async fn execute_request(
                     // update the shared shell state at their scan position.
                     // The home value is copied so the mutable variable map
                     // can be held by the expansion context without aliasing.
-                    let home = variables.get("HOME").cloned();
+                    let home = variables
+                        .get("HOME")
+                        .or_else(|| variables.get("USERPROFILE"))
+                        .cloned();
                     let mut context = ExpansionContext {
                         variables: &mut variables,
                         home: home.as_deref(),
@@ -544,7 +547,10 @@ async fn execute_request(
                 // Redirection targets expand with the POST-assignment
                 // environment, exactly as embedded expands them after the
                 // assignment loop.
-                let home = variables.get("HOME").cloned();
+                let home = variables
+                    .get("HOME")
+                    .or_else(|| variables.get("USERPROFILE"))
+                    .cloned();
                 let mut redirect_context = ExpansionContext {
                     variables: &mut variables,
                     home: home.as_deref(),
