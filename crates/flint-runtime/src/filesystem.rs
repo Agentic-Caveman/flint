@@ -239,13 +239,24 @@ impl FileSystem {
     }
 
     pub fn glob(&self, cwd: &Path, pattern: &str) -> Result<Vec<String>, FlintError> {
-        if !pattern.bytes().any(|byte| matches!(byte, b'*' | b'?' | b'[')) { return Ok(vec![pattern.to_string()]); }
+        let mask = vec![true; pattern.chars().count()];
+        self.glob_with_mask(cwd, pattern, &mask)
+    }
+
+    pub fn glob_with_mask(&self, cwd: &Path, pattern: &str, mask: &[bool]) -> Result<Vec<String>, FlintError> {
+        if !has_active_glob(pattern, mask) { return Ok(vec![pattern.to_string()]); }
         let path = Path::new(pattern);
         let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        if parent.to_string_lossy().bytes().any(|byte| matches!(byte, b'*' | b'?' | b'[')) { return Ok(vec![pattern.to_string()]); }
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        let name_start = pattern.rfind(['/', '\\']).map(|index| pattern[..index].chars().count() + 1).unwrap_or(0);
+        let name_mask = mask.get(name_start..).unwrap_or(&[]);
+        // Wildcard-parent traversal remains C21. Preserve the existing
+        // standalone behavior here rather than broadening this batch.
+        if parent.to_string_lossy().chars().any(|ch| matches!(ch, '*' | '?' | '[')) {
+            return Ok(vec![pattern.to_string()]);
+        }
         let mut matches = self.read_dir(cwd, parent)?.into_iter()
-            .filter(|entry| entry.file_name().and_then(|value| value.to_str()).map(|value| glob_match(name, value)).unwrap_or(false))
+            .filter(|entry| entry.file_name().and_then(|value| value.to_str()).map(|value| glob_match_masked(name, name_mask, value)).unwrap_or(false))
             .map(|entry| if parent == Path::new(".") { entry.file_name().unwrap().to_string_lossy().into_owned() } else { parent.join(entry.file_name().unwrap()).to_string_lossy().into_owned() })
             .collect::<Vec<_>>();
         matches.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
@@ -321,20 +332,93 @@ fn io_error(error: std::io::Error) -> FlintError {
     FlintError::new(ErrorCode::IoDenied, error.to_string())
 }
 
+enum GlobToken {
+    AnyRun,
+    AnyOne,
+    Set(Vec<char>),
+    Literal(char),
+}
+
+fn has_active_glob(pattern: &str, mask: &[bool]) -> bool {
+    pattern
+        .chars()
+        .enumerate()
+        .any(|(index, ch)| mask.get(index).copied().unwrap_or(false) && matches!(ch, '*' | '?' | '['))
+}
+
+#[cfg(test)]
 fn glob_match(pattern: &str, value: &str) -> bool {
-    fn matches(pattern: &[u8], value: &[u8]) -> bool {
-        match pattern {
-            [] => value.is_empty(),
-            [b'*', rest @ ..] => matches(rest, value) || (!value.is_empty() && matches(pattern, &value[1..])),
-            [b'?', rest @ ..] => !value.is_empty() && matches(rest, &value[1..]),
-            [b'[', rest @ ..] => {
-                let Some(end) = rest.iter().position(|byte| *byte == b']') else { return !value.is_empty() && value[0] == b'[' && matches(rest, &value[1..]); };
-                !value.is_empty() && rest[..end].contains(&value[0]) && matches(&rest[end + 1..], &value[1..])
-            }
-            [first, rest @ ..] => !value.is_empty() && *first == value[0] && matches(rest, &value[1..]),
+    let mask = vec![true; pattern.chars().count()];
+    glob_match_masked(pattern, &mask, value)
+}
+
+fn glob_match_masked(pattern: &str, mask: &[bool], value: &str) -> bool {
+    let pattern = pattern.chars().collect::<Vec<_>>();
+    let tokens = glob_tokens_masked(&pattern, mask);
+    let value = value.chars().collect::<Vec<_>>();
+    let mut table = vec![vec![false; value.len() + 1]; tokens.len() + 1];
+    table[0][0] = true;
+    for row in 1..=tokens.len() {
+        if matches!(tokens[row - 1], GlobToken::AnyRun) {
+            table[row][0] = table[row - 1][0];
+        }
+        for column in 1..=value.len() {
+            table[row][column] = match &tokens[row - 1] {
+                GlobToken::AnyRun => table[row - 1][column] || table[row][column - 1],
+                GlobToken::AnyOne => table[row - 1][column - 1],
+                GlobToken::Set(set) => {
+                    set.contains(&value[column - 1]) && table[row - 1][column - 1]
+                }
+                GlobToken::Literal(ch) => {
+                    *ch == value[column - 1] && table[row - 1][column - 1]
+                }
+            };
         }
     }
-    matches(pattern.as_bytes(), value.as_bytes())
+    table[tokens.len()][value.len()]
+}
+
+fn glob_tokens_masked(pattern: &[char], mask: &[bool]) -> Vec<GlobToken> {
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < pattern.len() {
+        let active = mask.get(index).copied().unwrap_or(false);
+        match pattern[index] {
+            '*' if active => {
+                tokens.push(GlobToken::AnyRun);
+                index += 1;
+            }
+            '?' if active => {
+                tokens.push(GlobToken::AnyOne);
+                index += 1;
+            }
+            '[' if active => {
+                let close = pattern[index + 1..]
+                    .iter()
+                    .enumerate()
+                    .find(|(offset, ch)| {
+                        **ch == ']'
+                            && mask
+                                .get(index + 1 + *offset)
+                                .copied()
+                                .unwrap_or(false)
+                    })
+                    .map(|(offset, _)| index + 1 + offset);
+                if let Some(close) = close {
+                    tokens.push(GlobToken::Set(pattern[index + 1..close].to_vec()));
+                    index = close + 1;
+                } else {
+                    tokens.push(GlobToken::Literal('['));
+                    index += 1;
+                }
+            }
+            literal => {
+                tokens.push(GlobToken::Literal(literal));
+                index += 1;
+            }
+        }
+    }
+    tokens
 }
 
 #[cfg(test)]

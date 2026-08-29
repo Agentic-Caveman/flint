@@ -491,8 +491,15 @@ async fn execute_request(
                         &substitution_results,
                         &mut expansion_status,
                     )?;
-                    for field in expanded.fields {
-                        if expanded.requests_glob && !words.is_empty() {
+                    for (field, glob_mask) in expanded.fields.into_iter().zip(expanded.glob_masks) {
+                        let field_requests_glob = field
+                            .chars()
+                            .enumerate()
+                            .any(|(index, character)| {
+                                glob_mask.get(index).copied().unwrap_or(false)
+                                    && matches!(character, '*' | '?' | '[')
+                            });
+                        if field_requests_glob && !words.is_empty() {
                             let parent = std::path::Path::new(&field)
                                 .parent()
                                 .filter(|path| !path.as_os_str().is_empty())
@@ -514,7 +521,7 @@ async fn execute_request(
                                 if let Some(steer) = steer { error = error.with_steer(steer); }
                                 return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence));
                             }
-                            words.extend(filesystem.glob(&pipeline_cwd, &field)?);
+                            words.extend(filesystem.glob_with_mask(&pipeline_cwd, &field, &glob_mask)?);
                         } else {
                             words.push(field);
                         }

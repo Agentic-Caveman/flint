@@ -43,10 +43,18 @@ pub struct ExpansionContext<'a> {
     pub home: Option<&'a str>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MarkedChar {
+    ch: char,
+    split: bool,
+    glob: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExpandedWord {
     pub fields: Vec<String>,
+    pub glob_masks: Vec<Vec<bool>>,
     pub requests_glob: bool,
 }
 
@@ -245,10 +253,11 @@ pub fn expand_word(
     if matches!(bare, "$@" | "\"$@\"" | "${@}" | "\"${@}\"") {
         return Ok(ExpandedWord {
             fields: Vec::new(),
+            glob_masks: Vec::new(),
             requests_glob: false,
         });
     }
-    let mut out = String::new();
+    let mut out = Vec::<MarkedChar>::new();
     let mut i = 0;
     let b = raw.as_bytes();
     let windows_drive_word = b.len() >= 3
@@ -256,8 +265,7 @@ pub fn expand_word(
         && b[1] == b':'
         && b[2] == b'\\';
     let mut quote: Option<u8> = None;
-    let mut glob = false;
-    let mut split = false;
+    let mut saw_quoted_fragment = false;
     // The n-th `$(...)` in scan order pairs with the n-th pre-executed output.
     let mut next_substitution = 0usize;
     while i < b.len() {
@@ -267,6 +275,7 @@ pub fn expand_word(
                 i += 1;
             }
             b'\'' if quote.is_none() => {
+                saw_quoted_fragment = true;
                 quote = Some(b'\'');
                 i += 1;
             }
@@ -275,6 +284,7 @@ pub fn expand_word(
                 i += 1;
             }
             b'"' if quote.is_none() => {
+                saw_quoted_fragment = true;
                 quote = Some(b'"');
                 i += 1;
             }
@@ -284,41 +294,40 @@ pub fn expand_word(
                         .copied()
                         .is_some_and(double_quoted_backslash_consumes) =>
             {
-                out.push(b[i + 1] as char);
+                push_text(&mut out, &(b[i + 1] as char).to_string(), false, false);
                 i += 2;
             }
             b'\\' if quote == Some(b'"') => {
                 if let Some(next) = b.get(i + 1).copied() {
-                    out.push('\\');
-                    out.push(next as char);
+                    push_text(&mut out, "\\", false, false);
+                    push_text(&mut out, &(next as char).to_string(), false, false);
                     i += 2;
                 } else {
                     i += 1;
                 }
             }
             b'\\' if quote.is_none() && windows_drive_word => {
-                out.push('\\');
+                push_text(&mut out, "\\", false, false);
                 i += 1;
             }
             b'\\' if quote.is_none() => {
                 if let Some(next) = b.get(i + 1).copied() {
-                    out.push(next as char);
+                    push_text(&mut out, &(next as char).to_string(), false, false);
                     i += 2;
                 } else {
                     i += 1;
                 }
             }
             b'\\' => {
-                out.push('\\');
+                push_text(&mut out, "\\", false, false);
                 i += 1;
             }
             b'~' if i == 0 && quote.is_none() => {
-                out.push_str(context.home.unwrap_or("~"));
+                push_text(&mut out, context.home.unwrap_or("~"), false, false);
                 i += 1;
             }
             b'*' | b'?' | b'[' if quote.is_none() => {
-                glob = true;
-                out.push(b[i] as char);
+                push_text(&mut out, &(b[i] as char).to_string(), false, true);
                 i += 1;
             }
             b'$' => {
@@ -326,7 +335,7 @@ pub fn expand_word(
                 // previously fired here too, so `'$HOME'` expanded — keep it
                 // literal, exactly as embedded Flint does.
                 if quote == Some(b'\'') {
-                    out.push('$');
+                    push_text(&mut out, "$", false, false);
                     i += 1;
                     continue;
                 }
@@ -343,7 +352,12 @@ pub fn expand_word(
                     // Bash strips ALL trailing newlines (and Flint's embedded
                     // proven behavior also strips a trailing `\r`) from the
                     // captured stdout before splicing.
-                    out.push_str(output.stdout.trim_end_matches(['\r', '\n']));
+                    push_text(
+                        &mut out,
+                        output.stdout.trim_end_matches(['\r', '\n']),
+                        quote.is_none(),
+                        quote.is_none(),
+                    );
                     // The substitution has now completed, so `$?` after this
                     // point in the command reports ITS status. Applied at
                     // splice time: a `$?` earlier in the word keeps the
@@ -353,28 +367,17 @@ pub fn expand_word(
                     // Unquoted output is subject to field splitting and
                     // globbing like any other unquoted expansion; quoted
                     // output stays one literal field.
-                    if quote.is_none() {
-                        split = true;
-                        glob = true;
-                    }
                     i = after;
                     continue;
                 }
                 // Special parameters, checked BEFORE the ordinary name scan.
                 if let Some((value, consumed)) = special_parameter(raw, i, status, word)? {
-                    out.push_str(&value);
-                    if quote.is_none() {
-                        split = true;
-                    }
+                    push_text(&mut out, &value, quote.is_none(), quote.is_none());
                     i += consumed;
                     continue;
                 }
                 let (value, consumed) = variable_or_arithmetic(raw, i, context, status)?;
-                if quote.is_none() {
-                    split = true;
-                    glob |= has_glob_meta(&value);
-                }
-                out.push_str(&value);
+                push_text(&mut out, &value, quote.is_none(), quote.is_none());
                 i += consumed;
             }
             _ => {
@@ -382,7 +385,7 @@ pub fn expand_word(
                     .chars()
                     .next()
                     .expect("byte index must point into valid UTF-8");
-                out.push(ch);
+                push_text(&mut out, &ch.to_string(), quote.is_none(), quote.is_none());
                 i += ch.len_utf8();
             }
         }
@@ -393,25 +396,57 @@ pub fn expand_word(
                 .at(word.span.clone()),
         );
     }
-    let fields = if split {
-        out.split_ascii_whitespace()
-            .map(ToOwned::to_owned)
-            .collect::<Vec<_>>()
-    } else {
-        vec![out]
-    };
+    let mut fields = split_fields(&out);
+    if fields.is_empty() && saw_quoted_fragment {
+        fields.push((String::new(), Vec::new()));
+    }
+    let requests_glob = fields
+        .iter()
+        .any(|(field, mask)| has_active_glob(field, mask));
+    let (fields, glob_masks): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
     Ok(ExpandedWord {
-        fields: if fields.is_empty() {
-            vec![String::new()]
-        } else {
-            fields
-        },
-        requests_glob: glob,
+        fields,
+        glob_masks,
+        requests_glob,
     })
 }
 
-fn has_glob_meta(value: &str) -> bool {
-    value.contains('*') || value.contains('?') || value.contains('[')
+fn push_text(out: &mut Vec<MarkedChar>, text: &str, split: bool, glob: bool) {
+    out.extend(text.chars().map(|ch| MarkedChar {
+        ch,
+        split,
+        glob: glob && matches!(ch, '*' | '?' | '[' | ']'),
+    }));
+}
+
+fn split_fields(chars: &[MarkedChar]) -> Vec<(String, Vec<bool>)> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut glob = Vec::new();
+    for marked in chars {
+        if marked.split && marked.ch.is_whitespace() {
+            if !current.is_empty() {
+                fields.push((std::mem::take(&mut current), std::mem::take(&mut glob)));
+            }
+        } else {
+            current.push(marked.ch);
+            glob.push(marked.glob);
+        }
+    }
+    if !current.is_empty() {
+        fields.push((current, glob));
+    }
+    fields
+}
+
+fn has_active_glob(value: &str, mask: &[bool]) -> bool {
+    value
+        .chars()
+        .enumerate()
+        .any(|(index, character)| {
+            mask.get(index).copied().unwrap_or(false)
+                && matches!(character, '*' | '?' | '[')
+        })
 }
 
 /// Single-character special parameters, checked BEFORE the ordinary name

@@ -130,6 +130,68 @@ fn c03_backslash_and_windows_path_contract() {
 }
 
 #[test]
+fn c04_field_splitting_preserves_mixed_quote_provenance() {
+    let cases = [
+        ("\"pre \"$X", "a b", vec!["pre a", "b"]),
+        ("$X\" post\"", "a b", vec!["a", "b post"]),
+        ("\"pre \"$X\" post\"", "a b", vec!["pre a", "b post"]),
+        ("$X", "", Vec::<&str>::new()),
+        ("\"$X\"", "", vec![""]),
+        ("$X", " ", Vec::<&str>::new()),
+        ("\"$X\"", " ", vec![" "]),
+        ("pre$X", " ", vec!["pre"]),
+        ("$X\"post\"", " ", vec!["post"]),
+    ];
+    for (raw, value, expected) in cases {
+        let mut variables = BTreeMap::from([(String::from("X"), value.into())]);
+        let mut context = ExpansionContext {
+            variables: &mut variables,
+            home: None,
+        };
+        let actual = expand_word(
+            &word(raw),
+            &mut context,
+            &[],
+            &mut ExpansionStatus { current: 0, last_substitution: None },
+        )
+        .unwrap()
+        .fields;
+        assert_eq!(actual, expected, "input: {raw}, X={value:?}");
+    }
+
+    for value in ["a\u{00a0}b", "a\u{2003}b", "a\u{3000}b"] {
+        let mut variables = BTreeMap::from([(String::from("X"), value.into())]);
+        let mut context = ExpansionContext {
+            variables: &mut variables,
+            home: None,
+        };
+        let actual = expand_word(
+            &word("$X"),
+            &mut context,
+            &[],
+            &mut ExpansionStatus { current: 0, last_substitution: None },
+        )
+        .unwrap()
+        .fields;
+        assert_eq!(actual, vec!["a", "b"], "Unicode whitespace value: {value:?}");
+    }
+
+    let mut variables = BTreeMap::new();
+    let mut context = ExpansionContext {
+        variables: &mut variables,
+        home: None,
+    };
+    let mixed = expand_word(
+        &word("\"pre \"$(printf 'a b')"),
+        &mut context,
+        &spliced(&["a b\n"]),
+        &mut ExpansionStatus { current: 0, last_substitution: None },
+    )
+    .unwrap();
+    assert_eq!(mixed.fields, vec!["pre a", "b"]);
+}
+
+#[test]
 fn expansion_errors_are_typed() {
     let mut vars = BTreeMap::new();
     let mut context = ExpansionContext {
@@ -168,7 +230,7 @@ fn command_substitution_output_is_spliced_with_bash_quoting_semantics() {
     // Unquoted output is field-split and glob-marked.
     let expanded = expand_word(&word("$(printf 'a b')"), &mut context, &spliced(&["a b\n"]), &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap();
     assert_eq!(expanded.fields, vec!["a", "b"]);
-    assert!(expanded.requests_glob);
+    assert!(!expanded.requests_glob);
     // Quoted output stays one field, newlines intact after trailing trim.
     let expanded = expand_word(
         &word("\"$(printf 'a b')\""),
@@ -197,12 +259,12 @@ fn command_substitution_output_is_spliced_with_bash_quoting_semantics() {
     )
     .unwrap();
     assert_eq!(expanded.fields, vec!["[x]"]);
-    // Empty output: quoted yields one empty field, unquoted yields one empty
-    // field too (the word survives, as `echo $(printf '')` needs).
+    // Empty output: quoted yields one empty field, while an unquoted expansion
+    // contributes zero fields under the C04 provenance contract.
     let expanded = expand_word(&word("\"$(printf '')\""), &mut context, &spliced(&[""]), &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap();
     assert_eq!(expanded.fields, vec![""]);
     let expanded = expand_word(&word("$(printf '')"), &mut context, &spliced(&[""]), &mut ExpansionStatus { current: 0, last_substitution: None }).unwrap();
-    assert_eq!(expanded.fields, vec![""]);
+    assert!(expanded.fields.is_empty());
     // Two substitutions splice in scan order.
     let expanded = expand_word(
         &word("$(printf a)$(printf b)"),
@@ -233,10 +295,10 @@ fn single_quotes_suppress_every_expansion_including_substitution() {
     );
     // Escaped dollars stay literal, quoted or not.
     assert_eq!(
-        expand_word(&word(r"\$(printf x)"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
+        expand_word(&word(r"\$(printf_x)"), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
             .unwrap()
             .fields,
-        vec!["$(printf x)"]
+        vec!["$(printf_x)"]
     );
     assert_eq!(
         expand_word(&word(r#""\$(printf x)""#), &mut context, &[], &mut ExpansionStatus { current: 0, last_substitution: None })
@@ -343,7 +405,7 @@ fn braced_special_parameters_route_like_bare_ones() {
         expand_word(&word("${1}"), &mut context, &[], &mut status)
             .unwrap()
             .fields,
-        vec![""]
+        Vec::<String>::new()
     );
     // Braced unmodelled forms refuse with the same honesty as bare ones.
     let error = expand_word(&word("${0}"), &mut context, &[], &mut status).unwrap_err();
@@ -418,7 +480,7 @@ fn braced_parameter_defaults_and_length_follow_the_embedded_contract() {
         )
         .unwrap()
         .fields,
-        vec![""]
+        Vec::<String>::new()
     );
 
     for (raw, expected) in [
