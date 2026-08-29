@@ -771,3 +771,96 @@ fn c06_braced_variable_names_are_ascii_identifiers() {
     );
     assert_eq!(vars.get("VALID").map(String::as_str), Some("value"));
 }
+
+#[test]
+fn c07_arithmetic_contract_is_checked_i64() {
+    let mut vars = BTreeMap::new();
+    let expand = |raw: &str, variables: &mut BTreeMap<String, String>| {
+        let mut context = ExpansionContext {
+            variables,
+            home: None,
+        };
+        expand_word(
+            &word(raw),
+            &mut context,
+            &[],
+            &mut ExpansionStatus {
+                current: 0,
+                last_substitution: None,
+            },
+        )
+    };
+    for (expression, expected) in [
+        ("1 + 2", "3"),
+        ("5 - 2", "3"),
+        ("3 * 4", "12"),
+        ("8 / 2", "4"),
+        ("7 % 3", "1"),
+        ("1 + 2 * 3", "7"),
+        ("8 / 4 + 1", "3"),
+        ("10 - 2 * 3", "4"),
+        ("8 / 4 / 2", "1"),
+        ("16 / 4 / 2", "2"),
+        ("10 - 3 - 2", "5"),
+        ("20 % 7 % 3", "0"),
+        ("(1 + 2) * 3", "9"),
+        ("8 / (4 / 2)", "4"),
+        ("((2 + 3) * 4)", "20"),
+        ("-1", "-1"),
+        ("+1", "1"),
+        ("-(1 + 2)", "-3"),
+        ("1 * -2", "-2"),
+        ("--1", "1"),
+        ("+-1", "-1"),
+        ("010 + 2", "12"),
+        ("  1\t+\n2  ", "3"),
+        ("9223372036854775807", "9223372036854775807"),
+        ("-9223372036854775807 - 1", "-9223372036854775808"),
+    ] {
+        let raw = format!("$(({expression}))");
+        assert_eq!(
+            expand(&raw, &mut vars).unwrap().fields,
+            vec![expected],
+            "expression={expression}"
+        );
+    }
+
+    assert_eq!(
+        expand("\"$((1 + 2))\"", &mut vars).unwrap().fields,
+        vec!["3"]
+    );
+    assert_eq!(
+        expand("pre$((1 + 2))post", &mut vars).unwrap().fields,
+        vec!["pre3post"]
+    );
+
+    for (expression, message) in [
+        ("1 / 0", "division by zero"),
+        ("1 % 0", "division by zero"),
+        ("9223372036854775807 + 1", "arithmetic overflow"),
+        ("-9223372036854775807 - 2", "arithmetic overflow"),
+        ("9223372036854775808", "arithmetic overflow"),
+        ("(-9223372036854775807 - 1) / -1", "arithmetic overflow"),
+        ("1 +", "expected integer"),
+        ("* 2", "expected integer"),
+        ("1 2", "invalid arithmetic expression"),
+        ("1 & 2", "invalid arithmetic expression"),
+    ] {
+        let raw = format!("$(({expression}))");
+        let error = expand(&raw, &mut vars).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ArithmeticError, "expression={expression}");
+        assert_eq!(error.message, message, "expression={expression}");
+    }
+
+    let unmatched = expand("$(((1 + 2))", &mut vars).unwrap_err();
+    assert!(matches!(
+        unmatched.code,
+        ErrorCode::ArithmeticError | ErrorCode::InvalidExpansion
+    ));
+
+    vars.insert(String::from("X"), String::from("3"));
+    assert_eq!(
+        expand("$((X + 1))", &mut vars).unwrap_err().code,
+        ErrorCode::ArithmeticError
+    );
+}

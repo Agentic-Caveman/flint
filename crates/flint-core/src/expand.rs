@@ -520,17 +520,11 @@ fn variable_or_arithmetic(
 ) -> Result<(String, usize), FlintError> {
     let b = raw.as_bytes();
     if raw[start..].starts_with("$((") {
-        let end = raw[start + 3..].find("))").ok_or_else(|| {
-            FlintError::new(
-                ErrorCode::InvalidExpansion,
-                "unterminated arithmetic expansion",
-            )
-        })? + start
-            + 3;
+        let (end, after) = arithmetic_span(raw, start)?;
         let value = Arithmetic::new(&raw[start + 3..end])
             .eval()
             .map_err(|m| FlintError::new(ErrorCode::ArithmeticError, m))?;
-        return Ok((value.to_string(), end + 2 - start));
+        return Ok((value.to_string(), after - start));
     }
     if start + 1 >= b.len() {
         return Ok(("$".into(), 1));
@@ -641,6 +635,32 @@ fn variable_or_arithmetic(
     Ok((
         context.variables.get(name).cloned().unwrap_or_default(),
         end - start,
+    ))
+}
+
+fn arithmetic_span(raw: &str, start: usize) -> Result<(usize, usize), FlintError> {
+    let bytes = raw.as_bytes();
+    let mut depth = 0usize;
+    let mut index = start + 3;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' => {
+                depth += 1;
+                index += 1;
+            }
+            b')' if depth > 0 => {
+                depth -= 1;
+                index += 1;
+            }
+            b')' if bytes.get(index + 1) == Some(&b')') => {
+                return Ok((index, index + 2));
+            }
+            _ => index += 1,
+        }
+    }
+    Err(FlintError::new(
+        ErrorCode::InvalidExpansion,
+        "unterminated arithmetic expansion",
     ))
 }
 
