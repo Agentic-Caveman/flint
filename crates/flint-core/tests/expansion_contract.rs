@@ -73,6 +73,63 @@ fn backslashes_only_escape_language_metacharacters() {
 }
 
 #[test]
+fn c03_backslash_and_windows_path_contract() {
+    let mut vars = BTreeMap::new();
+    let mut context = ExpansionContext {
+        variables: &mut vars,
+        home: None,
+    };
+    let cases = [
+        ("\\(", "("),
+        ("\\)", ")"),
+        ("\\!", "!"),
+        ("\\#", "#"),
+        ("\\$", "$"),
+        ("\\*", "*"),
+        ("\\?", "?"),
+        ("\\[", "["),
+        ("\\]", "]"),
+        ("\\{", "{"),
+        ("\\}", "}"),
+        ("\\ ", " "),
+        ("\\\"", "\""),
+        ("\\'", "'"),
+        ("\\\\", "\\"),
+        ("\\a", "a"),
+        (r#"'a\b'"#, r"a\b"),
+        (r#""a\b""#, r"a\b"),
+        (r#""a\$b""#, "a$b"),
+        (r#""a\"b""#, "a\"b"),
+        (r#""a\\b""#, r"a\b"),
+        (r"C:\foo\bar", r"C:\foo\bar"),
+        (r"C:\\foo", r"C:\\foo"),
+        (r".\foo", ".foo"),
+        (r"..\foo", "..foo"),
+        (r"path\with\spaces", "pathwithspaces"),
+        (r"foo\ bar", "foo bar"),
+        (r"foo\*bar", "foo*bar"),
+        (r"foo\(bar\)", "foo(bar)"),
+        (r"a\|b", "a|b"),
+        (r"a\&b", "a&b"),
+        (r"a\;b", "a;b"),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(
+            expand_word(
+                &word(raw),
+                &mut context,
+                &[],
+                &mut ExpansionStatus { current: 0, last_substitution: None },
+            )
+            .unwrap()
+            .fields,
+            vec![expected.to_string()],
+            "input: {raw}"
+        );
+    }
+}
+
+#[test]
 fn expansion_errors_are_typed() {
     let mut vars = BTreeMap::new();
     let mut context = ExpansionContext {

@@ -186,6 +186,10 @@ fn redirect_at(source: &str, start: usize) -> Result<Option<Token>, FlintError> 
 fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), FlintError> {
     let b = source.as_bytes();
     let start = *i;
+    let windows_drive_word = b.len() >= start + 3
+        && b[start].is_ascii_alphabetic()
+        && b[start + 1] == b':'
+        && b[start + 2] == b'\\';
     let mut single = false;
     let mut double = false;
     // A `$( ... )` body stays ONE word token no matter what it contains:
@@ -237,11 +241,9 @@ fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), 
                 has = true;
             }
             b'\\' => {
-                if b
-                    .get(*i + 1)
-                    .copied()
-                    .is_some_and(unquoted_backslash_consumes)
-                {
+                if windows_drive_word {
+                    *i += 1;
+                } else if b.get(*i + 1).is_some() {
                     *i += 2;
                 } else {
                     *i += 1;
@@ -309,27 +311,6 @@ pub(crate) fn double_quoted_backslash_consumes(next: u8) -> bool {
     matches!(next, b'"' | b'\\' | b'$' | b'`')
 }
 
-pub(crate) fn unquoted_backslash_consumes(next: u8) -> bool {
-    matches!(
-        next,
-        b' ' | b'\t'
-            | b'\r'
-            | b'\n'
-            | b'|'
-            | b'&'
-            | b';'
-            | b'<'
-            | b'>'
-            | b'\''
-            | b'"'
-            | b'\\'
-            | b'$'
-            | b'`'
-            | b'~'
-            | b'*'
-            | b'?'
-            | b'['
-            | b']'
-            | b'#'
-    )
+pub(crate) fn unquoted_backslash_consumes(_next: u8) -> bool {
+    true
 }

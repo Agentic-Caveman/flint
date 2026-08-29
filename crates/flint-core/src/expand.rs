@@ -251,6 +251,10 @@ pub fn expand_word(
     let mut out = String::new();
     let mut i = 0;
     let b = raw.as_bytes();
+    let windows_drive_word = b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b[2] == b'\\';
     let mut quote: Option<u8> = None;
     let mut glob = false;
     let mut split = false;
@@ -283,14 +287,26 @@ pub fn expand_word(
                 out.push(b[i + 1] as char);
                 i += 2;
             }
-            b'\\'
-                if quote.is_none()
-                    && b.get(i + 1)
-                        .copied()
-                        .is_some_and(unquoted_backslash_consumes) =>
-            {
-                out.push(b[i + 1] as char);
-                i += 2;
+            b'\\' if quote == Some(b'"') => {
+                if let Some(next) = b.get(i + 1).copied() {
+                    out.push('\\');
+                    out.push(next as char);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'\\' if quote.is_none() && windows_drive_word => {
+                out.push('\\');
+                i += 1;
+            }
+            b'\\' if quote.is_none() => {
+                if let Some(next) = b.get(i + 1).copied() {
+                    out.push(next as char);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
             b'\\' => {
                 out.push('\\');

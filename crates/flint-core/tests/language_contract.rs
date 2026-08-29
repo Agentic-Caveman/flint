@@ -80,3 +80,28 @@ fn c02_negation_and_redirect_forms_are_accepted() {
     assert_eq!(pipeline.commands[0].redirections.len(), 4);
     assert_eq!(pipeline.commands[0].redirections[2].kind, RedirectionKind::WriteBoth);
 }
+
+#[test]
+fn c03_escaped_shell_tokens_remain_argv_text() {
+    let script = parse(r"echo \| \& \; \( \) \#").unwrap();
+    let command = &script.lists[0].first.commands[0];
+    let words: Vec<&str> = command.words.iter().map(|word| word.raw.as_str()).collect();
+    assert_eq!(words, vec!["echo", r"\|", r"\&", r"\;", r"\(", r"\)", r"\#"]);
+
+    let find = parse(r"find . \( -name '*.rs' \)").unwrap();
+    let words: Vec<&str> = find.lists[0].first.commands[0]
+        .words
+        .iter()
+        .map(|word| word.raw.as_str())
+        .collect();
+    assert_eq!(words, vec!["find", ".", r"\(", "-name", "'*.rs'", r"\)"]);
+
+    let windows = parse(r"echo C:\Program Files\x").unwrap();
+    let words: Vec<&str> = windows.lists[0].first.commands[0]
+        .words
+        .iter()
+        .map(|word| word.raw.as_str())
+        .collect();
+    assert_eq!(words, vec!["echo", r"C:\Program", r"Files\x"]);
+    assert_eq!(parse("echo # comment").unwrap().lists[0].first.commands[0].words.len(), 1);
+}
