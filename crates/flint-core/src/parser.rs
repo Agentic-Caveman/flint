@@ -167,6 +167,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pipeline(&mut self) -> Result<Pipeline, FlintError> {
+        let negated = matches!(
+            self.tokens.get(self.pos).map(|token| &token.kind),
+            Some(TokenKind::Word(word)) if word == "!"
+        );
+        if negated {
+            self.pos += 1;
+        }
         let id = self.id();
         let first = self.parse_command()?;
         let start = first.span.start;
@@ -179,6 +186,7 @@ impl<'a> Parser<'a> {
         let end = commands.last().map(|c| c.span.end).unwrap_or(start);
         Ok(Pipeline {
             id,
+            negated,
             commands,
             span: Span { start, end },
         })
@@ -222,20 +230,38 @@ impl<'a> Parser<'a> {
                     if matches!(
                         op,
                         RedirectToken::DuplicateInput | RedirectToken::DuplicateOutput
-                    ) && target.raw != "-"
-                        && target.raw.parse::<u32>().ok().filter(|n| *n <= 2).is_none()
-                    {
-                        return Err(FlintError::new(
-                            ErrorCode::ParseError,
-                            "descriptor duplication target must be 0, 1, 2, or -",
-                        )
-                        .at(target.span.clone())
-                        .construct("redirection"));
+                    ) {
+                        let fd = fd.unwrap_or(match op {
+                            RedirectToken::DuplicateInput => 0,
+                            RedirectToken::DuplicateOutput => 1,
+                            _ => unreachable!(),
+                        });
+                        let valid = match op {
+                            RedirectToken::DuplicateInput => {
+                                fd == 0 && matches!(target.raw.as_str(), "0" | "-")
+                            }
+                            RedirectToken::DuplicateOutput => {
+                                matches!(fd, 1 | 2)
+                                    && matches!(target.raw.as_str(), "1" | "2" | "-")
+                            }
+                            _ => unreachable!(),
+                        };
+                        if !valid {
+                            return Err(
+                                FlintError::new(
+                                    ErrorCode::UnsupportedConstruct,
+                                    "descriptor duplication outside Flint's 0/1/2 subset",
+                                )
+                                .at(target.span.clone())
+                                .construct("redirection"),
+                            );
+                        }
                     }
                     let kind = match op {
                         RedirectToken::Read => RedirectionKind::Read,
                         RedirectToken::Write => RedirectionKind::Write,
                         RedirectToken::Append => RedirectionKind::Append,
+                        RedirectToken::WriteBoth => RedirectionKind::WriteBoth,
                         RedirectToken::DuplicateInput => RedirectionKind::DuplicateInput,
                         RedirectToken::DuplicateOutput => RedirectionKind::DuplicateOutput,
                     };
@@ -280,15 +306,6 @@ impl<'a> Parser<'a> {
                 )
                 .at(word.span.clone())
                 .construct(name)
-                .with_steer(Steer::new("rewrite_syntax")));
-            }
-            if name == "!" {
-                return Err(FlintError::new(
-                    ErrorCode::UnsupportedConstruct,
-                    "pipeline negation is outside foundation-1",
-                )
-                .at(word.span.clone())
-                .construct("!")
                 .with_steer(Steer::new("rewrite_syntax")));
             }
         }

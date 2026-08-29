@@ -37,6 +37,7 @@ pub enum AndOrOp {
 #[serde(rename_all = "camelCase")]
 pub struct Pipeline {
     pub id: NodeId,
+    pub negated: bool,
     pub commands: Vec<SimpleCommand>,
     pub span: Span,
 }
@@ -72,6 +73,7 @@ pub enum RedirectionKind {
     Read,
     Write,
     Append,
+    WriteBoth,
     DuplicateInput,
     DuplicateOutput,
 }

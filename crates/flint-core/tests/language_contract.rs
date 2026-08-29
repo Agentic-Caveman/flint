@@ -44,7 +44,6 @@ fn foundation_rejects_unsupported_constructs() {
     for script in [
         "if true; then echo x; fi",
         "echo x &",
-        "! echo x",
         // Backticks have no execution path here; the `$(...)` spelling is the
         // supported form of command substitution.
         "echo `pwd`",
@@ -64,4 +63,20 @@ fn foundation_rejects_unsupported_constructs() {
     assert!(check("echo $(printf 'a b' | sort)").is_ok());
     assert!(check("echo $(true && printf ok)").is_ok());
     assert!(check("echo \"pre$(printf mid)post\"").is_ok());
+}
+
+#[test]
+fn c02_negation_and_redirect_forms_are_accepted() {
+    assert!(check("! true").is_ok());
+    assert!(check("true 2>err 2>>append &>both 2>&1").is_ok());
+    assert!(check("printf x 1>&2").is_ok());
+    assert!(check("cat 0<&-").is_ok());
+    assert!(check("echo x 3>&1").is_err());
+    assert!(check("cat 0<&1").is_err());
+
+    let script = check("! true 2>err 2>>append &>both 2>&1").unwrap();
+    let pipeline = &script.lists[0].first;
+    assert!(pipeline.negated);
+    assert_eq!(pipeline.commands[0].redirections.len(), 4);
+    assert_eq!(pipeline.commands[0].redirections[2].kind, RedirectionKind::WriteBoth);
 }

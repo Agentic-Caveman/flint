@@ -1010,7 +1010,11 @@ async fn execute_request(
                 }
             }
             stdout.extend(pipeline_input);
-            last_code = pipeline_code;
+            last_code = if pipeline.negated {
+                if pipeline_code == 0 { 1 } else { 0 }
+            } else {
+                pipeline_code
+            };
         }
     }
     let observed = stdout.len() as u64 + stderr.len() as u64;
@@ -1656,7 +1660,10 @@ fn prepare_redirections(
         let target = expanded.fields[0].clone();
         let fd = redirection.fd.unwrap_or(match redirection.kind { RedirectionKind::Read | RedirectionKind::DuplicateInput => 0, _ => 1 });
         let path = match redirection.kind {
-            RedirectionKind::Read | RedirectionKind::Write | RedirectionKind::Append => Some(filesystem.lexical(cwd, std::path::Path::new(&target))),
+            RedirectionKind::Read
+            | RedirectionKind::Write
+            | RedirectionKind::Append
+            | RedirectionKind::WriteBoth => Some(filesystem.lexical(cwd, std::path::Path::new(&target))),
             _ => None,
         };
         Ok(PreparedRedirection { fd, kind: redirection.kind.clone(), target, path })
@@ -1666,7 +1673,7 @@ fn prepare_redirections(
 fn redirection_authorizations(execution_id: &str, redirections: &[PreparedRedirection]) -> Vec<AuthorizationRequest> {
     redirections.iter().filter_map(|redirection| match (&redirection.kind, &redirection.path) {
         (RedirectionKind::Read, Some(path)) => Some(AuthorizationRequest::FileRead { execution_id: execution_id.to_string(), path: path.clone() }),
-        (RedirectionKind::Write | RedirectionKind::Append, Some(path)) => Some(AuthorizationRequest::FileWrite { execution_id: execution_id.to_string(), path: path.clone() }),
+        (RedirectionKind::Write | RedirectionKind::Append | RedirectionKind::WriteBoth, Some(path)) => Some(AuthorizationRequest::FileWrite { execution_id: execution_id.to_string(), path: path.clone() }),
         _ => None,
     }).collect()
 }
@@ -1682,6 +1689,11 @@ fn apply_input_redirections(input: &[u8], redirections: &[PreparedRedirection], 
             RedirectionKind::Write | RedirectionKind::Append => {
                 let sink = OutputSink::File { path: redirection.path.clone().unwrap(), append: matches!(redirection.kind, RedirectionKind::Append) };
                 match redirection.fd { 1 => routes.stdout = sink, 2 => routes.stderr = sink, _ => return Err(FlintError::new(ErrorCode::UnsupportedConstruct, "only descriptors 0, 1, and 2 are supported")) }
+            }
+            RedirectionKind::WriteBoth => {
+                let sink = OutputSink::File { path: redirection.path.clone().unwrap(), append: false };
+                routes.stdout = sink.clone();
+                routes.stderr = sink;
             }
             RedirectionKind::DuplicateOutput => {
                 let sink = match redirection.target.as_str() { "-" => OutputSink::Closed, "1" => routes.stdout.clone(), "2" => routes.stderr.clone(), _ => return Err(FlintError::new(ErrorCode::ParseError, "invalid output descriptor")) };

@@ -17,6 +17,7 @@ pub enum RedirectToken {
     Read,
     Write,
     Append,
+    WriteBoth,
     DuplicateInput,
     DuplicateOutput,
 }
@@ -77,7 +78,19 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FlintError> {
                 }
             }
             b'&' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                    tokens.push(Token {
+                        kind: TokenKind::Redirect {
+                            fd: None,
+                            op: RedirectToken::WriteBoth,
+                        },
+                        span: Span {
+                            start: i,
+                            end: i + 2,
+                        },
+                    });
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
                     tokens.push(Token {
                         kind: TokenKind::AndAnd,
                         span: Span {
