@@ -47,6 +47,19 @@ async fn c07_arithmetic_context_and_failure_effects() {
     let result = host
         .runtime()
         .execute(request(
+            "X=3; printf '<%s>|<%s>|<%s>\\n' $((X + 1)) $((X * 2)) $((X + 0)); printf '<%s>|<%s>\\n' \"$(X=4; printf '%s' $((X + 1)))\" $((X + 1))",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert_eq!(result.stdout.retained, b"<4>|<6>|<3>\n<5>|<4>\n");
+
+    let result = host
+        .runtime()
+        .execute(request(
             "printf '%s' $((1 / 0)) > marker.txt",
             workspace.path(),
             state.path(),
@@ -59,4 +72,20 @@ async fn c07_arithmetic_context_and_failure_effects() {
         Some(&flint_core::ErrorCode::ArithmeticError)
     );
     assert!(!workspace.path().join("marker.txt").exists());
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "BAD=abc; printf '%s' $((BAD + 1)) > invalid-variable.txt",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(
+        result.runtime_error.as_ref().map(|error| &error.code),
+        Some(&flint_core::ErrorCode::ArithmeticError)
+    );
+    assert!(!workspace.path().join("invalid-variable.txt").exists());
 }

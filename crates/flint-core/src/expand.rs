@@ -521,7 +521,7 @@ fn variable_or_arithmetic(
     let b = raw.as_bytes();
     if raw[start..].starts_with("$((") {
         let (end, after) = arithmetic_span(raw, start)?;
-        let value = Arithmetic::new(&raw[start + 3..end])
+        let value = Arithmetic::new(&raw[start + 3..end], context.variables)
             .eval()
             .map_err(|m| FlintError::new(ErrorCode::ArithmeticError, m))?;
         return Ok((value.to_string(), after - start));
@@ -681,12 +681,14 @@ fn validate_name(name: &str) -> Result<(), FlintError> {
 struct Arithmetic<'a> {
     input: &'a [u8],
     pos: usize,
+    variables: &'a BTreeMap<String, String>,
 }
 impl<'a> Arithmetic<'a> {
-    fn new(input: &'a str) -> Self {
+    fn new(input: &'a str, variables: &'a BTreeMap<String, String>) -> Self {
         Self {
             input: input.as_bytes(),
             pos: 0,
+            variables,
         }
     }
     fn eval(mut self) -> Result<i64, String> {
@@ -762,13 +764,34 @@ impl<'a> Arithmetic<'a> {
         while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
-        if start == self.pos {
-            return Err("expected integer".into());
+        if start != self.pos {
+            return std::str::from_utf8(&self.input[start..self.pos])
+                .unwrap()
+                .parse()
+                .map_err(|_| "arithmetic overflow".into());
         }
-        std::str::from_utf8(&self.input[start..self.pos])
-            .unwrap()
-            .parse()
-            .map_err(|_| "arithmetic overflow".into())
+        if self
+            .input
+            .get(self.pos)
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        {
+            let start = self.pos;
+            self.pos += 1;
+            while self
+                .input
+                .get(self.pos)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            {
+                self.pos += 1;
+            }
+            let name = std::str::from_utf8(&self.input[start..self.pos]).unwrap();
+            return self
+                .variables
+                .get(name)
+                .and_then(|value| value.parse::<i64>().ok())
+                .ok_or_else(|| format!("unsupported arithmetic expression: {name}"));
+        }
+        Err("expected integer".into())
     }
     fn take(&mut self, c: u8) -> bool {
         if self.pos < self.input.len() && self.input[self.pos] == c {

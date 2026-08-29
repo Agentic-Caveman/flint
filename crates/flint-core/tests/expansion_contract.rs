@@ -858,9 +858,65 @@ fn c07_arithmetic_contract_is_checked_i64() {
         ErrorCode::ArithmeticError | ErrorCode::InvalidExpansion
     ));
 
-    vars.insert(String::from("X"), String::from("3"));
+    let mut variable_vars = BTreeMap::from([
+        (String::from("X"), String::from("3")),
+        (String::from("Y"), String::from("2")),
+        (String::from("NEGATIVE"), String::from("-4")),
+        (String::from("LEADING_ZERO"), String::from("08")),
+        (String::from("MAX"), String::from("9223372036854775807")),
+        (String::from("EXPRESSION"), String::from("1 + 2")),
+        (String::from("WHITESPACE"), String::from(" 3 ")),
+        (String::from("BAD"), String::from("abc")),
+        (String::from("EMPTY"), String::new()),
+    ]);
     assert_eq!(
-        expand("$((X + 1))", &mut vars).unwrap_err().code,
-        ErrorCode::ArithmeticError
+        expand("$((X + 1))", &mut variable_vars)
+            .unwrap()
+            .fields,
+        vec!["4"]
     );
+    assert_eq!(
+        expand("$((X * 2))", &mut variable_vars)
+            .unwrap()
+            .fields,
+        vec!["6"]
+    );
+    assert_eq!(
+        expand("$((X + Y))", &mut variable_vars)
+            .unwrap()
+            .fields,
+        vec!["5"]
+    );
+    assert_eq!(
+        expand("$((NEGATIVE + 1))", &mut variable_vars)
+            .unwrap()
+            .fields,
+        vec!["-3"]
+    );
+    assert_eq!(
+        expand("$((LEADING_ZERO + 1))", &mut variable_vars)
+            .unwrap()
+            .fields,
+        vec!["9"]
+    );
+    for name in ["EXPRESSION", "WHITESPACE", "BAD", "EMPTY", "MISSING"] {
+        let raw = format!("$(({name} + 1))");
+        let error = expand(&raw, &mut variable_vars).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ArithmeticError, "raw={raw}");
+        assert_eq!(
+            error.message,
+            format!("unsupported arithmetic expression: {name}"),
+            "raw={raw}"
+        );
+    }
+    let overflow = expand("$((MAX + 1))", &mut variable_vars).unwrap_err();
+    assert_eq!(overflow.code, ErrorCode::ArithmeticError);
+    assert_eq!(overflow.message, "arithmetic overflow");
+    for raw in ["$(( $X + 1 ))", "$(( ${X} + 1 ))"] {
+        assert_eq!(
+            expand(raw, &mut variable_vars).unwrap_err().code,
+            ErrorCode::ArithmeticError,
+            "raw={raw}"
+        );
+    }
 }
