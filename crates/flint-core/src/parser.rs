@@ -340,6 +340,38 @@ mod tests {
         assert_eq!(script.lists[0].first.commands[0].words.len(), 2);
     }
     #[test]
+    fn comments_and_empty_scripts_follow_flint_contract() {
+        for source in ["", "   ", "\t\r\n", "# comment", "  # comment\n"] {
+            let script = parse(source)
+                .unwrap_or_else(|error| panic!("{source:?} must be a no-op: {}", error.message));
+            assert!(script.lists.is_empty(), "{source:?} must execute no commands");
+        }
+        let cases = [
+            ("echo foo#bar", vec!["echo", "foo#bar"]),
+            ("echo foo #bar", vec!["echo", "foo"]),
+            ("echo '#x'", vec!["echo", "'#x'"]),
+            ("echo \"#x\"", vec!["echo", "\"#x\""]),
+            (r"echo \#x", vec!["echo", r"\#x"]),
+            ("# leading\necho x", vec!["echo", "x"]),
+            ("echo x; # trailing", vec!["echo", "x"]),
+            ("echo x;# adjacent", vec!["echo", "x"]),
+        ];
+        for (source, expected) in cases {
+            let script = parse(source)
+                .unwrap_or_else(|error| panic!("{source:?} must parse: {}", error.message));
+            let first = &script.lists[0].first.commands[0];
+            let actual = first.words.iter().map(|word| word.raw.as_str()).collect::<Vec<_>>();
+            assert_eq!(actual, expected, "source={source:?}");
+        }
+        for source in [
+            "true &&# adjacent\n",
+            "false ||# adjacent\n",
+            "echo x |# adjacent\n",
+        ] {
+            assert!(parse(source).is_err(), "{source:?} must remain incomplete after its comment");
+        }
+    }
+    #[test]
     fn rejects_unclosed_quote() {
         assert!(parse("echo 'x").is_err());
     }

@@ -58,6 +58,83 @@ async fn local_host_executes_builtin_pipeline_and_short_circuit() {
 }
 
 #[tokio::test]
+async fn comments_and_empty_scripts_preserve_execution_contract() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    for script in ["", "   ", "# comment", "  # comment\n"] {
+        let result = host
+            .runtime()
+            .execute(request(script, workspace.path().into(), state.path().into()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "script={script:?}");
+        assert_eq!(result.shell_exit_code, Some(0), "script={script:?}");
+        assert!(result.stdout.retained.is_empty(), "script={script:?}");
+        assert!(result.stderr.retained.is_empty(), "script={script:?}");
+        assert!(result.evidence.is_empty(), "script={script:?}");
+    }
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "echo foo#bar # trailing",
+            workspace.path().into(),
+            state.path().into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert_eq!(result.stdout.retained, b"foo#bar\n");
+    assert!(result.stderr.retained.is_empty());
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "false # trailing",
+            workspace.path().into(),
+            state.path().into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.shell_exit_code, Some(1));
+    assert!(result.stdout.retained.is_empty());
+    assert!(result.stderr.retained.is_empty());
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "printf ok > marker.txt # trailing",
+            workspace.path().into(),
+            state.path().into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert_eq!(std::fs::read(workspace.path().join("marker.txt")).unwrap(), b"ok");
+
+    assert!(host
+        .runtime()
+        .execute(request(
+            "true &&# adjacent\n",
+            workspace.path().into(),
+            state.path().into(),
+        ))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn cancellation_is_structured_and_idempotent() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();

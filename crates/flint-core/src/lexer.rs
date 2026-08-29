@@ -44,7 +44,13 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FlintError> {
                 });
                 i += 1;
             }
-            b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\r' | b'\n' | b';') => {
+            b'#'
+                if i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>'
+                    ) =>
+            {
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
