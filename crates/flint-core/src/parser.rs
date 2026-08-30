@@ -290,6 +290,7 @@ impl<'a> Parser<'a> {
                     | "else"
                     | "fi"
                     | "for"
+                    | "select"
                     | "while"
                     | "until"
                     | "case"
@@ -300,12 +301,22 @@ impl<'a> Parser<'a> {
                     | "{"
                     | "}"
             ) {
+                let construct = match name {
+                    "if" | "elif" | "else" | "fi" => "if/elif control flow",
+                    "for" | "select" => "for/select control flow",
+                    "while" | "until" | "do" | "done" => "while/until control flow",
+                    "case" | "esac" => "case control flow",
+                    "function" => "shell functions",
+                    _ => name,
+                };
                 return Err(FlintError::new(
                     ErrorCode::UnsupportedConstruct,
-                    format!("{name} is outside foundation-1"),
+                    format!(
+                        "Flint does not support {construct}; rewrite using the supported batch-shell subset"
+                    ),
                 )
                 .at(word.span.clone())
-                .construct(name)
+                .construct(construct)
                 .with_steer(Steer::new("rewrite_syntax")));
             }
         }

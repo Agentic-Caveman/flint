@@ -11,7 +11,7 @@ pub mod parser;
 pub mod steer;
 
 pub use ast::*;
-pub use error::{ErrorCode, FlintError};
+pub use error::{ErrorCode, FlintError, IoFailure};
 pub use expand::{
     command_substitutions, expand_word, ExpansionStatus, ExpandedWord, ExpansionContext,
     SubstitutionResult,

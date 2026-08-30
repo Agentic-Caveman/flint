@@ -3325,11 +3325,14 @@ pub struct ExecutionResult {
 pub struct FlintError {
     pub code: FlintErrorCode,
     pub message: String,
+    pub io_failure: Option<IoFailure>,
     pub span: Option<Span>,
     pub construct: Option<String>,
     pub steer: Option<Steer>,
     pub cleanup_complete: Option<bool>,
 }
+
+pub enum IoFailure { NotFound, PermissionDenied, NotADirectory, Other }
 
 pub struct Steer {
     pub kind: String,
@@ -3364,6 +3367,7 @@ capability_required
 capability_unknown
 capability_drift
 capability_spawn_failed
+execution_failed
 network_denied
 secret_egress_denied
 network_limit_exceeded

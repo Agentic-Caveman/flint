@@ -20,6 +20,7 @@ pub enum ErrorCode {
     CapabilityUnknown,
     CapabilityDrift,
     CapabilitySpawnFailed,
+    ExecutionFailed,
     NetworkDenied,
     SecretEgressDenied,
     NetworkLimitExceeded,
@@ -31,11 +32,36 @@ pub enum ErrorCode {
     InternalError,
 }
 
+/// The filesystem reason carried with an operational I/O failure. Authorization
+/// and confinement refusals remain `IoDenied`/`PolicyDenied` and have no reason
+/// here, so command flags such as `rm -f` cannot suppress a refusal.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum IoFailure {
+    NotFound,
+    PermissionDenied,
+    NotADirectory,
+    Other,
+}
+
+impl From<std::io::ErrorKind> for IoFailure {
+    fn from(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::NotFound => Self::NotFound,
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            std::io::ErrorKind::NotADirectory => Self::NotADirectory,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FlintError {
     pub code: ErrorCode,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_failure: Option<IoFailure>,
     pub span: Option<Span>,
     pub construct: Option<String>,
     pub steer: Option<Steer>,
@@ -47,6 +73,7 @@ impl FlintError {
         Self {
             code,
             message: message.into(),
+            io_failure: None,
             span: None,
             construct: None,
             steer: None,
@@ -55,6 +82,10 @@ impl FlintError {
     }
     pub fn at(mut self, span: Span) -> Self {
         self.span = Some(span);
+        self
+    }
+    pub fn with_io_failure(mut self, failure: IoFailure) -> Self {
+        self.io_failure = Some(failure);
         self
     }
     pub fn construct(mut self, name: impl Into<String>) -> Self {
@@ -90,6 +121,7 @@ impl fmt::Display for ErrorCode {
             Self::CapabilityUnknown => "capability_unknown",
             Self::CapabilityDrift => "capability_drift",
             Self::CapabilitySpawnFailed => "capability_spawn_failed",
+            Self::ExecutionFailed => "execution_failed",
             Self::NetworkDenied => "network_denied",
             Self::SecretEgressDenied => "secret_egress_denied",
             Self::NetworkLimitExceeded => "network_limit_exceeded",

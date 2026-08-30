@@ -423,6 +423,7 @@ async fn execute_request(
                     current: last_code,
                     last_substitution: None,
                 };
+                let mut substitution_stderr = Vec::new();
                 let mut words: Vec<String> = Vec::new();
                 for word in &command.words {
                     // `$(...)` bodies execute through the SAME authorization,
@@ -447,7 +448,7 @@ async fn execute_request(
                             // A substitution's stderr belongs to the outer
                             // command's stderr, exactly as bash forwards it.
                             for output in &outputs {
-                                stderr.extend_from_slice(&output.stderr);
+                                substitution_stderr.extend_from_slice(&output.stderr);
                             }
                             outputs
                         }
@@ -982,6 +983,11 @@ async fn execute_request(
                     (result, "builtin")
                 };
                 let mut result = result;
+                if !substitution_stderr.is_empty() {
+                    let mut combined = substitution_stderr;
+                    combined.extend(result.stderr);
+                    result.stderr = combined;
+                }
                 let (routed_stdout, routed_stderr, redirected_paths) = route_outputs(result.stdout, result.stderr, routes, &filesystem, &pipeline_cwd)?;
                 result.stdout = routed_stdout; result.stderr = routed_stderr; result.mutations.extend(redirected_paths);
                 record_evidence(

@@ -1,4 +1,4 @@
-use flint_core::{ErrorCode, FlintError, Steer};
+use flint_core::{ErrorCode, FlintError, IoFailure, Steer};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -65,7 +65,7 @@ impl FileSystem {
     pub fn resolve_existing(&self, cwd: &Path, path: &Path) -> Result<PathBuf, FlintError> {
         if is_null(path) { return Ok(PathBuf::from("NUL")); }
         let candidate = absolute(cwd, path);
-        let canonical = fs::canonicalize(&candidate).map_err(io_error)?;
+        let canonical = fs::canonicalize(&candidate).map_err(|error| io_error_for_path(&candidate, error))?;
         self.ensure_within(&canonical)?;
         Ok(canonical)
     }
@@ -80,11 +80,11 @@ impl FileSystem {
             return Ok(self.root.clone());
         }
         let parent = candidate.parent().ok_or_else(|| denied(&candidate))?;
-        let canonical_parent = fs::canonicalize(parent).map_err(io_error)?;
+        let canonical_parent = fs::canonicalize(parent).map_err(|error| io_error_for_path(parent, error))?;
         self.ensure_within(&canonical_parent)?;
         let name = candidate.file_name().expect("checked above");
         let target = canonical_parent.join(name);
-        fs::symlink_metadata(&target).map_err(io_error)?;
+        fs::symlink_metadata(&target).map_err(|error| io_error_for_path(&target, error))?;
         Ok(target)
     }
 
@@ -153,7 +153,11 @@ impl FileSystem {
     pub fn remove(&self, cwd: &Path, path: &Path, recursive: bool, force: bool) -> Result<PathBuf, FlintError> {
         let target = match self.resolve_entry(cwd, path) {
             Ok(target) => target,
-            Err(error) if force && matches!(error.code, ErrorCode::IoDenied) => return Ok(absolute(cwd, path)),
+            Err(error)
+                if force && error.io_failure == Some(IoFailure::NotFound) =>
+            {
+                return Ok(absolute(cwd, path));
+            }
             Err(error) => return Err(error),
         };
         if target == self.root { return Err(denied(&target)); }
@@ -329,7 +333,35 @@ fn denied(path: &Path) -> FlintError {
 }
 
 fn io_error(error: std::io::Error) -> FlintError {
-    FlintError::new(ErrorCode::IoDenied, error.to_string())
+    let failure = IoFailure::from(error.kind());
+    FlintError::new(ErrorCode::ExecutionFailed, error.to_string()).with_io_failure(failure)
+}
+
+fn io_error_for_path(path: &Path, error: std::io::Error) -> FlintError {
+    let failure = if error.kind() == std::io::ErrorKind::NotFound
+        && path
+            .parent()
+            .is_some_and(has_non_directory_ancestor)
+    {
+        IoFailure::NotADirectory
+    } else {
+        IoFailure::from(error.kind())
+    };
+    FlintError::new(ErrorCode::ExecutionFailed, error.to_string()).with_io_failure(failure)
+}
+
+fn has_non_directory_ancestor(path: &Path) -> bool {
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        match fs::metadata(candidate) {
+            Ok(metadata) => return !metadata.is_dir(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                current = candidate.parent();
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 enum GlobToken {
