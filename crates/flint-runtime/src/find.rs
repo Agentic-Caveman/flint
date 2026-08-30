@@ -19,7 +19,7 @@ use flint_core::{ErrorCode, FlintError};
 use std::path::Path;
 use std::time::SystemTime;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FindExpr {
     True,
     And(Box<FindExpr>, Box<FindExpr>),
@@ -30,7 +30,7 @@ pub enum FindExpr {
     Print,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FindPredicate {
     Name { pattern: String, insensitive: bool },
     Path { pattern: String, insensitive: bool },
@@ -40,7 +40,7 @@ pub enum FindPredicate {
     Size(std::cmp::Ordering, u64),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedFind {
     pub starts: Vec<String>,
     pub expr: FindExpr,

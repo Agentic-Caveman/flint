@@ -902,6 +902,18 @@ async fn execute_request(
                     } else {
                         None
                     };
+                    let archive_plan = match parse_archive_plan(&name, &args) {
+                        Ok(plan) => plan,
+                        Err(error) => {
+                            return Ok(failed_result_with_evidence(
+                                id,
+                                ExecutionOutcome::Failed,
+                                error,
+                                &request.limits,
+                                evidence,
+                            ));
+                        }
+                    };
                     let mut effects = match interpret_builtin_effects(&name, &args) {
                         Ok(effects) => effects,
                         Err(error) => {
@@ -914,14 +926,8 @@ async fn execute_request(
                             ));
                         }
                     };
-                    if let Err(error) = augment_archive_effects(&name, &args, &mut effects) {
-                        return Ok(failed_result_with_evidence(
-                            id,
-                            ExecutionOutcome::Failed,
-                            error,
-                            &request.limits,
-                            evidence,
-                        ));
+                    if let Some(plan) = &archive_plan {
+                        plan.add_effects(&mut effects);
                     }
                     if let Some(plan) = &fetch_plan {
                         if let Some(path) = &plan.output_path {
@@ -987,8 +993,8 @@ async fn execute_request(
                             }
                             Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied | ErrorCode::NetworkDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence).into()),
                         }
-                    } else if matches!(name.as_str(), "tar" | "zip" | "unzip") {
-                        match run_archive_builtin(&name, &args, &pipeline_cwd, &request.limits, &filesystem, &effects) {
+                    } else if let Some(plan) = archive_plan.as_ref() {
+                        match run_archive_builtin(plan, &pipeline_cwd, &request.limits, &filesystem) {
                             Ok(result) => result,
                             Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence).into()),
                         }
@@ -1467,56 +1473,146 @@ fn host_error(error: HostError) -> FlintError {
     )
 }
 
-/// Add targets for the broker-dispatched archive builtins to the same
-/// side-effect-free interpretation used by ordinary builtins. Archive bodies
-/// still run through their existing transaction/bounds code; this function
-/// only decides which argv operands are permission-relevant.
-fn augment_archive_effects(
-    name: &str,
-    args: &[String],
-    effects: &mut BuiltinEffects,
-) -> Result<(), FlintError> {
+/// One validated archive interpretation. The parser is side-effect-free; the
+/// executor receives only this plan, so it cannot switch command family, mode,
+/// archive path, or member operands after authorization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArchivePlan {
+    ZipCreate {
+        archive: String,
+        sources: Vec<String>,
+    },
+    Unzip {
+        source: String,
+        destination: String,
+    },
+    TarCreate {
+        archive: String,
+        sources: Vec<String>,
+        gzip: bool,
+    },
+    TarExtract {
+        source: String,
+        destination: String,
+        gzip: bool,
+    },
+}
+
+impl ArchivePlan {
+    fn add_effects(&self, effects: &mut BuiltinEffects) {
+        match self {
+            Self::ZipCreate { archive, sources } => {
+                effects.writes.push(archive.clone());
+                effects.reads.extend(sources.iter().cloned());
+            }
+            Self::Unzip {
+                source,
+                destination,
+            } => {
+                effects.reads.push(source.clone());
+                effects.writes.push(destination.clone());
+                effects.archive_expand = Some((source.clone(), destination.clone()));
+            }
+            Self::TarCreate {
+                archive, sources, ..
+            } => {
+                effects.writes.push(archive.clone());
+                effects.reads.extend(sources.iter().cloned());
+            }
+            Self::TarExtract {
+                source,
+                destination,
+                ..
+            } => {
+                effects.reads.push(source.clone());
+                effects.writes.push(destination.clone());
+                effects.archive_expand = Some((source.clone(), destination.clone()));
+            }
+        }
+    }
+}
+
+fn parse_archive_plan(name: &str, args: &[String]) -> Result<Option<ArchivePlan>, FlintError> {
     match name {
-        "zip" if args.len() >= 2
-            && !args[0].starts_with('-')
-            && args[1..].iter().all(|value| !value.starts_with('-')) =>
-        {
-            effects.writes.push(args[0].clone());
-            effects.reads.extend(args[1..].iter().cloned());
+        "zip" => {
+            if args.len() < 2 {
+                return Err(FlintError::new(
+                    ErrorCode::ParseError,
+                    "zip requires an archive and paths",
+                ));
+            }
+            if args[0].starts_with('-') {
+                return Err(FlintError::new(
+                    ErrorCode::UnsupportedOption,
+                    format!("unsupported option: {}", args[0]),
+                ));
+            }
+            if let Some(option) = args[1..].iter().find(|value| value.starts_with('-')) {
+                return Err(FlintError::new(
+                    ErrorCode::UnsupportedOption,
+                    format!("unsupported option: {option}"),
+                ));
+            }
+            Ok(Some(ArchivePlan::ZipCreate {
+                archive: args[0].clone(),
+                sources: args[1..].to_vec(),
+            }))
         }
         "unzip" => {
             let (source, destination) = parse_unzip_args(args)?;
-            effects.reads.push(source.to_string());
-            effects.writes.push(destination.to_string());
-            effects.archive_expand = Some((source.to_string(), destination.to_string()));
+            Ok(Some(ArchivePlan::Unzip {
+                source: source.to_string(),
+                destination: destination.to_string(),
+            }))
         }
-        "tar" => match args.first().map(String::as_str) {
-            Some("-cf" | "-czf") if args.len() >= 3 => {
-                effects.writes.push(args[1].clone());
-                effects.reads.extend(args[2..].iter().cloned());
+        "tar" => {
+            if args.len() < 2 {
+                return Err(FlintError::new(
+                    ErrorCode::ParseError,
+                    "tar requires a mode and archive",
+                ));
             }
-            Some("-xf" | "-xzf") if args.len() >= 2 => {
-                let destination = match args.get(2).map(String::as_str) {
-                    None => ".",
-                    Some("-C") => args
-                        .get(3)
-                        .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "tar -C requires a directory"))?,
-                    Some(option) => {
+            match args[0].as_str() {
+                "-cf" | "-czf" => {
+                    if args.len() < 3 {
                         return Err(FlintError::new(
-                            ErrorCode::UnsupportedOption,
-                            format!("unsupported option: {option}"),
+                            ErrorCode::ParseError,
+                            "tar creation requires paths",
                         ));
                     }
-                };
-                effects.reads.push(args[1].clone());
-                effects.writes.push(destination.to_string());
-                effects.archive_expand = Some((args[1].clone(), destination.to_string()));
+                    Ok(Some(ArchivePlan::TarCreate {
+                        archive: args[1].clone(),
+                        sources: args[2..].to_vec(),
+                        gzip: args[0] == "-czf",
+                    }))
+                }
+                "-xf" | "-xzf" => {
+                    let destination = match args.get(2).map(String::as_str) {
+                        None => ".",
+                        Some("-C") => args.get(3).ok_or_else(|| {
+                            FlintError::new(ErrorCode::ParseError, "tar -C requires a directory")
+                        })?,
+                        Some(option) => {
+                            return Err(FlintError::new(
+                                ErrorCode::UnsupportedOption,
+                                format!("unsupported option: {option}"),
+                            ));
+                        }
+                    };
+                    Ok(Some(ArchivePlan::TarExtract {
+                        source: args[1].clone(),
+                        destination: destination.to_string(),
+                        gzip: args[0] == "-xzf",
+                    }))
+                }
+                option => Err(FlintError::new(
+                    ErrorCode::UnsupportedOption,
+                    format!("unsupported option: {option}"),
+                )),
             }
-            _ => {}
-        },
-        _ => {}
+        }
+        _ => Ok(None),
     }
-    Ok(())
 }
 
 fn builtin_authorizations(
@@ -1670,30 +1766,31 @@ fn parse_unzip_args(args: &[String]) -> Result<(&str, &str), FlintError> {
     Ok((source.as_str(), destination))
 }
 
-fn run_archive_builtin(name: &str, args: &[String], cwd: &std::path::Path, limits: &ExecutionLimits, filesystem: &crate::filesystem::FileSystem, effects: &BuiltinEffects) -> Result<BuiltinOutput, FlintError> {
+fn run_archive_builtin(
+    plan: &ArchivePlan,
+    cwd: &std::path::Path,
+    limits: &ExecutionLimits,
+    filesystem: &crate::filesystem::FileSystem,
+) -> Result<BuiltinOutput, FlintError> {
     let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: cwd.to_path_buf(), mutations: Vec::new() };
-    match name {
-        "zip" => {
-            if args.len() < 2 { return Err(FlintError::new(ErrorCode::ParseError, "zip requires an archive and paths")); }
-            if args[0].starts_with('-') { return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {}", args[0]))); }
-            if let Some(option) = args[1..].iter().find(|value| value.starts_with('-')) { return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {option}"))); }
-            let bytes = crate::archive::create_zip(filesystem, cwd, &effects.reads)?;
-            result.mutations.push(filesystem.write(cwd, std::path::Path::new(&effects.writes[0]), &bytes, false)?);
+    match plan {
+        ArchivePlan::ZipCreate { archive, sources } => {
+            let bytes = crate::archive::create_zip(filesystem, cwd, sources)?;
+            result.mutations.push(filesystem.write(cwd, std::path::Path::new(archive), &bytes, false)?);
         }
-        "unzip" => {
-            let (_source, _destination) = parse_unzip_args(args)?;
-            let entries = crate::archive::extract_zip(&filesystem.read(cwd, std::path::Path::new(&effects.reads[0]))?, limits.archive_entries, limits.archive_expanded_bytes)?;
-            result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(&effects.writes[0]), &entries)?;
+        ArchivePlan::Unzip { source, destination } => {
+            let entries = crate::archive::extract_zip(&filesystem.read(cwd, std::path::Path::new(source))?, limits.archive_entries, limits.archive_expanded_bytes)?;
+            result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?;
         }
-        "tar" => {
-            if args.len() < 2 { return Err(FlintError::new(ErrorCode::ParseError, "tar requires a mode and archive")); }
-            match args[0].as_str() {
-                "-cf" | "-czf" => { if args.len() < 3 { return Err(FlintError::new(ErrorCode::ParseError, "tar creation requires paths")); } let bytes = crate::archive::create_tar(filesystem, cwd, &effects.reads, args[0] == "-czf")?; result.mutations.push(filesystem.write(cwd, std::path::Path::new(&effects.writes[0]), &bytes, false)?); }
-                "-xf" | "-xzf" => { let _destination = match args.get(2).map(String::as_str) { None => ".", Some("-C") => args.get(3).ok_or_else(|| FlintError::new(ErrorCode::ParseError, "tar -C requires a directory"))?, Some(option) => return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {option}"))) }; let bytes = filesystem.read(cwd, std::path::Path::new(&effects.reads[0]))?; let entries = crate::archive::extract_tar(&bytes, args[0] == "-xzf", limits.archive_entries, limits.archive_expanded_bytes)?; result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(&effects.writes[0]), &entries)?; }
-                option => return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {option}"))),
-            }
+        ArchivePlan::TarCreate { archive, sources, gzip } => {
+            let bytes = crate::archive::create_tar(filesystem, cwd, sources, *gzip)?;
+            result.mutations.push(filesystem.write(cwd, std::path::Path::new(archive), &bytes, false)?);
         }
-        _ => unreachable!(),
+        ArchivePlan::TarExtract { source, destination, gzip } => {
+            let bytes = filesystem.read(cwd, std::path::Path::new(source))?;
+            let entries = crate::archive::extract_tar(&bytes, *gzip, limits.archive_entries, limits.archive_expanded_bytes)?;
+            result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?;
+        }
     }
     Ok(result)
 }
@@ -1974,5 +2071,54 @@ impl PolicyEngine for () {
         _request: crate::host::AuthorizationRequest,
     ) -> Result<crate::host::PolicyDecision, crate::host::HostError> {
         Ok(crate::host::PolicyDecision::Allow)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_archive_plan, run_archive_builtin, BuiltinEffects, ExecutionLimits};
+    use crate::filesystem::FileSystem;
+
+    #[test]
+    fn c10_archive_execution_consumes_the_authorized_interpretation() {
+        let workspace = tempfile::tempdir().unwrap();
+        let filesystem = FileSystem::new(workspace.path()).unwrap();
+        filesystem
+            .write(
+                workspace.path(),
+                std::path::Path::new("allowed.txt"),
+                b"allowed\n",
+                false,
+            )
+            .unwrap();
+        filesystem
+            .write(
+                workspace.path(),
+                std::path::Path::new("denied.txt"),
+                b"denied\n",
+                false,
+            )
+            .unwrap();
+        let mut authorized = vec!["bundle.zip".into(), "allowed.txt".into()];
+        let plan = parse_archive_plan("zip", &authorized).unwrap().unwrap();
+        let mut effects = BuiltinEffects::default();
+        plan.add_effects(&mut effects);
+
+        authorized[0] = "other.tar".into();
+        authorized[1] = "denied.txt".into();
+        assert_eq!(authorized, vec!["other.tar", "denied.txt"]);
+        let result = run_archive_builtin(
+            &plan,
+            workspace.path(),
+            &ExecutionLimits::default(),
+            &filesystem,
+        )
+        .unwrap();
+
+        assert!(!result.mutations.is_empty());
+        assert!(workspace.path().join("bundle.zip").exists());
+        assert!(!workspace.path().join("other.tar").exists());
+        let bytes = std::fs::read(workspace.path().join("bundle.zip")).unwrap();
+        assert!(bytes.starts_with(b"PK"), "the authorized zip mode must remain in force");
     }
 }
