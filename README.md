@@ -70,14 +70,18 @@ instead of changing behavior with the installed shell, profile, aliases, or `PAT
 
 ## What currently works?
 
-The foundation includes deterministic parsing and expansion; pipelines, redirections,
-globs, `&&` / `||`, and the documented builtin set; brokered filesystem mutations;
+The foundation includes deterministic parsing and expansion, including `$()` command
+substitution; pipelines, redirections, globs, `&&` / `||`, and the documented builtin
+set; brokered filesystem mutations;
 loopback-governed HTTP fetch; validated ZIP, TAR, and gzip-TAR operations; explicit
 external capabilities; cross-platform process-tree cancellation; JSON results; and
 `flint check`, `flint run`, and `flint version`.
 
-Later language profiles, installers, signed release artifacts, stable packaging, secrets,
-approval suspension, JSON-RPC/MCP adapters, and Symbol Intelligence are not implemented.
+The full `agent-shell-1` profile is not implemented: active backtick compatibility,
+control flow, named sessions, and the other later language features remain outside the
+current foundation. Installers, signed release artifacts, stable packaging, secrets,
+approval suspension, JSON-RPC/MCP adapters, and Symbol Intelligence are also not
+implemented.
 
 ## Can I install or try it?
 
