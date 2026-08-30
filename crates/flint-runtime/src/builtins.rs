@@ -132,6 +132,244 @@ fn output_with_stderr(stderr: Vec<u8>, code: i32, cwd: &Path) -> BuiltinOutput {
     }
 }
 
+/// Permission-relevant targets derived from one side-effect-free argv
+/// interpretation.
+///
+/// The runtime must not let the authorization layer and the builtin each
+/// decide what an argv means. In particular, a generic "non-option operand"
+/// heuristic is not equivalent to a builtin parser: `ls -- -name` and the
+/// first operand of `head a b` are both targets that such a heuristic can miss.
+/// This value is computed before the builtin runs, then the same value is fed
+/// to authorization and execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BuiltinEffects {
+    pub(crate) reads: Vec<String>,
+    pub(crate) writes: Vec<String>,
+    pub(crate) deletes: Vec<String>,
+    pub(crate) archive_expand: Option<(String, String)>,
+}
+
+/// Interpret the target-bearing part of a builtin argv without reading files,
+/// running commands, or mutating state.
+///
+/// The returned targets are the targets the corresponding builtin actually
+/// consumes. A builtin that accepts more operands syntactically but only uses
+/// the first one (`head`, `tail`, `wc`, and `sort`) contributes only that first
+/// target. Invalid option/shape errors are returned so the caller can fail
+/// before authorization or execution.
+pub(crate) fn interpret_builtin_effects(
+    name: &str,
+    args: &[String],
+) -> Result<BuiltinEffects, FlintError> {
+    let mut effects = BuiltinEffects::default();
+    match name {
+        "cd" => {
+            if args.iter().any(|arg| arg.starts_with('-')) {
+                return Err(unsupported_option(args.iter().find(|arg| arg.starts_with('-')).unwrap()));
+            }
+            if args.len() > 1 {
+                return Err(FlintError::new(ErrorCode::ParseError, "cd accepts one path"));
+            }
+            effects
+                .reads
+                .push(args.first().cloned().unwrap_or_else(|| ".".into()));
+        }
+        "cat" => {
+            if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
+                return Err(unsupported_option(option));
+            }
+            effects.reads.extend(args.iter().cloned());
+        }
+        "head" | "tail" => {
+            let paths = parse_head_tail_paths(args)?;
+            if let Some(path) = paths.first() {
+                effects.reads.push(path.clone());
+            }
+        }
+        "wc" => {
+            let paths = parse_wc_paths(args)?;
+            if let Some(path) = paths.first() {
+                effects.reads.push(path.clone());
+            }
+        }
+        "diff" => {
+            if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
+                return Err(unsupported_option(option));
+            }
+            if args.len() == 2 {
+                effects.reads.extend(args.iter().cloned());
+            }
+        }
+        "du" => {
+            if args.len() == 2 && args[0] == "-sh" {
+                effects.reads.push(args[1].clone());
+            } else if let Some(option) = args
+                .iter()
+                .find(|arg| arg.starts_with('-') && arg.as_str() != "-sh")
+            {
+                return Err(unsupported_option(option));
+            }
+        }
+        "sort" => {
+            let paths = parse_sort_paths(args)?;
+            if let Some(path) = paths.first() {
+                effects.reads.push(path.clone());
+            }
+        }
+        "grep" => {
+            effects.reads = parse_grep_paths(args)?;
+        }
+        "sha256sum" => {
+            if let Some(option) = args.first().filter(|arg| arg.starts_with('-')) {
+                return Err(unsupported_option(option));
+            }
+            if args.len() > 1 {
+                return Err(FlintError::new(
+                    ErrorCode::ParseError,
+                    "sha256sum accepts one file or stdin",
+                ));
+            }
+            if let Some(path) = args.first() {
+                effects.reads.push(path.clone());
+            }
+        }
+        "ls" => {
+            let (_, paths) = parse_ls_args(args)?;
+            effects.reads = if paths.is_empty() {
+                vec![".".into()]
+            } else {
+                paths
+            };
+        }
+        "mkdir" => {
+            for arg in args {
+                if arg != "-p" && arg.starts_with('-') {
+                    return Err(unsupported_option(arg));
+                }
+                if arg != "-p" {
+                    effects.writes.push(arg.clone());
+                }
+            }
+        }
+        "touch" => {
+            if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
+                return Err(unsupported_option(option));
+            }
+            effects.writes.extend(args.iter().cloned());
+        }
+        "rm" => {
+            for arg in args {
+                match arg.as_str() {
+                    "-f" | "-r" | "-rf" | "-fr" => {}
+                    value if value.starts_with('-') => return Err(unsupported_option(value)),
+                    value => effects.deletes.push(value.to_string()),
+                }
+            }
+        }
+        "cp" => {
+            let mut paths = Vec::new();
+            for arg in args {
+                if arg == "-r" {
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return Err(unsupported_option(arg));
+                }
+                paths.push(arg.clone());
+            }
+            if paths.len() == 2 {
+                effects.reads.push(paths[0].clone());
+                effects.writes.push(paths[1].clone());
+            }
+        }
+        "mv" => {
+            if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
+                return Err(unsupported_option(option));
+            }
+            if args.len() == 2 {
+                effects.reads.push(args[0].clone());
+                effects.deletes.push(args[0].clone());
+                effects.writes.push(args[1].clone());
+            }
+        }
+        "find" => {
+            effects.reads = crate::find::parse_find(args)?.starts;
+        }
+        "test" => {
+            if args.first().is_some_and(|arg| {
+                arg.starts_with('-') && !matches!(arg.as_str(), "-e" | "-f" | "-d" | "-s")
+            }) {
+                return Err(unsupported_option(args.first().unwrap()));
+            }
+            if args.len() == 2 && matches!(args[0].as_str(), "-e" | "-f" | "-d" | "-s") {
+                effects.reads.push(args[1].clone());
+            }
+        }
+        // These commands either consume stdin, have no filesystem target, or
+        // are broker-dispatched by the runtime with their own plan.
+        _ => {}
+    }
+    Ok(effects)
+}
+
+fn parse_head_tail_paths(args: &[String]) -> Result<Vec<String>, FlintError> {
+    let mut paths = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-n" | "-c" => {
+                index += 1;
+                args.get(index)
+                    .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "missing count"))?
+                    .parse::<usize>()
+                    .map_err(|_| FlintError::new(ErrorCode::ParseError, "invalid count"))?;
+            }
+            value if value.starts_with('-') => return Err(unsupported_option(value)),
+            value => paths.push(value.to_string()),
+        }
+        index += 1;
+    }
+    Ok(paths)
+}
+
+fn parse_wc_paths(args: &[String]) -> Result<Vec<String>, FlintError> {
+    let mut paths = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-l" | "-w" | "-c" => {}
+            value if value.starts_with('-') => return Err(unsupported_option(value)),
+            value => paths.push(value.to_string()),
+        }
+    }
+    Ok(paths)
+}
+
+fn parse_sort_paths(args: &[String]) -> Result<Vec<String>, FlintError> {
+    let mut paths = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-r" | "-n" | "-u" => {}
+            value if value.starts_with('-') => return Err(unsupported_option(value)),
+            value => paths.push(value.to_string()),
+        }
+    }
+    Ok(paths)
+}
+
+fn parse_grep_paths(args: &[String]) -> Result<Vec<String>, FlintError> {
+    let mut saw_pattern = false;
+    let mut paths = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-n" | "-i" | "-v" | "-E" | "-F" | "-r" => {}
+            value if value.starts_with('-') => return Err(unsupported_option(value)),
+            _ if !saw_pattern => saw_pattern = true,
+            value => paths.push(value.to_string()),
+        }
+    }
+    Ok(paths)
+}
+
 /// Why an operand could not be read. Mirrors embedded Flint's classifier:
 /// these are ORDINARY COMMAND FAILURES — a shell diagnostic plus a nonzero
 /// status that the list machinery and `$?` observe — not Flint execution
@@ -497,6 +735,24 @@ pub fn run_builtin(
     cwd: &Path,
     filesystem: &FileSystem,
 ) -> Result<BuiltinOutput, FlintError> {
+    let effects = interpret_builtin_effects(name, args)?;
+    run_builtin_with_effects(name, args, input, cwd, filesystem, &effects)
+}
+
+/// Execute a builtin using the already-derived target interpretation.
+///
+/// Runtime authorization calls [`interpret_builtin_effects`] once and passes
+/// this exact value here. Keeping this lower-level entry point crate-private
+/// prevents the execution path from silently selecting a different operand
+/// set after authorization.
+pub(crate) fn run_builtin_with_effects(
+    name: &str,
+    args: &[String],
+    input: &[u8],
+    cwd: &Path,
+    filesystem: &FileSystem,
+    effects: &BuiltinEffects,
+) -> Result<BuiltinOutput, FlintError> {
     match name {
         ":" | "true" | "false" => {
             if let Some(option) = args.iter().find(|value| value.starts_with('-')) {
@@ -543,7 +799,11 @@ pub fn run_builtin(
         "cd" => {
             if let Some(option) = args.iter().find(|value| value.starts_with('-')) { return Err(unsupported_option(option)); }
             if args.len() > 1 { return Err(FlintError::new(ErrorCode::ParseError, "cd accepts one path")); }
-            let target = args.first().map(String::as_str).unwrap_or(".");
+            let target = effects
+                .reads
+                .first()
+                .map(String::as_str)
+                .unwrap_or(".");
             let next = if Path::new(target).is_absolute() {
                 PathBuf::from(target)
             } else {
@@ -573,13 +833,10 @@ pub fn run_builtin(
             let mut out = Vec::new();
             let mut stderr = Vec::new();
             let mut code = 0;
-            if args.is_empty() {
+            if effects.reads.is_empty() {
                 out.extend(input);
             } else {
-                for path in args {
-                    if path.starts_with('-') {
-                        return Err(unsupported_option(path));
-                    }
+                for path in &effects.reads {
                     if let Err(failure) = classify_operand(filesystem, cwd, path) {
                         let reported = operand_failure("cat", path, failure, cwd);
                         stderr.extend_from_slice(&reported.stderr);
@@ -608,7 +865,6 @@ pub fn run_builtin(
         "head" | "tail" => {
             let mut count = 10usize;
             let mut bytes_mode = false;
-            let mut paths = Vec::new();
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
@@ -622,22 +878,23 @@ pub fn run_builtin(
                             .map_err(|_| FlintError::new(ErrorCode::ParseError, "invalid count"))?;
                     }
                     x if x.starts_with('-') => return Err(unsupported_option(x)),
-                    x => paths.push(x.to_string()),
+                    _ => {}
                 }
                 i += 1;
             }
-            let data = if paths.is_empty() {
+            let data = if effects.reads.is_empty() {
                 input.to_vec()
             } else {
-                if let Err(failure) = classify_operand(filesystem, cwd, &paths[0]) {
-                    return Ok(operand_failure(name, &paths[0], failure, cwd));
+                let path = &effects.reads[0];
+                if let Err(failure) = classify_operand(filesystem, cwd, path) {
+                    return Ok(operand_failure(name, path, failure, cwd));
                 }
-                match read_path(filesystem, &paths[0], cwd) {
+                match read_path(filesystem, path, cwd) {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         return Ok(operand_failure(
                             name,
-                            &paths[0],
+                            path,
                             OperandFailure::Unreadable(error.message),
                             cwd,
                         ))
@@ -673,17 +930,16 @@ pub fn run_builtin(
             let mut line = false;
             let mut word = false;
             let mut byte = false;
-            let mut paths = Vec::new();
             for arg in args {
                 match arg.as_str() {
                     "-l" => line = true,
                     "-w" => word = true,
                     "-c" => byte = true,
                     x if x.starts_with('-') => return Err(unsupported_option(x)),
-                    x => paths.push(x),
+                    _ => {}
                 }
             }
-            let data = if let Some(path) = paths.first() {
+            let data = if let Some(path) = effects.reads.first() {
                 if let Err(failure) = classify_operand(filesystem, cwd, path) {
                     return Ok(operand_failure("wc", path, failure, cwd));
                 }
@@ -721,7 +977,7 @@ pub fn run_builtin(
             if byte {
                 vals.push(data.len().to_string());
             }
-            vals.push(paths.first().cloned().unwrap_or_default().to_string());
+            vals.push(effects.reads.first().cloned().unwrap_or_default());
             Ok(output(format!("{}\n", vals.join(" ")).into_bytes(), 0, cwd))
         }
         "diff" => {
@@ -737,21 +993,21 @@ pub fn run_builtin(
                     cwd,
                 ));
             }
-            let left = match read_path(filesystem, &args[0], cwd) {
+            let left = match read_path(filesystem, &effects.reads[0], cwd) {
                 Ok(bytes) => bytes,
                 Err(_) => {
                     return Ok(output_with_stderr(
-                        format!("diff: {}: unable to read\n", args[0]).into_bytes(),
+                        format!("diff: {}: unable to read\n", effects.reads[0]).into_bytes(),
                         2,
                         cwd,
                     ))
                 }
             };
-            let right = match read_path(filesystem, &args[1], cwd) {
+            let right = match read_path(filesystem, &effects.reads[1], cwd) {
                 Ok(bytes) => bytes,
                 Err(_) => {
                     return Ok(output_with_stderr(
-                        format!("diff: {}: unable to read\n", args[1]).into_bytes(),
+                        format!("diff: {}: unable to read\n", effects.reads[1]).into_bytes(),
                         2,
                         cwd,
                     ))
@@ -770,7 +1026,7 @@ pub fn run_builtin(
                 }
                 return Err(FlintError::new(ErrorCode::ParseError, "du supports only -sh <path>"));
             }
-            let path = &args[1];
+            let path = &effects.reads[0];
             match du_size(filesystem, cwd, Path::new(path)) {
                 Ok(bytes) => Ok(output(format!("{}\t{path}\n", human_size(bytes)).into_bytes(), 0, cwd)),
                 Err(_) => Ok(output_with_stderr(
@@ -784,17 +1040,16 @@ pub fn run_builtin(
             let mut reverse = false;
             let mut numeric = false;
             let mut unique = false;
-            let mut paths = Vec::new();
             for arg in args {
                 match arg.as_str() {
                     "-r" => reverse = true,
                     "-n" => numeric = true,
                     "-u" => unique = true,
                     x if x.starts_with('-') => return Err(unsupported_option(x)),
-                    x => paths.push(x),
+                    _ => {}
                 }
             }
-            let data = if let Some(path) = paths.first() {
+            let data = if let Some(path) = effects.reads.first() {
                 if let Err(failure) = classify_operand(filesystem, cwd, path) {
                     return Ok(operand_failure("sort", path, failure, cwd));
                 }
@@ -876,7 +1131,6 @@ pub fn run_builtin(
             let mut fixed = false;
             let mut recursive = false;
             let mut pattern = None;
-            let mut paths = Vec::new();
             for arg in args {
                 match arg.as_str() {
                     "-n" => number = true,
@@ -887,7 +1141,7 @@ pub fn run_builtin(
                     "-r" => recursive = true,
                     x if x.starts_with('-') => return Err(unsupported_option(x)),
                     x if pattern.is_none() => pattern = Some(x.to_string()),
-                    x => paths.push(x.to_string()),
+                    _ => {}
                 }
             }
             let pattern = match pattern {
@@ -918,10 +1172,10 @@ pub fn run_builtin(
             let mut sources: Vec<(Option<String>, Vec<u8>)> = Vec::new();
             let mut grep_stderr: Vec<u8> = Vec::new();
             let mut searchable_targets = 0usize;
-            if paths.is_empty() {
+            if effects.reads.is_empty() {
                 sources.push((None, input.to_vec()));
             } else {
-                for path in &paths {
+                for path in &effects.reads {
                     let report_failure = |failure: OperandFailure| {
                         operand_failure("grep", path, failure, cwd)
                     };
@@ -1055,7 +1309,7 @@ pub fn run_builtin(
                     "sha256sum accepts one file or stdin",
                 ));
             }
-            let (data, label) = if let Some(path) = args.first() {
+            let (data, label) = if let Some(path) = effects.reads.first() {
                 if let Err(failure) = classify_operand(filesystem, cwd, path) {
                     return Ok(operand_failure("sha256sum", path, failure, cwd));
                 }
@@ -1081,28 +1335,25 @@ pub fn run_builtin(
                 cwd,
             ))
         }
-        "ls" => run_ls(args, cwd, filesystem),
+        "ls" => run_ls(args, cwd, filesystem, &effects.reads),
         "mkdir" => {
             let mut parents = false;
-            let mut paths = Vec::new();
             for arg in args {
                 if arg == "-p" {
                     parents = true
                 } else if arg.starts_with('-') {
                     return Err(unsupported_option(arg));
-                } else {
-                    paths.push(arg);
                 }
             }
             let mut mutations = Vec::new();
-            for path in paths {
+            for path in &effects.writes {
                 mutations.push(filesystem.create_dir(cwd, Path::new(path), parents)?);
             }
             let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
         }
         "touch" => {
             let mut mutations = Vec::new();
-            for path in args {
+            for path in &effects.writes {
                 if path.starts_with('-') {
                     return Err(unsupported_option(path));
                 }
@@ -1111,16 +1362,16 @@ pub fn run_builtin(
             let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
         }
         "rm" => {
-            let mut force = false; let mut recursive = false; let mut paths = Vec::new();
-            for arg in args { match arg.as_str() { "-f" => force = true, "-r" => recursive = true, "-rf" | "-fr" => { force = true; recursive = true; }, value if value.starts_with('-') => return Err(unsupported_option(value)), value => paths.push(value) } }
+            let mut force = false; let mut recursive = false;
+            for arg in args { match arg.as_str() { "-f" => force = true, "-r" => recursive = true, "-rf" | "-fr" => { force = true; recursive = true; }, value if value.starts_with('-') => return Err(unsupported_option(value)), _ => {} } }
             let mut mutations = Vec::new();
-            for path in paths { mutations.push(filesystem.remove(cwd, Path::new(path), recursive, force)?); }
+            for path in &effects.deletes { mutations.push(filesystem.remove(cwd, Path::new(path), recursive, force)?); }
             let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
         }
         "cp" => {
-            let mut recursive = false; let mut paths = Vec::new();
-            for arg in args { if arg == "-r" { recursive = true; } else if arg.starts_with('-') { return Err(unsupported_option(arg)); } else { paths.push(arg); } }
-            if paths.len() != 2 {
+            let mut recursive = false;
+            for arg in args { if arg == "-r" { recursive = true; } else if arg.starts_with('-') { return Err(unsupported_option(arg)); } }
+            if effects.reads.len() != 1 || effects.writes.len() != 1 {
                 // Embedded: `cp: expected source and destination` is a shell
                 // result (status 1), not a Flint refusal.
                 return Ok(output_with_stderr(
@@ -1129,7 +1380,7 @@ pub fn run_builtin(
                     cwd,
                 ));
             }
-            let mutations = filesystem.copy(cwd, Path::new(paths[0]), Path::new(paths[1]), recursive)?;
+            let mutations = filesystem.copy(cwd, Path::new(&effects.reads[0]), Path::new(&effects.writes[0]), recursive)?;
             let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
         }
         "mv" => {
@@ -1143,7 +1394,7 @@ pub fn run_builtin(
                     cwd,
                 ));
             }
-            let mutations = filesystem.rename(cwd, Path::new(&args[0]), Path::new(&args[1]))?;
+            let mutations = filesystem.rename(cwd, Path::new(&effects.reads[0]), Path::new(&effects.writes[0]))?;
             let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
         }
         "find" => {
@@ -1159,7 +1410,7 @@ pub fn run_builtin(
                 return Err(unsupported_option(option));
             }
             let success = match args {
-                [operator, path] if matches!(operator.as_str(), "-e" | "-f" | "-d" | "-s") => match filesystem.metadata(cwd, Path::new(path)) { Ok(metadata) => match operator.as_str() { "-e" => true, "-f" => metadata.is_file(), "-d" => metadata.is_dir(), "-s" => metadata.len() > 0, _ => false }, Err(_) => false },
+                [operator, _path] if matches!(operator.as_str(), "-e" | "-f" | "-d" | "-s") => match filesystem.metadata(cwd, Path::new(&effects.reads[0])) { Ok(metadata) => match operator.as_str() { "-e" => true, "-f" => metadata.is_file(), "-d" => metadata.is_dir(), "-s" => metadata.len() > 0, _ => false }, Err(_) => false },
                 [left, operator, right] if operator == "=" => left == right,
                 [left, operator, right] if operator == "!=" => left != right,
                 [left, operator, right] if matches!(operator.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") => { let left: i64 = left.parse().map_err(|_| FlintError::new(ErrorCode::ParseError, "invalid integer"))?; let right: i64 = right.parse().map_err(|_| FlintError::new(ErrorCode::ParseError, "invalid integer"))?; match operator.as_str() { "-eq" => left == right, "-ne" => left != right, "-lt" => left < right, "-le" => left <= right, "-gt" => left > right, "-ge" => left >= right, _ => false } }
@@ -1171,7 +1422,15 @@ pub fn run_builtin(
             let plan = plan_xargs(args, input)?;
             let mut combined = output(Vec::new(), 0, cwd);
             for invocation in plan.invocations {
-                let result = run_builtin(&plan.command, &invocation, &[], cwd, filesystem)?;
+                let effects = interpret_builtin_effects(&plan.command, &invocation)?;
+                let result = run_builtin_with_effects(
+                    &plan.command,
+                    &invocation,
+                    &[],
+                    cwd,
+                    filesystem,
+                    &effects,
+                )?;
                 combined.stdout.extend(result.stdout); combined.stderr.extend(result.stderr); combined.code = result.code; combined.mutations.extend(result.mutations);
                 if result.code != 0 { break; }
             }
@@ -1249,13 +1508,10 @@ fn run_ls(
     args: &[String],
     cwd: &Path,
     filesystem: &FileSystem,
+    interpreted_targets: &[String],
 ) -> Result<BuiltinOutput, FlintError> {
-    let (options, paths) = parse_ls_args(args)?;
-    let targets = if paths.is_empty() {
-        vec![String::from(".")]
-    } else {
-        paths
-    };
+    let (options, _) = parse_ls_args(args)?;
+    let targets = interpreted_targets.to_vec();
 
     let mut files = Vec::new();
     let mut directories = Vec::new();
@@ -1316,4 +1572,34 @@ fn run_ls(
         result.stderr = format!("{}\n", stderr.join("\n")).into_bytes();
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{interpret_builtin_effects, BuiltinEffects};
+
+    #[test]
+    fn c10_effect_interpretation_is_side_effect_free_and_uses_builtin_targets() {
+        assert_eq!(
+            interpret_builtin_effects("ls", &["--".into(), "-secret".into()]).unwrap(),
+            BuiltinEffects {
+                reads: vec!["-secret".into()],
+                writes: Vec::new(),
+                deletes: Vec::new(),
+                archive_expand: None,
+            }
+        );
+        assert_eq!(
+            interpret_builtin_effects("head", &["denied.txt".into(), "allowed.txt".into()])
+                .unwrap()
+                .reads,
+            vec!["denied.txt"]
+        );
+        assert_eq!(
+            interpret_builtin_effects("test", &["-s".into(), "empty-or-not.txt".into()])
+                .unwrap()
+                .reads,
+            vec!["empty-or-not.txt"]
+        );
+    }
 }

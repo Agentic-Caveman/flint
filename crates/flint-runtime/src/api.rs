@@ -1,4 +1,7 @@
-use crate::builtins::{plan_xargs, run_builtin, BuiltinOutput, FOUNDATION_BUILTINS};
+use crate::builtins::{
+    interpret_builtin_effects, plan_xargs, run_builtin_with_effects, BuiltinEffects, BuiltinOutput,
+    FOUNDATION_BUILTINS,
+};
 use crate::evidence::EvidenceEvent;
 use crate::host::{
     AuthorizationRequest, CapabilityRequest, CapabilityResolution, CapabilityResolver, EventSink,
@@ -883,7 +886,49 @@ async fn execute_request(
                         "external",
                     )
                 } else {
-                    for authorization in builtin_authorizations(&id, &name, &args, &pipeline_cwd, &filesystem)? {
+                    let fetch_plan = if name == "fetch" {
+                        match parse_fetch_args(&args) {
+                            Ok(plan) => Some(plan),
+                            Err(error) => {
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    ExecutionOutcome::Failed,
+                                    error,
+                                    &request.limits,
+                                    evidence,
+                                ));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let mut effects = match interpret_builtin_effects(&name, &args) {
+                        Ok(effects) => effects,
+                        Err(error) => {
+                            return Ok(failed_result_with_evidence(
+                                id,
+                                ExecutionOutcome::Failed,
+                                error,
+                                &request.limits,
+                                evidence,
+                            ));
+                        }
+                    };
+                    if let Err(error) = augment_archive_effects(&name, &args, &mut effects) {
+                        return Ok(failed_result_with_evidence(
+                            id,
+                            ExecutionOutcome::Failed,
+                            error,
+                            &request.limits,
+                            evidence,
+                        ));
+                    }
+                    if let Some(plan) = &fetch_plan {
+                        if let Some(path) = &plan.output_path {
+                            effects.writes.push(path.clone());
+                        }
+                    }
+                    for authorization in builtin_authorizations(&id, &name, &effects, &pipeline_cwd, &filesystem)? {
                         let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
                             record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
                             execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
@@ -896,7 +941,14 @@ async fn execute_request(
                         }
                     }
                     let result = if name == "fetch" {
-                        let fetch = run_fetch_builtin(&id, &args, &pipeline_cwd, &request.limits, &services, &filesystem);
+                        let fetch = run_fetch_builtin(
+                            &id,
+                            fetch_plan.as_ref().expect("fetch plan"),
+                            &pipeline_cwd,
+                            &request.limits,
+                            &services,
+                            &filesystem,
+                        );
                         let fetched = tokio::select! {
                             result = fetch => result,
                             _ = &mut cancel => {
@@ -936,7 +988,7 @@ async fn execute_request(
                             Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied | ErrorCode::NetworkDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence).into()),
                         }
                     } else if matches!(name.as_str(), "tar" | "zip" | "unzip") {
-                        match run_archive_builtin(&name, &args, &pipeline_cwd, &request.limits, &filesystem) {
+                        match run_archive_builtin(&name, &args, &pipeline_cwd, &request.limits, &filesystem, &effects) {
                             Ok(result) => result,
                             Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence).into()),
                         }
@@ -948,7 +1000,11 @@ async fn execute_request(
                         if FOUNDATION_BUILTINS.contains(&plan.command.as_str()) {
                             let mut combined = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
                             for invocation in plan.invocations {
-                                for authorization in builtin_authorizations(&id, &plan.command, &invocation, &pipeline_cwd, &filesystem)? {
+                                let invocation_effects = match interpret_builtin_effects(&plan.command, &invocation) {
+                                    Ok(effects) => effects,
+                                    Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence)),
+                                };
+                                for authorization in builtin_authorizations(&id, &plan.command, &invocation_effects, &pipeline_cwd, &filesystem)? {
                                     let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
                                                     record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
                                         execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
@@ -960,7 +1016,7 @@ async fn execute_request(
                                         return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
                                     }
                                 }
-                                let result = match run_builtin(&plan.command, &invocation, &[], &pipeline_cwd, &filesystem) {
+                                let result = match run_builtin_with_effects(&plan.command, &invocation, &[], &pipeline_cwd, &filesystem, &invocation_effects) {
                                     Ok(result) => result,
                                     Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence).into()),
                                 };
@@ -1009,7 +1065,7 @@ async fn execute_request(
                             }
                             combined
                         }
-                    } else { match run_builtin(&name, &args, &command_input, &pipeline_cwd, &filesystem) {
+                    } else { match run_builtin_with_effects(&name, &args, &command_input, &pipeline_cwd, &filesystem, &effects) {
                         Ok(result) => result,
                         Err(error) => {
                             return Ok(failed_result_with_evidence(
@@ -1411,102 +1467,162 @@ fn host_error(error: HostError) -> FlintError {
     )
 }
 
+/// Add targets for the broker-dispatched archive builtins to the same
+/// side-effect-free interpretation used by ordinary builtins. Archive bodies
+/// still run through their existing transaction/bounds code; this function
+/// only decides which argv operands are permission-relevant.
+fn augment_archive_effects(
+    name: &str,
+    args: &[String],
+    effects: &mut BuiltinEffects,
+) -> Result<(), FlintError> {
+    match name {
+        "zip" if args.len() >= 2
+            && !args[0].starts_with('-')
+            && args[1..].iter().all(|value| !value.starts_with('-')) =>
+        {
+            effects.writes.push(args[0].clone());
+            effects.reads.extend(args[1..].iter().cloned());
+        }
+        "unzip" => {
+            let (source, destination) = parse_unzip_args(args)?;
+            effects.reads.push(source.to_string());
+            effects.writes.push(destination.to_string());
+            effects.archive_expand = Some((source.to_string(), destination.to_string()));
+        }
+        "tar" => match args.first().map(String::as_str) {
+            Some("-cf" | "-czf") if args.len() >= 3 => {
+                effects.writes.push(args[1].clone());
+                effects.reads.extend(args[2..].iter().cloned());
+            }
+            Some("-xf" | "-xzf") if args.len() >= 2 => {
+                let destination = match args.get(2).map(String::as_str) {
+                    None => ".",
+                    Some("-C") => args
+                        .get(3)
+                        .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "tar -C requires a directory"))?,
+                    Some(option) => {
+                        return Err(FlintError::new(
+                            ErrorCode::UnsupportedOption,
+                            format!("unsupported option: {option}"),
+                        ));
+                    }
+                };
+                effects.reads.push(args[1].clone());
+                effects.writes.push(destination.to_string());
+                effects.archive_expand = Some((args[1].clone(), destination.to_string()));
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
 fn builtin_authorizations(
     execution_id: &str,
     name: &str,
-    args: &[String],
+    effects: &BuiltinEffects,
     cwd: &std::path::Path,
     filesystem: &crate::filesystem::FileSystem,
 ) -> Result<Vec<AuthorizationRequest>, FlintError> {
-    let read = |path: &str| Ok(AuthorizationRequest::FileRead { execution_id: execution_id.to_string(), path: filesystem.lexical(cwd, std::path::Path::new(path)) });
-    let write = |path: &str| Ok(AuthorizationRequest::FileWrite { execution_id: execution_id.to_string(), path: filesystem.lexical(cwd, std::path::Path::new(path)) });
-    let delete = |path: &str| {
-        let path = std::path::Path::new(path);
-        Ok(AuthorizationRequest::FileDelete {
+    let read = |path: &str| {
+        Ok(AuthorizationRequest::FileRead {
             execution_id: execution_id.to_string(),
-            path: filesystem.lexical(cwd, path),
+            path: filesystem.lexical(cwd, std::path::Path::new(path)),
         })
     };
-    let positional = || args.iter().filter(|arg| !arg.starts_with('-')).map(String::as_str).collect::<Vec<_>>();
+    let write = |path: &str| {
+        Ok(AuthorizationRequest::FileWrite {
+            execution_id: execution_id.to_string(),
+            path: filesystem.lexical(cwd, std::path::Path::new(path)),
+        })
+    };
+    let delete = |path: &str| {
+        Ok(AuthorizationRequest::FileDelete {
+            execution_id: execution_id.to_string(),
+            path: filesystem.lexical(cwd, std::path::Path::new(path)),
+        })
+    };
     let mut requests = Vec::new();
-    match name {
-        "cd" if args.first().map(|value| !value.starts_with('-')).unwrap_or(true) => requests.push(read(args.first().map(String::as_str).unwrap_or("."))?),
-        "cat" => for path in positional() { requests.push(read(path)?); },
-        "head" | "tail" => {
-            let mut index = 0;
-            let mut path = None;
-            while index < args.len() {
-                match args[index].as_str() {
-                    "-n" | "-c" => index += 1,
-                    value if !value.starts_with('-') => path = Some(value),
-                    _ => {}
-                }
-                index += 1;
-            }
-            if let Some(path) = path { requests.push(read(path)?); }
+    if name == "zip" || (name == "tar" && effects.archive_expand.is_none()) {
+        // Archive creation declares its output before its input files, matching
+        // the operation order of the archive builtin.
+        for path in &effects.writes {
+            requests.push(write(path)?);
         }
-        "wc" | "sort" => if let Some(path) = positional().last() { requests.push(read(path)?); },
-        "diff" => for path in positional() { requests.push(read(path)?); },
-        "du" => if let Some(path) = positional().last() { requests.push(read(path)?); },
-        "sha256sum" => if let Some(path) = args.first().filter(|path| !path.starts_with('-')) { requests.push(read(path)?); },
-        "grep" => for path in positional().into_iter().skip(1) { requests.push(read(path)?); },
-        "ls" => {
-            let paths = positional();
-            if paths.is_empty() { requests.push(read(".")?); } else { for path in paths { requests.push(read(path)?); } }
+        for path in &effects.reads {
+            requests.push(read(path)?);
         }
-        "find" => {
-            // Roots come from the AUTHORITATIVE parse, never a take-while
-            // guess: expression tokens (`(`, `)`, `!`) and predicate values
-            // are not paths, and asking policy about them fabricates denials.
-            let roots = crate::find::parse_find(args)
-                .map(|validated| validated.starts)
-                .unwrap_or_else(|_| vec![".".to_string()]);
-            if roots.is_empty() { requests.push(read(".")?); } else { for root in &roots { requests.push(read(root)?); } }
+    } else if effects.reads.len() == 1 && effects.deletes.len() == 1 && effects.writes.len() == 1 {
+        requests.push(read(&effects.reads[0])?);
+        // `mv` declares read, delete, write in operation order. The shape is
+        // intentionally recognized from the interpreted effect set, not from
+        // a second argv parser.
+        for path in &effects.deletes {
+            requests.push(delete(path)?);
         }
-        "test" if args.first().map(|arg| matches!(arg.as_str(), "-e" | "-f" | "-d" | "-s")).unwrap_or(false) => if let Some(path) = args.get(1) { requests.push(read(path)?); },
-        "mkdir" | "touch" => for path in positional() { requests.push(write(path)?); },
-        "rm" => for path in positional() { requests.push(delete(path)?); },
-        "cp" if positional().len() == 2 => { let paths = positional(); requests.push(read(paths[0])?); requests.push(write(paths[1])?); }
-        "mv" if positional().len() == 2 => { let paths = positional(); requests.push(read(paths[0])?); requests.push(delete(paths[0])?); requests.push(write(paths[1])?); }
-        "fetch" => if let Some(index) = args.iter().position(|arg| arg == "-o") { if let Some(path) = args.get(index + 1) { requests.push(write(path)?); } }
-        "zip" if args.len() >= 2 && !args[0].starts_with('-') && args[1..].iter().all(|value| !value.starts_with('-')) => { requests.push(write(&args[0])?); for path in &args[1..] { requests.push(read(path)?); } }
-        "unzip" => {
-            let (source, destination) = parse_unzip_args(args)?;
-            requests.push(read(source)?);
-            requests.push(write(destination)?);
-            requests.push(AuthorizationRequest::ArchiveExpand {
-                execution_id: execution_id.to_string(),
-                source: filesystem.lexical(cwd, std::path::Path::new(source)),
-                destination: filesystem.lexical(cwd, std::path::Path::new(destination)),
-            });
+        for path in &effects.writes {
+            requests.push(write(path)?);
         }
-        "tar" if args.len() >= 2 && matches!(args[0].as_str(), "-cf" | "-czf") => { requests.push(write(&args[1])?); for path in &args[2..] { requests.push(read(path)?); } }
-        "tar" if args.len() >= 2 && matches!(args[0].as_str(), "-xf" | "-xzf") => {
-            requests.push(read(&args[1])?);
-            let destination = args.iter().position(|arg| arg == "-C").and_then(|index| args.get(index + 1)).map(String::as_str).unwrap_or(".");
-            requests.push(write(destination)?);
-            requests.push(AuthorizationRequest::ArchiveExpand {
-                execution_id: execution_id.to_string(),
-                source: filesystem.lexical(cwd, std::path::Path::new(&args[1])),
-                destination: filesystem.lexical(cwd, std::path::Path::new(destination)),
-            });
+    } else {
+        for path in &effects.reads {
+            requests.push(read(path)?);
         }
-        _ => {}
+        for path in &effects.writes {
+            requests.push(write(path)?);
+        }
+        for path in &effects.deletes {
+            requests.push(delete(path)?);
+        }
+    }
+    if let Some((source, destination)) = &effects.archive_expand {
+        requests.push(AuthorizationRequest::ArchiveExpand {
+            execution_id: execution_id.to_string(),
+            source: filesystem.lexical(cwd, std::path::Path::new(source)),
+            destination: filesystem.lexical(cwd, std::path::Path::new(destination)),
+        });
     }
     Ok(requests)
 }
 
-async fn run_fetch_builtin(execution_id: &str, args: &[String], cwd: &std::path::Path, limits: &ExecutionLimits, services: &RuntimeServices, filesystem: &crate::filesystem::FileSystem) -> Result<(BuiltinOutput, Vec<String>), FlintError> {
-    let mut output_path = None; let mut url = None; let mut index = 0;
-    while index < args.len() { match args[index].as_str() {
-        "-o" => { index += 1; output_path = Some(args.get(index).ok_or_else(|| FlintError::new(ErrorCode::ParseError, "fetch -o requires a path"))?.clone()); }
-        value if value.starts_with('-') => return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {value}"))),
-        value if url.is_none() => url = Some(value.to_string()),
-        _ => return Err(FlintError::new(ErrorCode::ParseError, "fetch accepts one URL")),
-    } index += 1; }
-    let response = crate::fetch::get(execution_id, url.as_deref().ok_or_else(|| FlintError::new(ErrorCode::ParseError, "fetch requires a URL"))?, limits.network_response_bytes, services.policy.as_ref()).await?;
+#[derive(Debug, Clone, Default)]
+struct FetchPlan {
+    url: Option<String>,
+    output_path: Option<String>,
+}
+
+fn parse_fetch_args(args: &[String]) -> Result<FetchPlan, FlintError> {
+    let mut plan = FetchPlan::default();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-o" => {
+                index += 1;
+                plan.output_path = Some(
+                    args.get(index)
+                        .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "fetch -o requires a path"))?
+                        .clone(),
+                );
+            }
+            value if value.starts_with('-') => {
+                return Err(FlintError::new(
+                    ErrorCode::UnsupportedOption,
+                    format!("unsupported option: {value}"),
+                ));
+            }
+            value if plan.url.is_none() => plan.url = Some(value.to_string()),
+            _ => return Err(FlintError::new(ErrorCode::ParseError, "fetch accepts one URL")),
+        }
+        index += 1;
+    }
+    Ok(plan)
+}
+
+async fn run_fetch_builtin(execution_id: &str, plan: &FetchPlan, cwd: &std::path::Path, limits: &ExecutionLimits, services: &RuntimeServices, filesystem: &crate::filesystem::FileSystem) -> Result<(BuiltinOutput, Vec<String>), FlintError> {
+    let response = crate::fetch::get(execution_id, plan.url.as_deref().ok_or_else(|| FlintError::new(ErrorCode::ParseError, "fetch requires a URL"))?, limits.network_response_bytes, services.policy.as_ref()).await?;
     let mut result = BuiltinOutput { stdout: response.bytes.clone(), stderr: Vec::new(), code: 0, cwd: cwd.to_path_buf(), mutations: Vec::new() };
-    if let Some(path) = output_path { result.mutations.push(filesystem.write(cwd, std::path::Path::new(&path), &response.bytes, false)?); result.stdout.clear(); }
+    if let Some(path) = &plan.output_path { result.mutations.push(filesystem.write(cwd, std::path::Path::new(path), &response.bytes, false)?); result.stdout.clear(); }
     Ok((result, response.authorized_urls))
 }
 
@@ -1554,26 +1670,26 @@ fn parse_unzip_args(args: &[String]) -> Result<(&str, &str), FlintError> {
     Ok((source.as_str(), destination))
 }
 
-fn run_archive_builtin(name: &str, args: &[String], cwd: &std::path::Path, limits: &ExecutionLimits, filesystem: &crate::filesystem::FileSystem) -> Result<BuiltinOutput, FlintError> {
+fn run_archive_builtin(name: &str, args: &[String], cwd: &std::path::Path, limits: &ExecutionLimits, filesystem: &crate::filesystem::FileSystem, effects: &BuiltinEffects) -> Result<BuiltinOutput, FlintError> {
     let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: cwd.to_path_buf(), mutations: Vec::new() };
     match name {
         "zip" => {
             if args.len() < 2 { return Err(FlintError::new(ErrorCode::ParseError, "zip requires an archive and paths")); }
             if args[0].starts_with('-') { return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {}", args[0]))); }
             if let Some(option) = args[1..].iter().find(|value| value.starts_with('-')) { return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {option}"))); }
-            let bytes = crate::archive::create_zip(filesystem, cwd, &args[1..])?;
-            result.mutations.push(filesystem.write(cwd, std::path::Path::new(&args[0]), &bytes, false)?);
+            let bytes = crate::archive::create_zip(filesystem, cwd, &effects.reads)?;
+            result.mutations.push(filesystem.write(cwd, std::path::Path::new(&effects.writes[0]), &bytes, false)?);
         }
         "unzip" => {
-            let (source, destination) = parse_unzip_args(args)?;
-            let entries = crate::archive::extract_zip(&filesystem.read(cwd, std::path::Path::new(source))?, limits.archive_entries, limits.archive_expanded_bytes)?;
-            result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?;
+            let (_source, _destination) = parse_unzip_args(args)?;
+            let entries = crate::archive::extract_zip(&filesystem.read(cwd, std::path::Path::new(&effects.reads[0]))?, limits.archive_entries, limits.archive_expanded_bytes)?;
+            result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(&effects.writes[0]), &entries)?;
         }
         "tar" => {
             if args.len() < 2 { return Err(FlintError::new(ErrorCode::ParseError, "tar requires a mode and archive")); }
             match args[0].as_str() {
-                "-cf" | "-czf" => { if args.len() < 3 { return Err(FlintError::new(ErrorCode::ParseError, "tar creation requires paths")); } let bytes = crate::archive::create_tar(filesystem, cwd, &args[2..], args[0] == "-czf")?; result.mutations.push(filesystem.write(cwd, std::path::Path::new(&args[1]), &bytes, false)?); }
-                "-xf" | "-xzf" => { let destination = match args.get(2).map(String::as_str) { None => ".", Some("-C") => args.get(3).ok_or_else(|| FlintError::new(ErrorCode::ParseError, "tar -C requires a directory"))?, Some(option) => return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {option}"))) }; let bytes = filesystem.read(cwd, std::path::Path::new(&args[1]))?; let entries = crate::archive::extract_tar(&bytes, args[0] == "-xzf", limits.archive_entries, limits.archive_expanded_bytes)?; result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?; }
+                "-cf" | "-czf" => { if args.len() < 3 { return Err(FlintError::new(ErrorCode::ParseError, "tar creation requires paths")); } let bytes = crate::archive::create_tar(filesystem, cwd, &effects.reads, args[0] == "-czf")?; result.mutations.push(filesystem.write(cwd, std::path::Path::new(&effects.writes[0]), &bytes, false)?); }
+                "-xf" | "-xzf" => { let _destination = match args.get(2).map(String::as_str) { None => ".", Some("-C") => args.get(3).ok_or_else(|| FlintError::new(ErrorCode::ParseError, "tar -C requires a directory"))?, Some(option) => return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {option}"))) }; let bytes = filesystem.read(cwd, std::path::Path::new(&effects.reads[0]))?; let entries = crate::archive::extract_tar(&bytes, args[0] == "-xzf", limits.archive_entries, limits.archive_expanded_bytes)?; result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(&effects.writes[0]), &entries)?; }
                 option => return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {option}"))),
             }
         }
