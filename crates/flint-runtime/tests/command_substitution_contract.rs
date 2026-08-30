@@ -15,7 +15,7 @@ use flint_runtime::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -660,4 +660,61 @@ async fn inner_stderr_is_forwarded_not_captured() {
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(stdout(&result), "\n");
     assert_eq!(String::from_utf8_lossy(&result.stderr.retained), "boom");
+}
+
+#[tokio::test]
+async fn substitutions_in_separate_words_do_not_share_nested_environment_or_status() {
+    let result = run(r#"echo "$(X=hello; echo $X)" "$(echo ${X:-empty})""#).await;
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(stdout(&result), "hello empty\n");
+
+    let result = run(r#"echo "$(false; echo first)" "$(printf 'status:%s' $?)""#).await;
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(stdout(&result), "first status:0\n");
+}
+
+#[tokio::test]
+async fn substitutions_in_same_word_share_nested_environment_cwd_and_status() {
+    // Same word environment sharing:
+    let result = run(r#"echo "$(X=hello)$(echo ${X:-empty})""#).await;
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(stdout(&result), "hello\n");
+
+    // Different words environment isolation:
+    let result = run(r#"echo "$(X=hello)" "$(echo ${X:-empty})""#).await;
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(stdout(&result), " empty\n");
+
+    // Same word cwd sharing:
+    let (h1, workspace1, state1) = host().await;
+    let result = h1
+        .runtime()
+        .execute(request(
+            r#"mkdir -p sub && touch sub/inside.txt && echo "$(cd sub)$(test -f inside.txt && echo inside)""#,
+            workspace1.path(),
+            state1.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(stdout(&result), "inside\n");
+
+    // Different word cwd isolation:
+    let (h2, workspace2, state2) = host().await;
+    let result = h2
+        .runtime()
+        .execute(request(
+            r#"mkdir -p sub && touch sub/inside.txt && echo "$(cd sub)" "$(test -f inside.txt && echo inside || echo outer)""#,
+            workspace2.path(),
+            state2.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(stdout(&result), " outer\n");
+
+    // Same word status propagation:
+    let result = run(r#"echo "$(false)$(printf 'status:%s' $?)""#).await;
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(stdout(&result), "status:1\n");
 }

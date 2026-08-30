@@ -168,3 +168,15 @@ fn default_state_directory_is_noninteractive() {
         .unwrap();
     assert!(output.status.success());
 }
+
+#[test]
+fn json_check_omits_internal_ast_offsets() {
+    let output = cli()
+        .args(["--json", "check", "echo `true` hello"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let raw = String::from_utf8_lossy(&output.stdout);
+    assert!(!raw.contains("offsets"));
+    assert!(!raw.contains(r#""offsets""#));
+}

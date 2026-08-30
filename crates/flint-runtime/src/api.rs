@@ -260,7 +260,7 @@ impl FlintRuntime {
             .await;
             coordinator.abort();
             let final_result = match result {
-                Ok(result) => Ok(result),
+                Ok(outcome) => Ok(outcome.result),
                 Err(error) => {
                     let outcome = match error.code {
                         ErrorCode::PolicyDenied
@@ -367,6 +367,31 @@ impl Default for ExecutionBudget {
 }
 
 #[allow(clippy::too_many_arguments)]
+struct InternalExecutionOutcome {
+    result: ExecutionResult,
+    environment: BTreeMap<String, String>,
+    cwd: std::path::PathBuf,
+    status: i32,
+}
+
+impl From<ExecutionResult> for InternalExecutionOutcome {
+    fn from(result: ExecutionResult) -> Self {
+        Self {
+            result,
+            environment: BTreeMap::new(),
+            cwd: std::path::PathBuf::new(),
+            status: 1,
+        }
+    }
+}
+
+struct NestedShellState {
+    variables: BTreeMap<String, String>,
+    cwd: std::path::PathBuf,
+    status: i32,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_request(
     request: ExecutionRequest,
     id: String,
@@ -379,7 +404,7 @@ async fn execute_request(
     // nested command substitution inherits the enclosing shell's last
     // completed pipeline status, exactly as embedded's sub_state clone does.
     initial_status: i32,
-) -> Result<ExecutionResult, FlintError> {
+) -> Result<InternalExecutionOutcome, FlintError> {
     let ast = parse(&request.script)?;
     let filesystem = crate::filesystem::FileSystem::new(&request.cwd)?;
     // The shell's variable state. Seeded from the request environment and
@@ -409,7 +434,12 @@ async fn execute_request(
                 continue;
             }
             if cancel.try_recv().is_ok() {
-                return Ok(cancellation_result(id, &request.limits, &cancel_reason, Vec::new(), Vec::new(), evidence));
+                return Ok(InternalExecutionOutcome {
+                    result: cancellation_result(id, &request.limits, &cancel_reason, Vec::new(), Vec::new(), evidence),
+                    environment: variables,
+                    cwd,
+                    status: last_code,
+                });
             }
             let mut pipeline_input = Vec::new();
             let pipeline_cwd = cwd.clone();
@@ -417,8 +447,6 @@ async fn execute_request(
             for command in &pipeline.commands {
                 // One status per COMMAND, shared by every word it expands: a
                 // substitution in word one is visible to `$?` in word two
-                // exactly as bash sequences it. Seeded from the last
-                // completed pipeline.
                 let mut expansion_status = ExpansionStatus {
                     current: last_code,
                     last_substitution: None,
@@ -426,6 +454,11 @@ async fn execute_request(
                 let mut substitution_stderr = Vec::new();
                 let mut words: Vec<String> = Vec::new();
                 for word in &command.words {
+                    let mut nested_state = NestedShellState {
+                        variables: variables.clone(),
+                        cwd: pipeline_cwd.clone(),
+                        status: last_code,
+                    };
                     // `$(...)` bodies execute through the SAME authorization,
                     // policy, and effect path as the outer command: each body
                     // is parsed, gated, and run as a nested execution before
@@ -433,14 +466,12 @@ async fn execute_request(
                     let substitution_outputs = match run_command_substitutions(
                         &word.raw,
                         &id,
-                        &pipeline_cwd,
                         &request,
                         &services,
                         &cancel_reason,
                         &mut evidence,
                         budget,
-                        &variables,
-                        last_code,
+                        &mut nested_state,
                     )
                     .await
                     {
@@ -453,23 +484,33 @@ async fn execute_request(
                             outputs
                         }
                         Err(SubstitutionFailure::Execution { error, outcome }) => {
-                            return Ok(failed_result_with_evidence(
-                                id,
-                                outcome,
-                                error,
-                                &request.limits,
-                                evidence,
-                            ));
+                            return Ok(InternalExecutionOutcome {
+                                result: failed_result_with_evidence(
+                                    id,
+                                    outcome,
+                                    error,
+                                    &request.limits,
+                                    evidence,
+                                ),
+                                environment: variables,
+                                cwd,
+                                status: last_code,
+                            });
                         }
                         Err(SubstitutionFailure::Cancelled) => {
-                            return Ok(cancellation_result(
-                                id,
-                                &request.limits,
-                                &cancel_reason,
-                                Vec::new(),
-                                Vec::new(),
-                                evidence,
-                            ));
+                            return Ok(InternalExecutionOutcome {
+                                result: cancellation_result(
+                                    id,
+                                    &request.limits,
+                                    &cancel_reason,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    evidence,
+                                ),
+                                environment: variables,
+                                cwd,
+                                status: last_code,
+                            });
                         }
                     };
                     let substitution_results: Vec<SubstitutionResult> = substitution_outputs
@@ -523,7 +564,7 @@ async fn execute_request(
                             if let PolicyDecision::Deny { code, reason, steer } = decision {
                                 let mut error = FlintError::new(code, reason).construct("glob");
                                 if let Some(steer) = steer { error = error.with_steer(steer); }
-                                return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence));
+                                return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
                             }
                             words.extend(filesystem.glob_with_mask(&pipeline_cwd, &field, &glob_mask)?);
                         } else {
@@ -571,7 +612,7 @@ async fn execute_request(
                     }).await?;
                     if let PolicyDecision::Deny { code, reason, steer } = decision {
                         let mut error = FlintError::new(code, reason).construct("redirection"); if let Some(steer) = steer { error = error.with_steer(steer); }
-                        return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence));
+                        return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
                     }
                 }
                 let (command_input, routes) = apply_input_redirections(&pipeline_input, &redirections, &filesystem, &pipeline_cwd)?;
@@ -661,7 +702,7 @@ async fn execute_request(
                                 error,
                                 &request.limits,
                                 evidence,
-                            ));
+                            ).into());
                         }
                         CapabilityResolution::Denied { reason } => {
                             let error = FlintError::new(ErrorCode::PolicyDenied, reason)
@@ -672,7 +713,7 @@ async fn execute_request(
                                 error,
                                 &request.limits,
                                 evidence,
-                            ));
+                            ).into());
                         }
                         CapabilityResolution::Unknown => {
                             let error = FlintError::new(
@@ -687,7 +728,7 @@ async fn execute_request(
                                 error,
                                 &request.limits,
                                 evidence,
-                            ));
+                            ).into());
                         }
                     };
 
@@ -740,7 +781,7 @@ async fn execute_request(
                                 error,
                                 &request.limits,
                                 evidence,
-                            ));
+                            ).into());
                         }
                     }
                     if let Err(error) = verify_capability_digest(&grant) {
@@ -750,7 +791,7 @@ async fn execute_request(
                             error,
                             &request.limits,
                             evidence,
-                        ));
+                        ).into());
                     }
                     let mut environment: BTreeMap<OsString, OsString> = request
                         .environment
@@ -776,7 +817,7 @@ async fn execute_request(
                             .construct("process_count"),
                             &request.limits,
                             evidence,
-                        ));
+                        ).into());
                     }
                     budget.processes.fetch_add(1, Ordering::Relaxed);
                     let process = match crate::process::run(
@@ -804,7 +845,7 @@ async fn execute_request(
                                 error,
                                 &request.limits,
                                 evidence,
-                            ))
+                            ).into())
                         }
                     };
                     if process.cancelled {
@@ -815,7 +856,7 @@ async fn execute_request(
                             process.stdout,
                             process.stderr,
                             evidence,
-                        ));
+                        ).into());
                     }
                     if process.output_limit_exceeded {
                         return Ok(failed_result_with_output_evidence(
@@ -829,7 +870,7 @@ async fn execute_request(
                             process.stdout,
                             process.stderr,
                             evidence,
-                        ));
+                        ).into());
                     }
                     (
                         BuiltinOutput {
@@ -851,7 +892,7 @@ async fn execute_request(
                         if let PolicyDecision::Deny { code, reason, steer } = decision {
                             let mut error = FlintError::new(code, reason).construct("builtin");
                             if let Some(steer) = steer { error = error.with_steer(steer); }
-                            return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence));
+                            return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
                         }
                     }
                     let result = if name == "fetch" {
@@ -866,7 +907,7 @@ async fn execute_request(
                                     Vec::new(),
                                     Vec::new(),
                                     evidence,
-                                ));
+                                ).into());
                             }
                         };
                         match fetched {
@@ -892,17 +933,17 @@ async fn execute_request(
                                 }
                                 result
                             }
-                            Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied | ErrorCode::NetworkDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence)),
+                            Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied | ErrorCode::NetworkDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence).into()),
                         }
                     } else if matches!(name.as_str(), "tar" | "zip" | "unzip") {
                         match run_archive_builtin(&name, &args, &pipeline_cwd, &request.limits, &filesystem) {
                             Ok(result) => result,
-                            Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence)),
+                            Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence).into()),
                         }
                     } else if name == "xargs" {
                         let plan = match plan_xargs(&args, &command_input) {
                             Ok(plan) => plan,
-                            Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence)),
+                            Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence).into()),
                         };
                         if FOUNDATION_BUILTINS.contains(&plan.command.as_str()) {
                             let mut combined = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
@@ -916,12 +957,12 @@ async fn execute_request(
                                     if let PolicyDecision::Deny { code, reason, steer } = decision {
                                         let mut error = FlintError::new(code, reason).construct("builtin");
                                         if let Some(steer) = steer { error = error.with_steer(steer); }
-                                        return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence));
+                                        return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
                                     }
                                 }
                                 let result = match run_builtin(&plan.command, &invocation, &[], &pipeline_cwd, &filesystem) {
                                     Ok(result) => result,
-                                    Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence)),
+                                    Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence).into()),
                                 };
                                 combined.stdout.extend(result.stdout);
                                 combined.stderr.extend(result.stderr);
@@ -950,7 +991,7 @@ async fn execute_request(
                                             else if error.code == ErrorCode::TimedOut { ExecutionOutcome::TimedOut }
                                             else if error.code == ErrorCode::Cancelled { ExecutionOutcome::Cancelled }
                                             else { ExecutionOutcome::Failed };
-                                        return Ok(failed_result_with_evidence(id, outcome, error, &request.limits, evidence));
+                                        return Ok(failed_result_with_evidence(id, outcome, error, &request.limits, evidence).into());
                                     }
                                 };
                                             record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
@@ -977,7 +1018,7 @@ async fn execute_request(
                                 error,
                                 &request.limits,
                                 evidence,
-                            ))
+                            ).into())
                         }
                     }};
                     (result, "builtin")
@@ -1041,18 +1082,23 @@ async fn execute_request(
     // debited their observed bytes while running.
     let total_observed = budget.observed_bytes.fetch_add(observed, Ordering::Relaxed) + observed;
     if total_observed > request.limits.combined_observed_bytes {
-        return Ok(failed_result_with_output_evidence(
-            id,
-            ExecutionOutcome::Failed,
-            FlintError::new(
-                ErrorCode::OutputLimitExceeded,
-                "combined output limit exceeded",
+        return Ok(InternalExecutionOutcome {
+            result: failed_result_with_output_evidence(
+                id,
+                ExecutionOutcome::Failed,
+                FlintError::new(
+                    ErrorCode::OutputLimitExceeded,
+                    "combined output limit exceeded",
+                ),
+                &request.limits,
+                stdout,
+                stderr,
+                evidence,
             ),
-            &request.limits,
-            stdout,
-            stderr,
-            evidence,
-        ));
+            environment: variables,
+            cwd,
+            status: last_code,
+        });
     }
     let result = ExecutionResult {
         execution_id: id.clone(),
@@ -1085,7 +1131,12 @@ async fn execute_request(
             bytes: result.stderr.retained.clone(),
         })
         .await;
-    Ok(result)
+    Ok(InternalExecutionOutcome {
+        result,
+        environment: variables,
+        cwd,
+        status: last_code,
+    })
 }
 
 /// One output struct per `$(...)` body: the splice payload (captured stdout
@@ -1128,19 +1179,12 @@ enum SubstitutionFailure {
 async fn run_command_substitutions(
     raw: &str,
     id: &str,
-    cwd: &std::path::Path,
     request: &ExecutionRequest,
     services: &RuntimeServices,
     cancel_reason: &Arc<AtomicU8>,
     evidence: &mut Vec<EvidenceEvent>,
     budget: &ExecutionBudget,
-    // The enclosing shell's variable state at substitution time: the nested
-    // body sees a SNAPSHOT (embedded clones state.env per word), so inner
-    // assignments cannot leak outward.
-    variables: &BTreeMap<String, String>,
-    // The enclosing shell's last completed pipeline status: the nested body's
-    // `$?` starts here, exactly as embedded's `sub_state = state.clone()` does.
-    outer_status: i32,
+    state: &mut NestedShellState,
 ) -> Result<Vec<SubstitutionOutput>, SubstitutionFailure> {
     let mut outputs = Vec::new();
     for body in command_substitutions(raw).map_err(|error| SubstitutionFailure::Execution {
@@ -1160,9 +1204,9 @@ async fn run_command_substitutions(
         nested_limits.stderr_retained_bytes = nested_limits.stderr_retained_bytes.max(semantic_retention);
         let nested_request = ExecutionRequest {
             script: body,
-            cwd: cwd.to_path_buf(),
+            cwd: state.cwd.clone(),
             state_root: request.state_root.clone(),
-            environment: variables.clone(),
+            environment: state.variables.clone(),
             limits: nested_limits,
             correlation: request.correlation.clone(),
         };
@@ -1199,41 +1243,47 @@ async fn run_command_substitutions(
             cancel_reason.clone(),
             broadcast::channel(64).0,
             budget,
-            outer_status,
+            state.status,
         ))
         .await;
         relay_done.store(true, Ordering::Release);
         relay.abort();
-        let nested = nested.map_err(|error| SubstitutionFailure::Execution {
+        let outcome = nested.map_err(|error| SubstitutionFailure::Execution {
             outcome: ExecutionOutcome::Failed,
             error,
         })?;
         // Nested evidence joins the outer result in assignment order: every
         // sequence was already assigned globally at record time, so the merge
         // is a plain append — no post-hoc renumbering anywhere.
-        evidence.extend(nested.evidence);
-        match nested.outcome {
+        evidence.extend(outcome.result.evidence);
+        match outcome.result.outcome {
             // A nonzero inner status does NOT fail the outer command — bash
             // splices the captured output and carries on.
-            ExecutionOutcome::Completed => outputs.push(SubstitutionOutput {
-                result: SubstitutionResult {
-                    stdout: String::from_utf8_lossy(&nested.stdout.retained).into_owned(),
-                    status: nested.shell_exit_code.unwrap_or(0),
-                },
-                stderr: nested.stderr.retained,
-            }),
+            ExecutionOutcome::Completed => {
+                let status = outcome.result.shell_exit_code.unwrap_or(0);
+                state.variables = outcome.environment;
+                state.cwd = outcome.cwd;
+                state.status = outcome.status;
+                outputs.push(SubstitutionOutput {
+                    result: SubstitutionResult {
+                        stdout: String::from_utf8_lossy(&outcome.result.stdout.retained).into_owned(),
+                        status,
+                    },
+                    stderr: outcome.result.stderr.retained,
+                });
+            }
             ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut => {
                 return Err(SubstitutionFailure::Cancelled);
             }
-            outcome => {
+            res_outcome => {
                 return Err(SubstitutionFailure::Execution {
-                    error: nested.runtime_error.unwrap_or_else(|| {
+                    error: outcome.result.runtime_error.unwrap_or_else(|| {
                         FlintError::new(
                             ErrorCode::InternalError,
                             "nested command substitution failed",
                         )
                     }),
-                    outcome,
+                    outcome: res_outcome,
                 });
             }
         }

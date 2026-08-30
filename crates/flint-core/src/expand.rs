@@ -486,10 +486,7 @@ fn special_parameter(
                 name as char
             ),
         )
-        .at(Span {
-            start: word.span.start + at,
-            end: word.span.start + at + 2,
-        })
+        .at(word.span_at(at, 2))
     })?;
     Ok(value.map(|value| (value, 2)))
 }

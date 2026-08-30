@@ -8,6 +8,7 @@ fn word(raw: &str) -> Word {
             start: 0,
             end: raw.len(),
         },
+        offsets: Vec::new(),
     }
 }
 
@@ -410,6 +411,28 @@ fn braced_special_parameters_route_like_bare_ones() {
     // Braced unmodelled forms refuse with the same honesty as bare ones.
     let error = expand_word(&word("${0}"), &mut context, &[], &mut status).unwrap_err();
     assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
+}
+
+#[test]
+fn expansion_error_after_normalized_backtick_preserves_original_span() {
+    let script = flint_core::parse("echo `true`$0").unwrap();
+    let word = &script.lists[0].first.commands[0].words[1];
+    let mut vars = BTreeMap::new();
+    let mut context = ExpansionContext {
+        variables: &mut vars,
+        home: None,
+    };
+    let mut status = ExpansionStatus {
+        current: 0,
+        last_substitution: None,
+    };
+    let substitutions = [SubstitutionResult {
+        stdout: String::new(),
+        status: 0,
+    }];
+    let error = expand_word(word, &mut context, &substitutions, &mut status).unwrap_err();
+    assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
+    assert_eq!(error.span, Some(Span { start: 11, end: 13 }));
 }
 
 #[test]

@@ -44,9 +44,6 @@ fn foundation_rejects_unsupported_constructs() {
     for script in [
         "if true; then echo x; fi",
         "echo x &",
-        // Backticks have no execution path here; the `$(...)` spelling is the
-        // supported form of command substitution.
-        "echo `pwd`",
         // An unclosed substitution must refuse, never truncate.
         "echo $(printf x",
     ] {
@@ -63,6 +60,81 @@ fn foundation_rejects_unsupported_constructs() {
     assert!(check("echo $(printf 'a b' | sort)").is_ok());
     assert!(check("echo $(true && printf ok)").is_ok());
     assert!(check("echo \"pre$(printf mid)post\"").is_ok());
+}
+
+#[test]
+fn c08_backticks_normalize_to_the_existing_substitution_contract() {
+    let active = check("echo `printf nested`").unwrap();
+    assert_eq!(
+        active.lists[0].first.commands[0].words[1].raw,
+        "$(printf nested)"
+    );
+
+    let quoted = check("echo '`printf literal`'").unwrap();
+    assert_eq!(
+        quoted.lists[0].first.commands[0].words[1].raw,
+        "'`printf literal`'"
+    );
+
+    let escaped = check(r"echo \`printf literal\`").unwrap();
+    assert_eq!(
+        escaped.lists[0].first.commands[0]
+            .words
+            .iter()
+            .map(|word| word.raw.as_str())
+            .collect::<Vec<_>>(),
+        vec!["echo", r"\`printf", r"literal\`"]
+    );
+
+    let double_quoted = check(r#"echo "`printf nested`""#).unwrap();
+    assert_eq!(
+        double_quoted.lists[0].first.commands[0].words[1].raw,
+        r#""$(printf nested)""#
+    );
+
+    let attached = check(r#"echo "pre `printf mid`post""#).unwrap();
+    assert_eq!(
+        attached.lists[0].first.commands[0].words[1].raw,
+        r#""pre $(printf mid)post""#
+    );
+
+    let nested = check(r#"echo `echo "$(printf deep)"`"#).unwrap();
+    assert_eq!(
+        nested.lists[0].first.commands[0].words[1].raw,
+        r#"$(echo "$(printf deep)")"#
+    );
+
+    let quoted_hash = check(r#"echo " # `printf nested`""#).unwrap();
+    assert_eq!(
+        quoted_hash.lists[0].first.commands[0].words[1].raw,
+        r#"" # $(printf nested)""#
+    );
+
+    let error = check("echo `printf x").unwrap_err();
+    assert_eq!(error.code, ErrorCode::ParseError);
+    assert_eq!(error.message, "unterminated backtick command substitution");
+    assert_eq!(error.span.unwrap().start, 5);
+}
+
+#[test]
+fn c08_backticks_in_top_level_comments_are_inert_and_spans_stay_source_based() {
+    let script = check("echo before # ignored `\necho `printf after`").unwrap();
+    assert_eq!(script.lists.len(), 2);
+    assert_eq!(
+        script.lists[1].first.commands[0].words[1].raw,
+        "$(printf after)"
+    );
+
+    let source = "echo `true`; echo after";
+    let script = parse(source).unwrap();
+    let first = &script.lists[0].first.commands[0];
+    assert_eq!(first.words[1].span.start, 5);
+    assert_eq!(first.words[1].span.end, 11);
+    let second = &script.lists[1].first.commands[0];
+    let start = source.find("echo after").unwrap();
+    assert_eq!(second.span.start, start);
+    assert_eq!(second.span.end, source.len());
+    assert_eq!(second.words[0].span.start, start);
 }
 
 #[test]
