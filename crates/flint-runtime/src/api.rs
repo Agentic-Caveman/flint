@@ -896,7 +896,7 @@ async fn execute_request(
                                     error,
                                     &request.limits,
                                     evidence,
-                                ));
+                                ).into());
                             }
                         }
                     } else {
@@ -911,7 +911,7 @@ async fn execute_request(
                                 error,
                                 &request.limits,
                                 evidence,
-                            ));
+                            ).into());
                         }
                     };
                     let mut effects = match interpret_builtin_effects(&name, &args) {
@@ -923,7 +923,7 @@ async fn execute_request(
                                 error,
                                 &request.limits,
                                 evidence,
-                            ));
+                            ).into());
                         }
                     };
                     if let Some(plan) = &archive_plan {
@@ -1008,7 +1008,7 @@ async fn execute_request(
                             for invocation in plan.invocations {
                                 let invocation_effects = match interpret_builtin_effects(&plan.command, &invocation) {
                                     Ok(effects) => effects,
-                                    Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence)),
+                                    Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence).into()),
                                 };
                                 for authorization in builtin_authorizations(&id, &plan.command, &invocation_effects, &pipeline_cwd, &filesystem)? {
                                     let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
