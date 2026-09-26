@@ -252,7 +252,12 @@ impl FileSystem {
         let path = Path::new(pattern);
         let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-        let name_start = pattern.rfind(['/', '\\']).map(|index| pattern[..index].chars().count() + 1).unwrap_or(0);
+        #[cfg(windows)]
+        let prefix_end = pattern.rfind(['/', '\\']).map(|index| index + 1).unwrap_or(0);
+        #[cfg(not(windows))]
+        let prefix_end = pattern.rfind('/').map(|index| index + 1).unwrap_or(0);
+        let path_prefix = &pattern[..prefix_end];
+        let name_start = path_prefix.chars().count();
         let name_mask = mask.get(name_start..).unwrap_or(&[]);
         // Wildcard-parent traversal remains C21. Preserve the existing
         // standalone behavior here rather than broadening this batch.
@@ -261,7 +266,11 @@ impl FileSystem {
         }
         let mut matches = self.read_dir(cwd, parent)?.into_iter()
             .filter(|entry| entry.file_name().and_then(|value| value.to_str()).map(|value| glob_match_masked(name, name_mask, value)).unwrap_or(false))
-            .map(|entry| if parent == Path::new(".") { entry.file_name().unwrap().to_string_lossy().into_owned() } else { parent.join(entry.file_name().unwrap()).to_string_lossy().into_owned() })
+            .map(|entry| {
+                let name = entry.file_name().expect("directory entries have names");
+                let path = format!("{path_prefix}{}", name.to_string_lossy());
+                shell_pathname(Path::new(&path))
+            })
             .collect::<Vec<_>>();
         matches.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         if matches.is_empty() { matches.push(pattern.to_string()); }
@@ -312,6 +321,18 @@ pub fn is_null(path: &Path) -> bool {
 
 fn absolute(cwd: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) }
+}
+
+fn shell_pathname(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        path.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        path.into_owned()
+    }
 }
 
 fn lexically_normalize(path: &Path) -> PathBuf {

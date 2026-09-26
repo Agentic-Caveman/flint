@@ -327,3 +327,55 @@ async fn recursive_operations_never_follow_directory_symlinks() {
     assert!(!workspace.path().join("link").exists());
     assert_eq!(std::fs::read(workspace.path().join("real/secret.txt")).unwrap(), b"safe");
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn glob_expansion_renders_windows_paths_with_shell_slashes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let directory = workspace.path().join("CaseDir");
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join("Inside.txt"), "inside").unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request("echo CaseDir/*.txt", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert_eq!(result.stdout.retained, b"CaseDir/Inside.txt\n");
+
+    let result = host
+        .runtime()
+        .execute(request("echo CaseDir/./*.txt", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.stdout.retained, b"CaseDir/./Inside.txt\n");
+
+    let absolute_workspace = workspace.path().to_string_lossy().replace('\\', "/");
+    let result = host
+        .runtime()
+        .execute(
+            request(
+                &format!("echo \"{absolute_workspace}/CaseDir/\"*.txt"),
+                workspace.path(),
+                state.path(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.stdout.retained, format!("{absolute_workspace}/CaseDir/Inside.txt\n").as_bytes());
+}
