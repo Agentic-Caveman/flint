@@ -388,3 +388,55 @@ async fn archive_creation_rejects_entries_inserted_after_authorization() {
     assert!(inserted.exists());
     assert!(!file_read_paths(&requests.lock().unwrap()).contains(&inserted));
 }
+
+/// Windows junctions are reparse points that must be detected by attribute,
+/// not by `file_type().is_symlink()` alone: whether a junction reports as an
+/// ordinary symlink is toolchain-dependent, and non-symlink reparse types
+/// never report as one. The shared reparse check is the same detection the
+/// `du` traversal was converged onto. A collector relying on `is_symlink()`
+/// alone would follow an unapproved junction wherever it reports as a plain
+/// directory: the archive would gain aliased members read through a path no
+/// authorization step had examined.
+#[cfg(windows)]
+#[tokio::test]
+async fn archive_creation_refuses_windows_junction_descendants() {
+    for command in ["zip bundle.zip sources", "tar -cf bundle.tar sources"] {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let sources = workspace.path().join("sources");
+        let real = sources.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("data.bin"), vec![b'x'; 1024]).unwrap();
+        let junction = sources.join("junction");
+        let junction_arg = junction.to_string_lossy().into_owned();
+        let target_arg = real.to_string_lossy().into_owned();
+        let output = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", &junction_arg, &target_arg])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "could not create test junction: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let requests = Arc::new(Mutex::new(Vec::new()));
+
+        let result = runtime("never-denied.bin", requests)
+            .execute(request(command, workspace.path(), state.path()))
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, ExecutionOutcome::Failed, "command: {command}");
+        let error = result.runtime_error.expect("a failed archive must carry its error");
+        assert_eq!(error.code, ErrorCode::IoDenied, "command: {command}");
+        assert!(
+            error.message.contains("junction"),
+            "the refusal must name the junction, got: {} ({command})",
+            error.message
+        );
+        assert!(
+            !workspace.path().join(if command.starts_with("zip") { "bundle.zip" } else { "bundle.tar" }).exists(),
+            "no archive may be written from a tree containing an unapproved junction: {command}"
+        );
+    }
+}

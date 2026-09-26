@@ -1989,7 +1989,7 @@ async fn collect_authorized_archive_entries(
         }
 
         let metadata = filesystem.entry_metadata(cwd, &source)?;
-        if metadata.file_type().is_symlink() {
+        if crate::filesystem::is_reparse_point(&metadata) {
             return Err(crate::archive::unsafe_entry(&source.to_string_lossy()));
         }
         if metadata.is_dir() {
