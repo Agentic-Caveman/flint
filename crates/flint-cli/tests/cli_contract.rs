@@ -123,7 +123,11 @@ fn run_structural_and_capability_errors_use_canonical_classes() {
     let value: serde_json::Value = serde_json::from_slice(&denied.stdout).unwrap();
     assert_eq!(value["ok"], true);
     assert_eq!(value["result"]["outcome"], "denied");
-    assert_eq!(value["result"]["runtimeError"]["code"], "capability_required");
+    assert_eq!(value["result"]["runtimeError"]["code"], "capability_unknown");
+    assert_eq!(
+        value["result"]["runtimeError"]["steer"]["kind"],
+        "unknown_command"
+    );
 }
 
 #[test]

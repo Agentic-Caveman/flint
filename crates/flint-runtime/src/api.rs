@@ -660,6 +660,16 @@ async fn execute_request(
                         "builtin",
                     )
                 } else if !FOUNDATION_BUILTINS.contains(&name.as_str()) {
+                    if let Some(error) = unsupported_command_error(&name) {
+                        return Ok(failed_result_with_evidence(
+                            id,
+                            ExecutionOutcome::Failed,
+                            error,
+                            &request.limits,
+                            evidence,
+                        )
+                        .into());
+                    }
                     let resolution = services
                         .capabilities
                         .resolve(CapabilityRequest {
@@ -719,16 +729,10 @@ async fn execute_request(
                             ).into());
                         }
                         CapabilityResolution::Unknown => {
-                            let error = FlintError::new(
-                                ErrorCode::CapabilityUnknown,
-                                format!("{name} is not a known Flint capability"),
-                            )
-                            .construct("command")
-                            .with_steer(Steer::new("request_capability").detail("command", &name));
                             return Ok(failed_result_with_evidence(
                                 id,
                                 ExecutionOutcome::Denied,
-                                error,
+                                unknown_capability_error(&name),
                                 &request.limits,
                                 evidence,
                             ).into());
@@ -1459,6 +1463,75 @@ fn capability_resolution_name(resolution: &CapabilityResolution) -> &'static str
     }
 }
 
+fn unsupported_command_error(command: &str) -> Option<FlintError> {
+    let substitute = [
+        ("Get-ChildItem", "ls"),
+        ("Get-Content", "cat"),
+        ("Get-Location", "pwd"),
+        ("Select-String", "grep"),
+    ]
+    .iter()
+    .find_map(|(head, builtin)| command.eq_ignore_ascii_case(head).then_some(*builtin));
+    if let Some(builtin) = substitute {
+        return Some(
+            FlintError::new(
+                ErrorCode::UnsupportedConstruct,
+                format!("PowerShell cmdlet {command} is unsupported; use {builtin}"),
+            )
+            .construct("command")
+            .with_steer(
+                Steer::new("use_builtin")
+                    .command(builtin)
+                    .detail("command", command),
+            ),
+        );
+    }
+
+    let shell_form = matches!(
+        command,
+        "command" | "read" | "exit" | "eval" | "set" | "source" | "[["
+    );
+    let unsupported_powershell = [
+        "ForEach-Object",
+        "Get-Date",
+        "Out-String",
+        "Select-Object",
+        "Start-Process",
+    ]
+    .iter()
+    .any(|head| command.eq_ignore_ascii_case(head));
+    if !shell_form && !unsupported_powershell {
+        return None;
+    }
+
+    let message = if shell_form {
+        format!("{command} shell semantics are unsupported by Flint")
+    } else {
+        format!("PowerShell cmdlet {command} is unsupported by Flint")
+    };
+    Some(
+        FlintError::new(ErrorCode::UnsupportedConstruct, message)
+            .construct("command")
+            .with_steer(
+                Steer::new("rewrite_command")
+                    .detail("command", command)
+                    .detail(
+                        "supportedAlternative",
+                        "rewrite using Flint's supported shell subset",
+                    ),
+            ),
+    )
+}
+
+fn unknown_capability_error(command: &str) -> FlintError {
+    FlintError::new(
+        ErrorCode::CapabilityUnknown,
+        format!("{command} is not a known Flint capability"),
+    )
+    .construct("command")
+    .with_steer(Steer::new("unknown_command").detail("command", command))
+}
+
 fn policy_decision_name(decision: &PolicyDecision) -> &'static str {
     match decision {
         PolicyDecision::Allow => "allow",
@@ -1810,6 +1883,9 @@ async fn run_xargs_capability(
     cancel_reason: &AtomicU8,
     budget: &ExecutionBudget,
 ) -> Result<BuiltinOutput, FlintError> {
+    if let Some(error) = unsupported_command_error(command) {
+        return Err(error);
+    }
     let resolution = services
         .capabilities
         .resolve(CapabilityRequest {
@@ -1832,12 +1908,7 @@ async fn run_xargs_capability(
             return Err(FlintError::new(ErrorCode::PolicyDenied, reason).construct("command"))
         }
         CapabilityResolution::Unknown => {
-            return Err(FlintError::new(
-                ErrorCode::CapabilityUnknown,
-                format!("{command} is not a known Flint capability"),
-            )
-            .construct("command")
-            .with_steer(Steer::new("request_capability").detail("command", command)))
+            return Err(unknown_capability_error(command))
         }
     };
     match services

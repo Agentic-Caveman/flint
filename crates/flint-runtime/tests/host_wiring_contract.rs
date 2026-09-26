@@ -127,13 +127,149 @@ async fn unknown_command_consults_the_capability_resolver() {
         .unwrap();
 
     assert_eq!(result.outcome, ExecutionOutcome::Denied);
-    assert_eq!(
-        result.runtime_error.unwrap().code,
-        ErrorCode::CapabilityUnknown
-    );
+    let error = result.runtime_error.unwrap();
+    assert_eq!(error.code, ErrorCode::CapabilityUnknown);
+    assert_eq!(error.steer.unwrap().kind, "unknown_command");
     assert_eq!(requests.lock().unwrap()[0].command, "missing-tool");
     assert_eq!(result.evidence, *evidence.lock().unwrap());
     assert_eq!(result.evidence[0].kind, "capability_resolution");
+
+    let xargs_result = runtime
+        .execute(request(
+            "printf x | xargs missing-tool",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(xargs_result.outcome, ExecutionOutcome::Denied);
+    let error = xargs_result.runtime_error.unwrap();
+    assert_eq!(error.code, ErrorCode::CapabilityUnknown);
+    assert_eq!(error.steer.unwrap().kind, "unknown_command");
+    assert_eq!(requests.lock().unwrap()[1].command, "missing-tool");
+}
+
+#[tokio::test]
+async fn known_unavailable_host_capabilities_still_request_a_grant() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            resolution: CapabilityResolution::KnownUnavailable(CapabilityRequest {
+                execution_id: String::new(),
+                command: "known-tool".into(),
+            }),
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+
+    let result = runtime
+        .execute(request("known-tool", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Denied);
+    let error = result.runtime_error.unwrap();
+    assert_eq!(error.code, ErrorCode::CapabilityRequired);
+    assert_eq!(error.steer.unwrap().kind, "request_capability");
+}
+
+#[tokio::test]
+async fn unsupported_shell_commands_never_reach_capability_resolution() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: requests.clone(),
+            resolution: CapabilityResolution::Unknown,
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+
+    for (script, steer_kind, suggested_command) in [
+        ("command -v cargo", "rewrite_command", None),
+        ("echo ok && read value", "rewrite_command", None),
+        ("exit 0", "rewrite_command", None),
+        ("eval 'echo ok'", "rewrite_command", None),
+        ("set -e", "rewrite_command", None),
+        ("source file", "rewrite_command", None),
+        ("[[ -f file ]]", "rewrite_command", None),
+        ("name=source; $name file", "rewrite_command", None),
+        ("echo $(source file)", "rewrite_command", None),
+        ("printf x | xargs source file", "rewrite_command", None),
+        ("printf x | xargs Get-ChildItem", "use_builtin", Some("ls")),
+        ("Get-ChildItem src", "use_builtin", Some("ls")),
+        ("get-childitem src", "use_builtin", Some("ls")),
+        ("FOREACH-OBJECT", "rewrite_command", None),
+        ("GET-CONTENT file", "use_builtin", Some("cat")),
+        ("gEt-DaTe", "rewrite_command", None),
+        ("GET-LOCATION", "use_builtin", Some("pwd")),
+        ("OUT-STRING", "rewrite_command", None),
+        ("SELECT-OBJECT", "rewrite_command", None),
+        ("select-string needle", "use_builtin", Some("grep")),
+        ("START-PROCESS tool", "rewrite_command", None),
+        ("echo ok && GET-LOCATION", "use_builtin", Some("pwd")),
+        ("printf x | xargs Select-String needle", "use_builtin", Some("grep")),
+        ("printf x | xargs ForEach-Object", "rewrite_command", None),
+    ] {
+        let result = runtime
+            .execute(request(script, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Failed, "{script}");
+        let error = result.runtime_error.unwrap();
+        assert_eq!(error.code, ErrorCode::UnsupportedConstruct, "{script}");
+        let steer = error.steer.unwrap();
+        assert_eq!(steer.kind, steer_kind, "{script}");
+        assert_eq!(steer.command.as_deref(), suggested_command, "{script}");
+        if suggested_command.is_none() {
+            assert_eq!(
+                steer.details.get("supportedAlternative").map(String::as_str),
+                Some("rewrite using Flint's supported shell subset"),
+                "{script}"
+            );
+        }
+        assert!(requests.lock().unwrap().is_empty(), "{script}");
+    }
+}
+
+#[tokio::test]
+async fn unconfigured_local_commands_are_unknown_even_when_capitalized() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    for script in [
+        "NewTool",
+        "frobnicate-3000",
+        "powershell.exe -NoProfile -Command \"Get-ChildItem\"",
+    ] {
+        let result = host
+            .runtime()
+            .execute(request(script, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Denied, "{script}");
+        let error = result.runtime_error.unwrap();
+        assert_eq!(error.code, ErrorCode::CapabilityUnknown, "{script}");
+        assert_eq!(error.steer.unwrap().kind, "unknown_command", "{script}");
+    }
 }
 
 #[tokio::test]
@@ -281,7 +417,7 @@ async fn local_capability_registry_runs_a_pinned_external_process() {
     let registry = serde_json::json!({
         "schemaVersion": 1,
         "commands": {
-            "tool": {
+            "NewTool": {
                 "executable": executable,
                 "sha256": file_sha256(&executable),
                 "environment": { "FLINT_EXTERNAL_PROBE": "1" }
@@ -304,7 +440,7 @@ async fn local_capability_registry_runs_a_pinned_external_process() {
     let result = host
         .runtime()
         .execute(request(
-            "tool external_process_probe_child --exact --nocapture",
+            "NewTool external_process_probe_child --exact --nocapture",
             workspace.path(),
             state.path(),
         ))

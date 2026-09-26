@@ -255,7 +255,7 @@ impl CapabilityResolver for LocalCapabilities {
             .get(&request.command)
             .cloned()
             .map(CapabilityResolution::Granted)
-            .unwrap_or(CapabilityResolution::KnownUnavailable(request)))
+            .unwrap_or(CapabilityResolution::Unknown))
     }
 }
 struct LocalEvidenceSink {

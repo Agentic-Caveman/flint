@@ -987,6 +987,53 @@ Unsupported constructs receive a typed error and sanctioned alternative where on
 - Validation and execution use the same parser and language profile.
 - Formatting differences do not alter policy classification unexpectedly.
 
+### 12.5 Unsupported shell semantics and external capabilities
+
+Flint distinguishes unsupported language behavior from a missing external
+executable capability. Shell syntax and shell-state/control forms such as
+`command`, `read`, `exit`, `eval`, `set`, `source`, and `[[` must not be treated
+as grantable external programs merely because they are absent from the active
+profile's builtin registry. When the requested shell semantics are unsupported,
+the result is `unsupported_construct`, with a rewrite or supported alternative
+where one exists; it must not carry a `request_capability` steer or imply that
+a user grant can implement the missing semantics. Listing a form here does not
+require that Flint implement it or override an explicit prohibition elsewhere.
+
+Classification applies wherever commands are dispatched, including later list
+and pipeline commands, substitutions, expanded command names, and nested `xargs`
+invocations. A first-word-only syntax check is insufficient. PowerShell and DOS
+compatibility forms follow their documented alias or refusal contracts rather
+than automatically becoming executable acquisition requests.
+
+Ordinary external utilities remain eligible for explicit capability resolution.
+For example, a missing internal `sed` or `awk` implementation does not make a
+configured external executable invalid. Unsupported options or programs within
+an implemented builtin retain that builtin's documented refusal behavior;
+builtins do not silently fall back to external executables.
+
+An unresolved ordinary command without executable or acquisition evidence must
+receive an honest unknown-command outcome without an acquisition steer. It must
+not be classified as a known external capability merely because a registry lookup
+missed. Internal capability-key spelling constraints must not turn ordinary
+command input into a malformed-metadata error; validation of actual capability
+records remains required. Explicit grants and host-provided resolution retain
+their authority boundaries. This contract introduces neither ambient PATH
+discovery nor automatic execution through PowerShell.
+
+**Implementation status (2026-09-07):** This is the intended contract, not a claim
+of completed foundation coverage. Source inspection found that the standalone
+local host currently routes the shell forms above through capability resolution
+and reports unconfigured names as `capability_required` with `request_capability`.
+A fresh CLI probe with an empty registry confirmed that this also affects
+`Get-ChildItem`, `Get-ChildItem src`, `NewTool`,
+`powershell.exe -NoProfile -Command "Get-ChildItem"`, and `frobnicate-3000`.
+Standalone has no equivalent lowercase-only capability-name validator; these
+inputs encounter the local resolver's blanket `KnownUnavailable` classification.
+Correction and executable acceptance coverage are tracked by pending C14/C15 in
+[the convergence plan](docs/FLINT_CONVERGENCE_PLAN.md#c14c15-classification-clarification--2026-09-07).
+The target builtin families below remain distinct from the implemented foundation
+builtin list in section 43.
+
 ---
 
 ## 13. Builtin Strategy
@@ -2183,6 +2230,28 @@ Maintain:
 A release may not tune against the holdout and then continue calling it a holdout.
 
 ### 26.4 Taxonomy
+
+Inventory normalization is not behavioral replay. Maintain separate exact
+invocation inputs for semantic grading and normalized keys for grouping,
+counting, deduplication, and reporting. Never execute a normalized inventory key
+as though it were the invocation originally observed. Behavioral fixtures retain
+case, executable suffixes, paths, quoting, and relevant arguments: statistics
+may group `Get-ChildItem` under `get-childitem`, but a fixture for the former must
+reach production with its original spelling. The same applies to `powershell.exe`
+versus `powershell`. Grade classification, error, and steer as well as acquisition
+behavior; absence of an approval request alone does not prove semantic fidelity.
+Respect privacy and execution boundaries by using inert fixtures or in-memory
+comparisons rather than indiscriminate raw-history persistence or execution.
+
+**Implementation status (2026-09-07):** The standalone miner's
+`literalCommandHeadsByUniqueCommand` and `literalCommandHeadsByInvocation` fields
+currently contain normalized heads. Their "literal" label distinguishes direct
+from delegated/effective commands, not exact spelling. Clarifying those fields
+and separating representations for shared behavioral grading are pending T01/T02
+acceptance work in the convergence plan. The existing standalone executed corpus
+uses curated inert fixtures; no normalized-histogram replay defect was established
+in that suite. Focused literal classification tests belong to C14/C15 before
+their later incorporation into shared proof tooling.
 
 Every trace is tagged by:
 
@@ -3637,7 +3706,8 @@ fetch tar zip unzip true false
 Supported options are intentionally narrow:
 
 - `printf`: format plus `%s`, `%d`, `%c`, `%%`, and backslash escapes.
-- `echo`: `-n` only.
+- `echo`: only an exact leading `-n` is parsed as an option; later `-n` and
+  other dash-prefixed words are literal operands.
 - `ls`: `-a`, `-A`, `-d`, `-1`, and combinations; plain listings are
   newline-delimited, and multiple operands list files first followed by
   labelled directory sections.
@@ -3668,8 +3738,9 @@ Supported options are intentionally narrow:
 - `unzip`: `unzip ARCHIVE [-d DIR]`.
 - `fetch`: `fetch [-o PATH] URL`; only `http` and `https`.
 
-Every unlisted option returns `unsupported_option`. Builtins never invoke external
-programs. Pipelines use bounded Tokio channels. Redirections apply left-to-right.
+Every unlisted option for other builtins returns `unsupported_option`. Builtins
+never invoke external programs. Pipelines use bounded Tokio channels.
+Redirections apply left-to-right.
 `/dev/null` and `NUL` resolve to the same virtual null device on every platform.
 
 `grep` uses Rust `regex` syntax for default and `-E` modes; `-F` is literal. Its
