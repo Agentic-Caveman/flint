@@ -379,3 +379,66 @@ async fn glob_expansion_renders_windows_paths_with_shell_slashes() {
     assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
     assert_eq!(result.stdout.retained, format!("{absolute_workspace}/CaseDir/Inside.txt\n").as_bytes());
 }
+
+#[tokio::test]
+async fn glob_with_missing_parent_preserves_pattern_and_continues() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::create_dir(workspace.path().join("CaseDir")).unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "printf '<%s>\\n' MissingDir/*.RS; printf '<%s>\\n' CaseDir/MissingDir/*.RS; echo survived",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert_eq!(
+        result.stdout.retained,
+        b"<MissingDir/*.RS>\n<CaseDir/MissingDir/*.RS>\nsurvived\n"
+    );
+    assert!(result.stderr.retained.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn glob_with_missing_tail_through_outside_junction_is_denied() {
+    use std::process::Command;
+
+    let parent = tempfile::tempdir().unwrap();
+    let workspace = parent.path().join("workspace");
+    let outside = parent.path().join("outside");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let junction = workspace.join("Escape");
+    let junction_arg = junction.to_string_lossy().into_owned();
+    let outside_arg = outside.to_string_lossy().into_owned();
+    let output = Command::new("cmd")
+        .args(["/c", "mklink", "/J", &junction_arg, &outside_arg])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "could not create test junction: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let filesystem = flint_runtime::filesystem::FileSystem::new(&workspace).unwrap();
+    let error = filesystem
+        .glob(&workspace, "Escape/MissingDir/*.RS")
+        .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
+}

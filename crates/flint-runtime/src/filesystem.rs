@@ -264,7 +264,15 @@ impl FileSystem {
         if parent.to_string_lossy().chars().any(|ch| matches!(ch, '*' | '?' | '[')) {
             return Ok(vec![pattern.to_string()]);
         }
-        let mut matches = self.read_dir(cwd, parent)?.into_iter()
+        let entries = match self.read_dir(cwd, parent) {
+            Ok(entries) => entries,
+            Err(error) if error.io_failure == Some(IoFailure::NotFound) => {
+                self.ensure_missing_path_is_confined(cwd, parent)?;
+                Vec::new()
+            }
+            Err(error) => return Err(error),
+        };
+        let mut matches = entries.into_iter()
             .filter(|entry| entry.file_name().and_then(|value| value.to_str()).map(|value| glob_match_masked(name, name_mask, value)).unwrap_or(false))
             .map(|entry| {
                 let name = entry.file_name().expect("directory entries have names");
@@ -279,6 +287,29 @@ impl FileSystem {
 
     fn ensure_within(&self, candidate: &Path) -> Result<(), FlintError> {
         if candidate.starts_with(&self.root) { Ok(()) } else { Err(denied(candidate)) }
+    }
+
+    fn ensure_missing_path_is_confined(&self, cwd: &Path, path: &Path) -> Result<(), FlintError> {
+        let candidate = absolute(cwd, path);
+        let mut ancestor = candidate.as_path();
+        loop {
+            match fs::canonicalize(ancestor) {
+                Ok(canonical) => return self.ensure_within(&canonical),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match fs::symlink_metadata(ancestor) {
+                        Ok(metadata) if is_reparse_point(&metadata) => return Err(denied(ancestor)),
+                        Ok(_) => return Err(io_error_for_path(ancestor, error)),
+                        Err(metadata_error)
+                            if metadata_error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(metadata_error) => {
+                            return Err(io_error_for_path(ancestor, metadata_error))
+                        }
+                    }
+                    ancestor = ancestor.parent().ok_or_else(|| denied(&candidate))?;
+                }
+                Err(error) => return Err(io_error_for_path(ancestor, error)),
+            }
+        }
     }
 
     fn atomic_replace(&self, target: &Path, bytes: &[u8]) -> Result<(), FlintError> {
@@ -383,6 +414,19 @@ fn has_non_directory_ancestor(path: &Path) -> bool {
         }
     }
     false
+}
+
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    let is_symlink = metadata.file_type().is_symlink();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        is_symlink || metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        is_symlink
+    }
 }
 
 enum GlobToken {
