@@ -3705,7 +3705,13 @@ fetch tar zip unzip : true false
 
 Supported options are intentionally narrow:
 
-- `printf`: format plus `%s`, `%d`, `%c`, `%%`, and backslash escapes.
+- `printf`: `%s`, `%d`, `%c`, `%%`, and backslash escapes. `%d` accepts signed
+  decimal, leading-zero octal, and `0x`/`0X` hexadecimal; invalid input prints
+  its parsed numeric prefix (or `0`), writes a diagnostic, and returns status
+  1; overflow saturates at the signed 64-bit limit and does the same. `%c`
+  writes the first argument byte, or NUL for an empty or missing argument.
+  Escapes include `\a`, `\b`, `\e`/`\E`, `\f`, `\n`, `\r`, `\t`, `\v`, `\\`,
+  and `\0` followed by up to two octal digits; unknown escapes remain literal.
 - `echo`: only an exact leading `-n` is parsed as an option; later `-n` and
   other dash-prefixed words are literal operands.
 - `ls`: `-a`, `-A`, `-d`, `-1`, and combinations; plain listings are

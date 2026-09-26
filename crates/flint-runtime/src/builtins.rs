@@ -961,20 +961,111 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-fn printf_bytes(format: &str, values: &[String]) -> Result<Vec<u8>, FlintError> {
+fn printf_integer(value: &str) -> (i64, Option<&'static str>) {
+    let value = value.trim_start();
+    let (negative, value) = if let Some(value) = value.strip_prefix('-') {
+        (true, value)
+    } else {
+        (false, value.strip_prefix('+').unwrap_or(value))
+    };
+    let bytes = value.as_bytes();
+    let (radix, start) = if bytes.starts_with(b"0x") || bytes.starts_with(b"0X") {
+        (16u32, 2)
+    } else if bytes.first() == Some(&b'0') {
+        (8, 0)
+    } else {
+        (10, 0)
+    };
+    let limit = if negative {
+        i64::MAX as u128 + 1
+    } else {
+        i64::MAX as u128
+    };
+    let mut number = 0u128;
+    let mut overflow = false;
+    let mut end = start;
+    while let Some(byte) = bytes.get(end) {
+        let digit = match byte {
+            b'0'..=b'9' => u32::from(byte - b'0'),
+            b'a'..=b'f' => u32::from(byte - b'a') + 10,
+            b'A'..=b'F' => u32::from(byte - b'A') + 10,
+            _ => break,
+        };
+        if digit >= radix {
+            break;
+        }
+        number = match number
+            .checked_mul(u128::from(radix))
+            .and_then(|number| number.checked_add(u128::from(digit)))
+        {
+            Some(number) => number,
+            None => {
+                overflow = true;
+                u128::MAX
+            }
+        };
+        end += 1;
+    }
+    if end == start {
+        return (0, Some("invalid number"));
+    }
+
+    let out_of_range = overflow || number > limit;
+    let number = if out_of_range {
+        if negative { i64::MIN } else { i64::MAX }
+    } else if negative && number == limit {
+        i64::MIN
+    } else if negative {
+        -(number as i64)
+    } else {
+        number as i64
+    };
+    let error = if out_of_range {
+        Some("Numerical result out of range")
+    } else if end < bytes.len() {
+        Some(if radix == 8 && matches!(bytes[end], b'8' | b'9') {
+            "invalid octal number"
+        } else {
+            "invalid number"
+        })
+    } else {
+        None
+    };
+    (number, error)
+}
+
+fn printf_bytes(format: &str, values: &[String]) -> Result<(Vec<u8>, Vec<u8>, i32), FlintError> {
     let mut out = Vec::new();
+    let mut stderr = Vec::new();
+    let mut status = 0;
     let mut value_index = 0;
     loop {
         let pass_start = value_index;
-        let mut chars = format.chars();
+        let mut chars = format.chars().peekable();
         while let Some(c) = chars.next() {
             if c != '%' {
                 if c == '\\' {
                     match chars.next() {
+                        Some('a') => out.push(0x07),
+                        Some('b') => out.push(0x08),
+                        Some('e' | 'E') => out.push(0x1b),
+                        Some('f') => out.push(0x0c),
                         Some('n') => out.push(b'\n'),
                         Some('t') => out.push(b'\t'),
-                        Some('0') => out.push(0),
+                        Some('r') => out.push(b'\r'),
+                        Some('v') => out.push(0x0b),
                         Some('\\') => out.push(b'\\'),
+                        Some('0') => {
+                            let mut byte = 0u8;
+                            for _ in 0..2 {
+                                let Some(next @ '0'..='7') = chars.peek().copied() else {
+                                    break;
+                                };
+                                chars.next();
+                                byte = byte * 8 + next.to_digit(8).unwrap() as u8;
+                            }
+                            out.push(byte);
+                        }
                         Some(other) => {
                             out.push(b'\\');
                             out.extend(other.to_string().as_bytes());
@@ -989,36 +1080,38 @@ fn printf_bytes(format: &str, values: &[String]) -> Result<Vec<u8>, FlintError> 
             match chars.next() {
                 Some('%') => out.push(b'%'),
                 Some(kind @ ('s' | 'd' | 'c')) => {
-                    let value = values
-                        .get(value_index)
-                        .map(String::as_str)
-                        .unwrap_or_default();
+                    let value = values.get(value_index).map(String::as_str);
                     match kind {
-                        's' => out.extend(value.as_bytes()),
-                        'd' => {
-                            let number = value.parse::<i64>().map_err(|_| {
-                                FlintError::new(ErrorCode::InvalidExpansion, "invalid %d value")
-                            })?;
-                            out.extend(number.to_string().as_bytes());
-                        }
-                        'c' => {
-                            if let Some(character) = value.chars().next() {
-                                out.extend(character.to_string().as_bytes());
+                        's' => out.extend(value.unwrap_or_default().as_bytes()),
+                        'd' => match value {
+                            Some(value) => {
+                                let (number, error) = printf_integer(value);
+                                out.extend(number.to_string().as_bytes());
+                                if let Some(error) = error {
+                                    status = 1;
+                                    stderr.extend(
+                                        format!("printf: {value}: {error}\n").as_bytes(),
+                                    );
+                                }
                             }
+                            None => out.push(b'0'),
+                        },
+                        'c' => {
+                            out.push(value.and_then(|value| value.as_bytes().first().copied()).unwrap_or(0));
                         }
                         _ => unreachable!(),
                     }
                     value_index += 1;
                 }
                 Some(other) => return Err(unsupported_option(&format!("%{other}"))),
-                None => return Err(unsupported_option("trailing %")),
+                None => out.push(b'%'),
             }
         }
         if value_index >= values.len() || value_index == pass_start {
             break;
         }
     }
-    Ok(out)
+    Ok((out, stderr, status))
 }
 
 pub fn run_builtin(
@@ -1061,11 +1154,10 @@ pub(crate) fn run_builtin_with_effects(
         }
         "printf" => {
             let format = args.first().map(String::as_str).unwrap_or_default();
-            Ok(output(
-                printf_bytes(format, &args[args.len().min(1)..])?,
-                0,
-                cwd,
-            ))
+            let (stdout, stderr, status) = printf_bytes(format, &args[args.len().min(1)..])?;
+            let mut result = output(stdout, status, cwd);
+            result.stderr = stderr;
+            Ok(result)
         }
         "pwd" => {
             if let Some(option) = args.iter().find(|value| value.starts_with('-')) { return Err(unsupported_option(option)); }
