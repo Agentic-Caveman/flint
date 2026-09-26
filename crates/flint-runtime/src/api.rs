@@ -1,6 +1,6 @@
 use crate::builtins::{
     interpret_builtin_effects, plan_xargs, run_builtin_with_effects, BuiltinEffects, BuiltinOutput,
-    FOUNDATION_BUILTINS,
+    DuEntrySnapshot, DuPlan, DuTargetSnapshot, DuTraversalSnapshot, FOUNDATION_BUILTINS,
 };
 use crate::evidence::EvidenceEvent;
 use crate::host::{
@@ -1006,6 +1006,38 @@ async fn execute_request(
                     } else {
                         None
                     };
+                    if let Some(plan) = &effects.du_plan {
+                        match collect_authorized_du_traversal(
+                            &id,
+                            &name,
+                            plan,
+                            &pipeline_cwd,
+                            &filesystem,
+                            &services,
+                            &events,
+                            &mut evidence,
+                            &budget.evidence,
+                        )
+                        .await
+                        {
+                            Ok(snapshot) => effects.du_snapshot = Some(snapshot),
+                            Err(error) => {
+                                let outcome = if matches!(error.code, ErrorCode::PolicyDenied) {
+                                    ExecutionOutcome::Denied
+                                } else {
+                                    ExecutionOutcome::Failed
+                                };
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    outcome,
+                                    error,
+                                    &request.limits,
+                                    evidence,
+                                )
+                                .into());
+                            }
+                        }
+                    }
                     let result = if name == "fetch" {
                         let fetch = run_fetch_builtin(
                             &id,
@@ -1072,7 +1104,7 @@ async fn execute_request(
                         if FOUNDATION_BUILTINS.contains(&plan.command.as_str()) {
                             let mut combined = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
                             for invocation in plan.invocations {
-                                let invocation_effects = match interpret_builtin_effects(&plan.command, &invocation) {
+                                let mut invocation_effects = match interpret_builtin_effects(&plan.command, &invocation) {
                                     Ok(effects) => effects,
                                     Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence).into()),
                                 };
@@ -1086,6 +1118,38 @@ async fn execute_request(
                                         let mut error = FlintError::new(code, reason).construct("builtin");
                                         if let Some(steer) = steer { error = error.with_steer(steer); }
                                         return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
+                                    }
+                                }
+                                if let Some(du_plan) = &invocation_effects.du_plan {
+                                    match collect_authorized_du_traversal(
+                                        &id,
+                                        &plan.command,
+                                        du_plan,
+                                        &pipeline_cwd,
+                                        &filesystem,
+                                        &services,
+                                        &events,
+                                        &mut evidence,
+                                        &budget.evidence,
+                                    )
+                                    .await
+                                    {
+                                        Ok(snapshot) => invocation_effects.du_snapshot = Some(snapshot),
+                                        Err(error) => {
+                                            let outcome = if matches!(error.code, ErrorCode::PolicyDenied) {
+                                                ExecutionOutcome::Denied
+                                            } else {
+                                                ExecutionOutcome::Failed
+                                            };
+                                            return Ok(failed_result_with_evidence(
+                                                id,
+                                                outcome,
+                                                error,
+                                                &request.limits,
+                                                evidence,
+                                            )
+                                            .into());
+                                        }
                                     }
                                 }
                                 let result = match run_builtin_with_effects(&plan.command, &invocation, &[], &pipeline_cwd, &filesystem, &invocation_effects) {
@@ -1825,9 +1889,9 @@ fn builtin_authorizations(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "archive authorization updates policy and evidence around filesystem access"
+    reason = "descendant authorization records policy decisions before filesystem access"
 )]
-async fn authorize_archive_descendant(
+async fn authorize_descendant_read(
     execution_id: &str,
     command: &str,
     path: &Path,
@@ -1910,7 +1974,7 @@ async fn collect_authorized_archive_entries(
 
     while let Some((source, name, root)) = pending.pop() {
         if !root {
-            authorize_archive_descendant(
+            authorize_descendant_read(
                 execution_id,
                 command,
                 &source,
@@ -1945,6 +2009,144 @@ async fn collect_authorized_archive_entries(
         }
     }
     Ok(collection)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "du traversal authorizes each discovered path before collecting its metadata"
+)]
+async fn collect_authorized_du_traversal(
+    execution_id: &str,
+    command: &str,
+    plan: &DuPlan,
+    cwd: &Path,
+    filesystem: &crate::filesystem::FileSystem,
+    services: &RuntimeServices,
+    events: &broadcast::Sender<RuntimeEvent>,
+    evidence: &mut Vec<EvidenceEvent>,
+    sequence: &AtomicU64,
+) -> Result<DuTraversalSnapshot, FlintError> {
+    struct Frame {
+        source: PathBuf,
+        display: String,
+        root: bool,
+        initialized: bool,
+        is_directory: bool,
+        children: Vec<PathBuf>,
+        next_child: usize,
+        bytes: u64,
+        entries_postorder: Vec<DuEntrySnapshot>,
+    }
+
+    let mut snapshot = DuTraversalSnapshot::default();
+    for target in &plan.targets {
+        let display = target.trim_end_matches(['/', '\\']).to_string();
+        let mut frames = vec![Frame {
+            source: PathBuf::from(target),
+            display: display.clone(),
+            root: true,
+            initialized: false,
+            is_directory: false,
+            children: Vec::new(),
+            next_child: 0,
+            bytes: 0,
+            entries_postorder: Vec::new(),
+        }];
+        while !frames.is_empty() {
+            if !frames.last().expect("du frame").initialized {
+                let (source, is_root) = {
+                    let frame = frames.last().expect("du frame");
+                    (frame.source.clone(), frame.root)
+                };
+                if !is_root {
+                    authorize_descendant_read(
+                        execution_id,
+                        command,
+                        &source,
+                        cwd,
+                        filesystem,
+                        services,
+                        events,
+                        evidence,
+                        sequence,
+                    )
+                    .await?;
+                }
+                let metadata = filesystem.entry_metadata(cwd, &source)?;
+                let is_reparse = crate::filesystem::is_reparse_point(&metadata);
+                let is_directory = metadata.is_dir() && !is_reparse;
+                let children = if is_directory {
+                    filesystem.read_dir(cwd, &source)?
+                } else {
+                    Vec::new()
+                };
+                let frame = frames.last_mut().expect("du frame");
+                frame.initialized = true;
+                frame.is_directory = is_directory;
+                if is_directory {
+                    frame.children = children;
+                } else if !is_reparse {
+                    frame.bytes = metadata.len();
+                    frame.entries_postorder.push(DuEntrySnapshot {
+                        display: frame.display.clone(),
+                        bytes: metadata.len(),
+                        is_directory: false,
+                    });
+                }
+                continue;
+            }
+
+            let child = {
+                let frame = frames.last_mut().expect("du frame");
+                if frame.next_child < frame.children.len() {
+                    let child = frame.children[frame.next_child].clone();
+                    frame.next_child += 1;
+                    let name = child
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .ok_or_else(|| FlintError::new(ErrorCode::IoDenied, "du encountered an unnamed entry"))?;
+                    Some((child, format!("{}/{}", frame.display, name)))
+                } else {
+                    None
+                }
+            };
+            if let Some((source, display)) = child {
+                frames.push(Frame {
+                    source,
+                    display,
+                    root: false,
+                    initialized: false,
+                    is_directory: false,
+                    children: Vec::new(),
+                    next_child: 0,
+                    bytes: 0,
+                    entries_postorder: Vec::new(),
+                });
+                continue;
+            }
+
+            let mut finished = frames.pop().expect("du frame");
+            if finished.is_directory {
+                finished.entries_postorder.push(DuEntrySnapshot {
+                    display: finished.display.clone(),
+                    bytes: finished.bytes,
+                    is_directory: true,
+                });
+            }
+            if let Some(parent) = frames.last_mut() {
+                parent.bytes = parent.bytes.saturating_add(finished.bytes);
+                parent.entries_postorder.append(&mut finished.entries_postorder);
+            } else {
+                snapshot.targets.push(DuTargetSnapshot {
+                    display: display.clone(),
+                    bytes: finished.bytes,
+                    is_directory: finished.is_directory,
+                    entries_postorder: finished.entries_postorder,
+                });
+            }
+        }
+    }
+    Ok(snapshot)
 }
 
 fn read_authorized_archive_files(

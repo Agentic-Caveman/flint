@@ -160,6 +160,7 @@ pub(crate) struct BuiltinEffects {
     pub(crate) mv_plan: Option<MvPlan>,
     pub(crate) diff_plan: Option<DiffPlan>,
     pub(crate) du_plan: Option<DuPlan>,
+    pub(crate) du_snapshot: Option<DuTraversalSnapshot>,
     pub(crate) sha256_plan: Option<Sha256Plan>,
     pub(crate) test_plan: Option<TestPlan>,
     pub(crate) cd_target: Option<String>,
@@ -236,7 +237,29 @@ pub(crate) struct DiffPlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DuPlan {
-    pub(crate) path: Option<String>,
+    pub(crate) targets: Vec<String>,
+    pub(crate) summarize: bool,
+    pub(crate) human_readable: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DuTraversalSnapshot {
+    pub(crate) targets: Vec<DuTargetSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DuTargetSnapshot {
+    pub(crate) display: String,
+    pub(crate) bytes: u64,
+    pub(crate) is_directory: bool,
+    pub(crate) entries_postorder: Vec<DuEntrySnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DuEntrySnapshot {
+    pub(crate) display: String,
+    pub(crate) bytes: u64,
+    pub(crate) is_directory: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,9 +333,7 @@ pub(crate) fn interpret_builtin_effects(
         }
         "du" => {
             let plan = parse_du_plan(args)?;
-            if let Some(path) = &plan.path {
-                effects.reads.push(path.clone());
-            }
+            effects.reads.extend(plan.targets.iter().cloned());
             effects.du_plan = Some(plan);
         }
         "sort" => {
@@ -612,15 +633,30 @@ fn parse_diff_plan(args: &[String]) -> Result<DiffPlan, FlintError> {
 }
 
 fn parse_du_plan(args: &[String]) -> Result<DuPlan, FlintError> {
-    if let Some(option) = args
-        .iter()
-        .find(|arg| arg.starts_with('-') && arg.as_str() != "-sh")
-    {
-        return Err(unsupported_option(option));
+    let mut targets = Vec::new();
+    let mut summarize = false;
+    let mut human_readable = false;
+    let mut operands_only = false;
+    for arg in args {
+        if operands_only {
+            targets.push(arg.clone());
+            continue;
+        }
+        match arg.as_str() {
+            "--" => operands_only = true,
+            "-s" | "--summarize" => summarize = true,
+            "-sh" => {
+                summarize = true;
+                human_readable = true;
+            }
+            option if option.starts_with('-') => return Err(unsupported_option(arg)),
+            _ => targets.push(arg.clone()),
+        }
     }
-    Ok(DuPlan {
-        path: (args.len() == 2 && args[0] == "-sh").then(|| args[1].clone()),
-    })
+    if targets.is_empty() {
+        targets.push(".".into());
+    }
+    Ok(DuPlan { targets, summarize, human_readable })
 }
 
 fn parse_test_plan(args: &[String]) -> Result<TestPlan, FlintError> {
@@ -928,21 +964,6 @@ fn normal_diff(left: &[u8], right: &[u8]) -> Vec<u8> {
     out
 }
 
-fn du_size(filesystem: &FileSystem, cwd: &Path, path: &Path) -> Result<u64, FlintError> {
-    let metadata = filesystem.entry_metadata(cwd, path)?;
-    if metadata.is_file() {
-        return Ok(metadata.len());
-    }
-    if !metadata.is_dir() {
-        return Ok(metadata.len());
-    }
-    let mut total = 0u64;
-    for entry in filesystem.read_dir(cwd, path)? {
-        total = total.saturating_add(du_size(filesystem, cwd, &entry)?);
-    }
-    Ok(total)
-}
-
 fn human_size(bytes: u64) -> String {
     if bytes < 1024 {
         return bytes.to_string();
@@ -1114,6 +1135,10 @@ fn printf_bytes(format: &str, values: &[String]) -> Result<(Vec<u8>, Vec<u8>, i3
     Ok((out, stderr, status))
 }
 
+/// Execute a builtin directly without a runtime policy engine.
+///
+/// Recursive `du` is intentionally unavailable here: descendant reads must be
+/// authorized and snapshotted by `FlintRuntime::execute` before execution.
 pub fn run_builtin(
     name: &str,
     args: &[String],
@@ -1121,6 +1146,12 @@ pub fn run_builtin(
     cwd: &Path,
     filesystem: &FileSystem,
 ) -> Result<BuiltinOutput, FlintError> {
+    if name == "du" {
+        return Err(FlintError::new(
+            ErrorCode::UnsupportedConstruct,
+            "du requires recursive read authorization; invoke it through FlintRuntime::execute",
+        ));
+    }
     let effects = interpret_builtin_effects(name, args)?;
     run_builtin_with_effects(name, args, input, cwd, filesystem, &effects)
 }
@@ -1351,17 +1382,33 @@ pub(crate) fn run_builtin_with_effects(
             }
         }
         "du" => {
-            let Some(DuPlan { path: Some(path) }) = &effects.du_plan else {
-                return Err(FlintError::new(ErrorCode::ParseError, "du supports only -sh <path>"));
-            };
-            match du_size(filesystem, cwd, Path::new(path)) {
-                Ok(bytes) => Ok(output(format!("{}\t{path}\n", human_size(bytes)).into_bytes(), 0, cwd)),
-                Err(_) => Ok(output_with_stderr(
-                    format!("du: {path}: unable to read\n").into_bytes(),
-                    1,
-                    cwd,
-                )),
+            let plan = effects.du_plan.as_ref().ok_or_else(|| {
+                FlintError::new(ErrorCode::InternalError, "du interpretation is missing")
+            })?;
+            let snapshot = effects.du_snapshot.as_ref().ok_or_else(|| {
+                FlintError::new(ErrorCode::InternalError, "du traversal was not authorized")
+            })?;
+            if plan.targets.len() != snapshot.targets.len() {
+                return Err(FlintError::new(ErrorCode::InternalError, "du traversal does not match its targets"));
             }
+            let mut out = String::new();
+            for (target, snapshot) in plan.targets.iter().zip(&snapshot.targets) {
+                let display = target.trim_end_matches(['/', '\\']);
+                if snapshot.display != display {
+                    return Err(FlintError::new(ErrorCode::InternalError, "du traversal target changed after authorization"));
+                }
+                if plan.summarize || !snapshot.is_directory {
+                    let size = if plan.human_readable { human_size(snapshot.bytes) } else { snapshot.bytes.div_ceil(1024).to_string() };
+                    out.push_str(&format!("{size}\t{display}\n"));
+                } else {
+                    for entry in &snapshot.entries_postorder {
+                        if entry.is_directory {
+                            out.push_str(&format!("{}\t{}\n", entry.bytes.div_ceil(1024), entry.display));
+                        }
+                    }
+                }
+            }
+            Ok(output(out.into_bytes(), 0, cwd))
         }
         "sort" => {
             let plan = effects.sort_plan.as_ref().expect("sort interpretation");
@@ -1853,7 +1900,10 @@ fn run_ls(
 
 #[cfg(test)]
 mod tests {
-    use super::{interpret_builtin_effects, run_builtin_with_effects};
+    use super::{
+        interpret_builtin_effects, run_builtin, run_builtin_with_effects, DuEntrySnapshot,
+        DuTargetSnapshot, DuTraversalSnapshot, ErrorCode,
+    };
     use crate::filesystem::FileSystem;
 
     #[test]
@@ -1873,6 +1923,92 @@ mod tests {
                 .reads,
             vec!["empty-or-not.txt"]
         );
+    }
+
+    #[test]
+    fn du_execution_uses_only_its_interpreted_root_target() {
+        let workspace = tempfile::tempdir().unwrap();
+        let filesystem = FileSystem::new(workspace.path()).unwrap();
+        filesystem
+            .write(
+                workspace.path(),
+                std::path::Path::new("authorized.bin"),
+                &vec![b'a'; 1536],
+                false,
+            )
+            .unwrap();
+        filesystem
+            .write(
+                workspace.path(),
+                std::path::Path::new("broader.bin"),
+                &vec![b'b'; 3072],
+                false,
+            )
+            .unwrap();
+
+        let authorized = ["-sh".into(), "authorized.bin".into()];
+        let mut effects = interpret_builtin_effects("du", &authorized).unwrap();
+        assert_eq!(effects.reads, vec!["authorized.bin"]);
+        effects.du_snapshot = Some(DuTraversalSnapshot {
+            targets: vec![DuTargetSnapshot {
+                display: "authorized.bin".into(),
+                bytes: 1536,
+                is_directory: false,
+                entries_postorder: vec![DuEntrySnapshot {
+                    display: "authorized.bin".into(),
+                    bytes: 1536,
+                    is_directory: false,
+                }],
+            }],
+        });
+
+        let changed = ["-sh".into(), "broader.bin".into()];
+        let result = run_builtin_with_effects(
+            "du",
+            &changed,
+            &[],
+            workspace.path(),
+            &filesystem,
+            &effects,
+        )
+        .unwrap();
+
+        assert_eq!(result.stdout, b"1.5K\tauthorized.bin\n");
+    }
+
+    #[test]
+    fn du_effects_authorize_default_and_every_explicit_target() {
+        let default = interpret_builtin_effects("du", &[]).unwrap();
+        assert_eq!(default.reads, vec!["."]);
+
+        let multiple = interpret_builtin_effects(
+            "du",
+            &["-s".into(), "Alpha".into(), "Beta".into()],
+        )
+        .unwrap();
+        assert_eq!(multiple.reads, vec!["Alpha", "Beta"]);
+        let plan = multiple.du_plan.unwrap();
+        assert!(plan.summarize);
+        assert!(!plan.human_readable);
+        assert_eq!(plan.targets, vec!["Alpha", "Beta"]);
+    }
+
+    #[test]
+    fn direct_du_helper_fails_closed_without_runtime_authorization() {
+        let workspace = tempfile::tempdir().unwrap();
+        let filesystem = FileSystem::new(workspace.path()).unwrap();
+
+        let error = run_builtin(
+            "du",
+            &["-sh".into(), ".".into()],
+            &[],
+            workspace.path(),
+            &filesystem,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
+        assert!(error.message.contains("FlintRuntime::execute"));
     }
 
     #[test]

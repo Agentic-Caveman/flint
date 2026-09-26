@@ -8,7 +8,8 @@ use flint_runtime::{
 };
 use flint_runtime::evidence::EvidenceEvent;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn request(script: &str, cwd: &Path, state: &Path) -> ExecutionRequest {
@@ -163,6 +164,136 @@ async fn du_sh_reports_recursive_workspace_size_in_human_readable_form() {
 }
 
 #[tokio::test]
+async fn du_defaults_to_postorder_and_summarizes_multiple_targets() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join("Alpha/a")).unwrap();
+    std::fs::create_dir_all(workspace.path().join("Alpha/z")).unwrap();
+    std::fs::create_dir(workspace.path().join("Beta")).unwrap();
+    std::fs::write(workspace.path().join("Alpha/a/one.bin"), vec![b'a'; 512]).unwrap();
+    std::fs::write(workspace.path().join("Alpha/z/two.bin"), vec![b'z'; 1024]).unwrap();
+    std::fs::write(workspace.path().join("Beta/three.bin"), vec![b'b'; 1024]).unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let tree = host.runtime().execute(request("du", workspace.path(), state.path())).await.unwrap();
+    assert_eq!(tree.outcome, ExecutionOutcome::Completed, "{tree:?}");
+    assert_eq!(tree.stdout.retained, b"1\t./Alpha/a\n1\t./Alpha/z\n2\t./Alpha\n1\t./Beta\n3\t.\n");
+
+    let summary = host.runtime().execute(request("du -s Alpha Beta", workspace.path(), state.path())).await.unwrap();
+    assert_eq!(summary.outcome, ExecutionOutcome::Completed, "{summary:?}");
+    assert_eq!(summary.stdout.retained, b"2\tAlpha\n1\tBeta\n");
+
+    let long_summary = host.runtime().execute(request("du --summarize Alpha Beta", workspace.path(), state.path())).await.unwrap();
+    assert_eq!(long_summary.outcome, ExecutionOutcome::Completed, "{long_summary:?}");
+    assert_eq!(long_summary.stdout.retained, summary.stdout.retained);
+}
+
+#[tokio::test]
+async fn du_denies_a_descendant_before_running_the_builtin() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let tree = workspace.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("denied.bin"), b"secret").unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let runtime = FlintRuntime::builder()
+        .policy_engine(Arc::new(DenyDuDescendant { requests: requests.clone() }))
+        .capability_resolver(Arc::new(NoCapabilities))
+        .evidence_sink(Arc::new(NoopEvidence))
+        .event_sink(Arc::new(NoopEvents))
+        .mutation_sink(Arc::new(MutationRecorder(Arc::new(Mutex::new(Vec::new())))))
+        .build()
+        .unwrap();
+
+    let result = runtime.execute(request("du -sh tree", workspace.path(), state.path())).await.unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Denied, "{result:?}");
+    assert_eq!(result.runtime_error.as_ref().map(|error| &error.code), Some(&ErrorCode::PolicyDenied));
+    assert!(result.stdout.retained.is_empty());
+    assert!(requests.lock().unwrap().iter().any(|request| matches!(
+        request,
+        AuthorizationRequest::FileRead { path, .. } if path.file_name().and_then(|name| name.to_str()) == Some("denied.bin")
+    )));
+}
+
+#[tokio::test]
+async fn du_executes_the_authorized_size_snapshot_without_rewalking() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let tree = workspace.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let earlier = tree.join("a.bin");
+    std::fs::write(&earlier, vec![b'a'; 512]).unwrap();
+    std::fs::write(tree.join("z.bin"), vec![b'z'; 1024]).unwrap();
+    let runtime = FlintRuntime::builder()
+        .policy_engine(Arc::new(MutateDuRead {
+            trigger: "z.bin".into(),
+            target: earlier.clone(),
+            replacement: vec![b'm'; 4096],
+            mutated: AtomicBool::new(false),
+        }))
+        .capability_resolver(Arc::new(NoCapabilities))
+        .evidence_sink(Arc::new(NoopEvidence))
+        .event_sink(Arc::new(NoopEvents))
+        .mutation_sink(Arc::new(MutationRecorder(Arc::new(Mutex::new(Vec::new())))))
+        .build()
+        .unwrap();
+
+    let result = runtime.execute(request("du -s tree", workspace.path(), state.path())).await.unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.stdout.retained, b"2\ttree\n");
+    assert_eq!(std::fs::metadata(earlier).unwrap().len(), 4096);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn du_does_not_follow_in_workspace_junctions() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let tree = workspace.path().join("tree");
+    let real = tree.join("real");
+    let alias = tree.join("alias");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("data.bin"), vec![b'x'; 1024]).unwrap();
+    let alias_arg = alias.to_string_lossy().into_owned();
+    let real_arg = real.to_string_lossy().into_owned();
+    let output = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J", &alias_arg, &real_arg])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "could not create test junction: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request("du tree", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.stdout.retained, b"1\ttree/real\n1\ttree\n");
+    assert!(!String::from_utf8_lossy(&result.stdout.retained).contains("alias"));
+}
+
+#[tokio::test]
 async fn workspace_escape_fails_closed_with_a_steer() {
     let parent = tempfile::tempdir().unwrap();
     let workspace = parent.path().join("workspace"); let state = parent.path().join("state");
@@ -235,6 +366,54 @@ struct Allow;
 impl PolicyEngine for Allow {
     async fn evaluate(&self, _request: AuthorizationRequest) -> Result<PolicyDecision, HostError> {
         Ok(PolicyDecision::Allow)
+    }
+}
+
+struct DenyDuDescendant {
+    requests: Arc<Mutex<Vec<AuthorizationRequest>>>,
+}
+
+struct MutateDuRead {
+    trigger: String,
+    target: PathBuf,
+    replacement: Vec<u8>,
+    mutated: AtomicBool,
+}
+#[async_trait]
+impl PolicyEngine for MutateDuRead {
+    async fn evaluate(&self, request: AuthorizationRequest) -> Result<PolicyDecision, HostError> {
+        if matches!(
+            &request,
+            AuthorizationRequest::FileRead { path, .. }
+                if path.file_name().and_then(|name| name.to_str()) == Some(self.trigger.as_str())
+        ) && !self.mutated.swap(true, Ordering::Relaxed)
+        {
+            std::fs::write(&self.target, &self.replacement).map_err(|error| HostError {
+                code: "du_test_mutation_failed".into(),
+                message: error.to_string(),
+            })?;
+        }
+        Ok(PolicyDecision::Allow)
+    }
+}
+#[async_trait]
+impl PolicyEngine for DenyDuDescendant {
+    async fn evaluate(&self, request: AuthorizationRequest) -> Result<PolicyDecision, HostError> {
+        let denied = matches!(
+            &request,
+            AuthorizationRequest::FileRead { path, .. }
+                if path.file_name().and_then(|name| name.to_str()) == Some("denied.bin")
+        );
+        self.requests.lock().unwrap().push(request);
+        if denied {
+            Ok(PolicyDecision::Deny {
+                code: ErrorCode::PolicyDenied,
+                reason: "du descendant denied".into(),
+                steer: None,
+            })
+        } else {
+            Ok(PolicyDecision::Allow)
+        }
     }
 }
 struct NoCapabilities;

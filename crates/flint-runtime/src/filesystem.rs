@@ -445,7 +445,7 @@ fn has_non_directory_ancestor(path: &Path) -> bool {
     false
 }
 
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     let is_symlink = metadata.file_type().is_symlink();
     #[cfg(windows)]
     {
