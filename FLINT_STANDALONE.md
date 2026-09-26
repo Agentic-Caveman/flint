@@ -3700,7 +3700,7 @@ The exact foundation builtins are:
 ```text
 printf echo pwd cd cat ls mkdir rm cp mv touch diff du
 head tail wc sort uniq grep find xargs test sha256sum
-fetch tar zip unzip true false
+fetch tar zip unzip : true false
 ```
 
 Supported options are intentionally narrow:
@@ -3738,8 +3738,11 @@ Supported options are intentionally narrow:
 - `unzip`: `unzip ARCHIVE [-d DIR]`.
 - `fetch`: `fetch [-o PATH] URL`; only `http` and `https`.
 
-Every unlisted option for other builtins returns `unsupported_option`. Builtins
-never invoke external programs. Pipelines use bounded Tokio channels.
+For builtins other than `echo`, `:`, `true`, and `false`, every unlisted option
+returns `unsupported_option`. The `:`, `true`, and `false` builtins ignore all
+arguments, including dash-prefixed arguments, and return statuses `0`, `0`, and
+`1`, respectively. Builtins never invoke external programs. Pipelines use
+bounded Tokio channels.
 Redirections apply left-to-right.
 `/dev/null` and `NUL` resolve to the same virtual null device on every platform.
 

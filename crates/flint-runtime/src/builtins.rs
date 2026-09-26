@@ -32,6 +32,7 @@ pub const FOUNDATION_BUILTINS: &[&str] = &[
     "tar",
     "zip",
     "unzip",
+    ":",
     "true",
     "false",
 ];
@@ -1047,12 +1048,6 @@ pub(crate) fn run_builtin_with_effects(
 ) -> Result<BuiltinOutput, FlintError> {
     match name {
         ":" | "true" | "false" => {
-            if let Some(option) = args.iter().find(|value| value.starts_with('-')) {
-                return Err(unsupported_option(option));
-            }
-            if !args.is_empty() {
-                return Err(FlintError::new(ErrorCode::ParseError, format!("{name} accepts no arguments")));
-            }
             Ok(output(Vec::new(), if name == "false" { 1 } else { 0 }, cwd))
         }
         "echo" => {
