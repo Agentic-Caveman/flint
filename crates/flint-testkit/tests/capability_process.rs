@@ -61,7 +61,9 @@ async fn registry_is_explicit_and_never_falls_through_to_path() {
     let result = host.runtime().execute(execution).await.unwrap();
 
     assert_eq!(result.outcome, ExecutionOutcome::Denied);
-    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::CapabilityRequired);
+    let error = result.runtime_error.unwrap();
+    assert_eq!(error.code, ErrorCode::CapabilityUnknown);
+    assert_eq!(error.steer.unwrap().kind, "unknown_command");
 }
 
 #[tokio::test]
