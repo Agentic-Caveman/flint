@@ -1589,6 +1589,29 @@ fn capability_resolution_name(resolution: &CapabilityResolution) -> &'static str
     }
 }
 
+/// Classify a non-builtin command head before any capability resolution.
+///
+/// Recognized compatibility forms are refused here so they can never become
+/// external acquisition requests:
+///
+/// - PowerShell cmdlet heads (the frozen convergence set) follow PowerShell's
+///   case-insensitive convention; four map onto Flint builtins and five are
+///   refused with a rewrite steer.
+/// - DOS/CMD verbs cover exactly the cmd.exe internal commands Code Dweller
+///   owns as compatibility aliases. C56 owns their execution; until then the
+///   boundary is a refusal with the Flint builtin to use instead. Matching is
+///   case-insensitive because CMD verbs are. `findstr` is deliberately absent:
+///   it is a real Windows executable (`System32\findstr.exe`), so it remains
+///   an ordinary external capability candidate rather than a refused alias.
+///
+/// The tables never consult ambient PATH. `dir.exe` on a Git-for-Windows
+/// install or `rename.exe` from an MSYS2 checkout must not turn a cmd-internal
+/// verb into an executable, and the absence of such entries must not turn
+/// `findstr` into a refusal. Conversely, a genuine external name
+/// (`powershell.exe`, `sed`, `findstr`, ...) keeps its external classification
+/// whatever its casing or executable suffix; an explicit grant still runs it.
+/// The POSIX shell forms below stay case-sensitive: those keywords are
+/// case-sensitive in the shells they come from.
 fn unsupported_command_error(command: &str) -> Option<FlintError> {
     let substitute = [
         ("Get-ChildItem", "ls"),
@@ -1603,6 +1626,33 @@ fn unsupported_command_error(command: &str) -> Option<FlintError> {
             FlintError::new(
                 ErrorCode::UnsupportedConstruct,
                 format!("PowerShell cmdlet {command} is unsupported; use {builtin}"),
+            )
+            .construct("command")
+            .with_steer(
+                Steer::new("use_builtin")
+                    .command(builtin)
+                    .detail("command", command),
+            ),
+        );
+    }
+
+    let dos_alias = [
+        ("move", "mv"),
+        ("ren", "mv"),
+        ("rename", "mv"),
+        ("copy", "cp"),
+        ("del", "rm"),
+        ("erase", "rm"),
+        ("md", "mkdir"),
+        ("dir", "ls"),
+    ]
+    .iter()
+    .find_map(|(head, builtin)| command.eq_ignore_ascii_case(head).then_some(*builtin));
+    if let Some(builtin) = dos_alias {
+        return Some(
+            FlintError::new(
+                ErrorCode::UnsupportedConstruct,
+                format!("DOS command {command} is unsupported; use {builtin}"),
             )
             .construct("command")
             .with_steer(

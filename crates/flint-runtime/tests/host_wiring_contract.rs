@@ -259,6 +259,10 @@ async fn unconfigured_local_commands_are_unknown_even_when_capitalized() {
         "NewTool",
         "frobnicate-3000",
         "powershell.exe -NoProfile -Command \"Get-ChildItem\"",
+        // The PowerShell host is an external candidate whatever its casing or
+        // executable suffix; only the cmdlet HEADS are compatibility forms.
+        "powershell -NoProfile -Command \"Get-ChildItem\"",
+        "POWERSHELL.EXE -NoProfile -Command \"Get-ChildItem\"",
     ] {
         let result = host
             .runtime()
@@ -735,4 +739,189 @@ fn file_sha256(path: &Path) -> String {
         hasher.update(&buffer[..read]);
     }
     format!("{:x}", hasher.finalize())
+}
+
+#[tokio::test]
+async fn unsupported_dos_commands_never_reach_capability_resolution() {
+    // cmd.exe internal commands that Code Dweller owns as compatibility
+    // aliases are recognized DOS compatibility forms, not arbitrary external
+    // capability candidates. C56 owns executing the aliases; until then the
+    // boundary is a refusal with the Flint builtin to use instead, and no
+    // resolver request may be issued for them. `findstr` is deliberately not
+    // in this set: it is a real Windows executable.
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: requests.clone(),
+            resolution: CapabilityResolution::Unknown,
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+
+    for (script, suggested_command) in [
+        ("del file.txt", "rm"),
+        ("DEL file.txt", "rm"),
+        ("erase file.txt", "rm"),
+        ("copy a.txt b.txt", "cp"),
+        ("Copy a.txt b.txt", "cp"),
+        ("move a.txt b.txt", "mv"),
+        ("ren a.txt b.txt", "mv"),
+        ("rename a.txt b.txt", "mv"),
+        ("md sub", "mkdir"),
+        ("MD sub", "mkdir"),
+        ("dir", "ls"),
+        ("DiR", "ls"),
+        // Classification applies at dispatch, not only to the first literal
+        // word of the script.
+        ("echo ok && del file.txt", "rm"),
+        ("del file.txt | cat", "rm"),
+        ("echo $(dir)", "ls"),
+        ("verb=move; $verb a.txt b.txt", "mv"),
+        ("printf x | xargs erase file.txt", "rm"),
+    ] {
+        let result = runtime
+            .execute(request(script, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Failed, "{script}");
+        let error = result.runtime_error.unwrap();
+        assert_eq!(error.code, ErrorCode::UnsupportedConstruct, "{script}");
+        let steer = error.steer.unwrap();
+        assert_eq!(steer.kind, "use_builtin", "{script}");
+        assert_eq!(steer.command.as_deref(), Some(suggested_command), "{script}");
+        assert!(requests.lock().unwrap().is_empty(), "{script}");
+    }
+}
+
+#[tokio::test]
+async fn findstr_remains_an_external_capability_candidate() {
+    // Unlike the cmd-internal verbs, `findstr.exe` ships with Windows, so an
+    // unconfigured `findstr` is an ordinary unknown command — the resolver is
+    // consulted and the honest unknown outcome is returned — and an explicit
+    // grant must stay possible (proven by the granted-matrix test below).
+    // Ambient PATH containing `findstr.exe` must not change this.
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: requests.clone(),
+            resolution: CapabilityResolution::Unknown,
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+
+    for script in ["findstr pattern notes.txt", "FINDSTR /I pattern notes.txt"] {
+        let result = runtime
+            .execute(request(script, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Denied, "{script}");
+        let error = result.runtime_error.unwrap();
+        assert_eq!(error.code, ErrorCode::CapabilityUnknown, "{script}");
+        assert_eq!(error.steer.unwrap().kind, "unknown_command", "{script}");
+    }
+    assert_eq!(requests.lock().unwrap()[0].command, "findstr");
+    assert_eq!(requests.lock().unwrap()[1].command, "FINDSTR");
+}
+
+#[tokio::test]
+async fn granted_genuine_externals_run_whatever_their_spelling() {
+    // Legitimate external programs stay eligible for explicit capability
+    // resolution regardless of casing or executable suffix: `powershell.exe`
+    // is a real host (never a refused cmdlet), `sed` is an ordinary utility
+    // absent from the builtin registry, `findstr` is a real Windows
+    // executable, and `Tool.exe` proves an uppercase, suffixed registry name
+    // is not malformed metadata.
+    let executable = std::env::current_exe().unwrap();
+    for command in ["powershell.exe", "sed", "findstr", "Tool.exe"] {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let registry = serde_json::json!({
+            "schemaVersion": 1,
+            "commands": {
+                command: {
+                    "executable": executable,
+                    "sha256": file_sha256(&executable),
+                    "environment": { "FLINT_EXTERNAL_PROBE": "1" }
+                }
+            }
+        });
+        std::fs::write(
+            state.path().join("capabilities-v1.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        let host = LocalHost::open(LocalHostOptions {
+            workspace_root: workspace.path().into(),
+            state_root: state.path().into(),
+            noninteractive: true,
+        })
+        .await
+        .unwrap();
+
+        let result = host
+            .runtime()
+            .execute(request(
+                &format!("{command} external_process_probe_child --exact --nocapture"),
+                workspace.path(),
+                state.path(),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{command}");
+        assert!(
+            String::from_utf8_lossy(&result.stdout.retained).contains("FLINT_EXTERNAL_PROCESS_OK"),
+            "{command}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_capability_records_still_fail_validation() {
+    // Structural registry validation must survive the classification work:
+    // a non-lowercase digest is a genuinely malformed record and still
+    // refuses to load. Name spelling is not validation — the granted-matrix
+    // test proves uppercase and .exe-suffixed names load and run.
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let registry = serde_json::json!({
+        "schemaVersion": 1,
+        "commands": {
+            "tool": {
+                "executable": executable,
+                "sha256": file_sha256(&executable).to_ascii_uppercase(),
+            }
+        }
+    });
+    std::fs::write(
+        state.path().join("capabilities-v1.json"),
+        serde_json::to_vec(&registry).unwrap(),
+    )
+    .unwrap();
+
+    let error = match LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    {
+        Ok(_) => panic!("a registry with an uppercase digest must fail validation"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, flint_core::ErrorCode::InternalError);
+    assert!(error.message.contains("lowercase SHA-256"), "{}", error.message);
 }

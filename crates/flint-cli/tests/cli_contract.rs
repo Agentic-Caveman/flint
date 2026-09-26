@@ -184,3 +184,65 @@ fn json_check_omits_internal_ast_offsets() {
     assert!(!raw.contains("offsets"));
     assert!(!raw.contains(r#""offsets""#));
 }
+
+#[test]
+fn ambient_path_cannot_alter_classification() {
+    // Executables planted on the PATH the production entry point sees must
+    // not change how a command is classified: an unconfigured ordinary
+    // command stays an unknown command, a cmd-internal DOS verb stays a
+    // recognized compatibility refusal (C56 owns executing it), and a
+    // PowerShell cmdlet head stays refused. Classification consults grants,
+    // never the environment.
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let planted = tempfile::tempdir().unwrap();
+    std::fs::write(planted.path().join("frobnicate-3000.exe"), b"not a real exe").unwrap();
+    std::fs::write(planted.path().join("dir.cmd"), b"@echo fake\r\n").unwrap();
+    std::fs::write(planted.path().join("Get-Content.exe"), b"not a real exe").unwrap();
+
+    let run = |script: &str| {
+        cli()
+            .args([
+                "--json",
+                "run",
+                script,
+                "--cwd",
+                workspace.path().to_str().unwrap(),
+                "--state-dir",
+                state.path().to_str().unwrap(),
+            ])
+            .env("PATH", planted.path())
+            .output()
+            .unwrap()
+    };
+
+    let unknown = run("frobnicate-3000");
+    assert_eq!(unknown.status.code(), Some(77));
+    let value: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert_eq!(value["result"]["runtimeError"]["code"], "capability_unknown");
+    assert_eq!(
+        value["result"]["runtimeError"]["steer"]["kind"],
+        "unknown_command"
+    );
+
+    for (script, suggested) in [("dir", "ls"), ("Get-Content notes.txt", "cat")] {
+        let refused = run(script);
+        assert_eq!(refused.status.code(), Some(64), "{script}");
+        let value: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(
+            value["result"]["runtimeError"]["code"],
+            "unsupported_construct",
+            "{script}"
+        );
+        assert_eq!(
+            value["result"]["runtimeError"]["steer"]["kind"],
+            "use_builtin",
+            "{script}"
+        );
+        assert_eq!(
+            value["result"]["runtimeError"]["steer"]["command"],
+            suggested,
+            "{script}"
+        );
+    }
+}

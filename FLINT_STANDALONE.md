@@ -1020,19 +1020,46 @@ records remains required. Explicit grants and host-provided resolution retain
 their authority boundaries. This contract introduces neither ambient PATH
 discovery nor automatic execution through PowerShell.
 
-**Implementation status (2026-09-07):** This is the intended contract, not a claim
-of completed foundation coverage. Source inspection found that the standalone
-local host currently routes the shell forms above through capability resolution
-and reports unconfigured names as `capability_required` with `request_capability`.
-A fresh CLI probe with an empty registry confirmed that this also affects
-`Get-ChildItem`, `Get-ChildItem src`, `NewTool`,
-`powershell.exe -NoProfile -Command "Get-ChildItem"`, and `frobnicate-3000`.
-Standalone has no equivalent lowercase-only capability-name validator; these
-inputs encounter the local resolver's blanket `KnownUnavailable` classification.
-Correction and executable acceptance coverage are tracked by pending C14/C15 in
-[the convergence plan](docs/FLINT_CONVERGENCE_PLAN.md#c14c15-classification-clarification--2026-09-07).
-The target builtin families below remain distinct from the implemented foundation
-builtin list in section 43.
+**PowerShell boundary.** The frozen recognized cmdlet heads (`Get-ChildItem`,
+`Get-Content`, `Get-Location`, `Select-String`, `ForEach-Object`, `Get-Date`,
+`Out-String`, `Select-Object`, `Start-Process`) are compatibility forms: they
+are refused before resolution with a supported-alternative steer where one
+exists, matching PowerShell's case-insensitive cmdlet convention. The
+PowerShell *hosts* are genuine executables: `powershell.exe`, `powershell`,
+and `pwsh` remain ordinary external capability candidates whatever their
+casing or executable suffix — unconfigured they receive the unknown-command
+outcome, and an explicit grant executes them. Arguments containing PowerShell
+syntax never change a host's classification, and a host's presence never
+reclassifies a cmdlet head.
+
+**DOS/CMD boundary.** The cmd.exe internal commands Code Dweller owns as
+compatibility aliases — `move`, `ren`, `rename`, `copy`, `del`, `erase`, `md`,
+and `dir` — are recognized compatibility forms: they are refused before
+resolution with a steer to the Flint builtin that covers the request
+(`mv`, `mv`, `mv`, `cp`, `rm`, `rm`, `mkdir`, `ls` respectively), case
+insensitively as CMD requires. C56 owns executing those aliases; the refusal
+pins the classification boundary until then. `findstr` is deliberately outside
+this set: it ships as a real Windows executable (`System32\findstr.exe`), so it
+keeps its external-candidate classification — unconfigured it is an ordinary
+unknown command, and an explicit grant executes it. Ambient PATH content must
+never flip either side of this boundary: a `dir.exe` or `rename.exe` supplied
+by a Git-for-Windows or MSYS2 installation does not make a cmd-internal verb an
+executable, and the absence of such entries does not make `findstr` a refusal.
+An explicit grant cannot reclassify a recognized shell, PowerShell, or DOS
+form; grants rescue only genuine external names.
+
+**Implementation status (2026-09-26):** This is the intended contract, not a claim
+of completed foundation coverage. The 2026-09-07 source inspection and CLI probe
+found that unconfigured shell/control forms, the PowerShell heads above, and
+ordinary unknown names all reached capability resolution as
+`capability_required` with `request_capability`. That misclassification is
+corrected: shell/control forms and the frozen PowerShell heads are refused
+before resolution, the DOS/CMD boundary above is pinned, and ordinary unknown
+names receive the honest unknown-command outcome. Final diagnostic/steer
+convergence and cross-side parity remain C15 work, and broader corpus-driven
+cmdlet inventory belongs to later acceptance batches. The target builtin
+families below remain distinct from the implemented foundation builtin list in
+section 43.
 
 ---
 
