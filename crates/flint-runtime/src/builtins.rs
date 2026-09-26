@@ -1056,21 +1056,10 @@ pub(crate) fn run_builtin_with_effects(
             Ok(output(Vec::new(), if name == "false" { 1 } else { 0 }, cwd))
         }
         "echo" => {
-            let mut args = args.to_vec();
-            let mut newline = true;
-            if args.first().map(String::as_str) == Some("-n") {
-                newline = false;
-                args.remove(0);
-            }
-            if args.iter().any(|a| a.starts_with('-')) {
-                for a in &args {
-                    if a.starts_with('-') {
-                        return Err(unsupported_option(a));
-                    }
-                }
-            }
-            let mut bytes = args.join(" ").into_bytes();
-            if newline {
+            let suppress_newline = args.first().map(String::as_str) == Some("-n");
+            let values = if suppress_newline { &args[1..] } else { args };
+            let mut bytes = values.join(" ").into_bytes();
+            if !suppress_newline {
                 bytes.push(b'\n');
             }
             Ok(output(bytes, 0, cwd))
