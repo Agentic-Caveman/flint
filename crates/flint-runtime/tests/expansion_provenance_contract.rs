@@ -75,3 +75,92 @@ async fn c04_glob_provenance_is_per_character() {
         assert_eq!(result.stdout.retained, expected.as_bytes(), "word={word}");
     }
 }
+
+#[tokio::test]
+async fn c20_escaped_backslashes_stay_literal_across_runtime_globbing() {
+    let parent = tempfile::tempdir().unwrap();
+    let workspace = parent.path().join("workspace");
+    let outside = parent.path().join("outside");
+    let state = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.join("CaseDir/Alpha")).unwrap();
+    std::fs::create_dir_all(workspace.join("CaseDir/Beta")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(workspace.join("CaseDir/Alpha/Foo.RS"), "alpha").unwrap();
+    std::fs::write(workspace.join("CaseDir/Beta/Foo.RS"), "beta").unwrap();
+    std::fs::write(outside.join("Secret.RS"), "outside").unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.clone(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    for (pattern, expected) in [
+        (r"CaseDir\\Alpha\\*.RS", "<CaseDir\\Alpha\\*.RS>\n"),
+        (r"..\\outside\\*.RS", "<..\\outside\\*.RS>\n"),
+        ("CaseDir/Alpha/*.RS", "<CaseDir/Alpha/Foo.RS>\n"),
+        ("CaseDir/*/Foo.RS", "<CaseDir/*/Foo.RS>\n"),
+    ] {
+        let result = host
+            .runtime()
+            .execute(request(
+                &format!("printf '<%s>\\n' {pattern}"),
+                &workspace,
+                state.path(),
+                BTreeMap::new(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{pattern}: {result:?}");
+        assert_eq!(result.stdout.retained, expected.as_bytes(), "{pattern}");
+    }
+
+    #[cfg(windows)]
+    {
+        let expected = format!(
+            "<{}/CaseDir/Alpha/Foo.RS>\n",
+            workspace.to_string_lossy().replace('\\', "/")
+        );
+        for (form, pattern) in [
+            (
+                "quoted",
+                format!("'{}\\CaseDir\\Alpha\\'*.RS", workspace.display()),
+            ),
+            (
+                "unquoted drive",
+                format!("{}\\CaseDir\\Alpha\\*.RS", workspace.display()),
+            ),
+        ] {
+            let result = host
+                .runtime()
+                .execute(request(
+                    &format!("printf '<%s>\\n' {pattern}"),
+                    &workspace,
+                    state.path(),
+                    BTreeMap::new(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(result.outcome, ExecutionOutcome::Completed, "{form}: {result:?}");
+            assert_eq!(result.stdout.retained, expected.as_bytes(), "{form}");
+        }
+    }
+
+    let denied = host
+        .runtime()
+        .execute(request(
+            "printf '<%s>\\n' ../outside/*.RS",
+            &workspace,
+            state.path(),
+            BTreeMap::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied.outcome, ExecutionOutcome::Denied, "{denied:?}");
+    assert_eq!(
+        denied.runtime_error.as_ref().map(|error| error.code.clone()),
+        Some(flint_core::ErrorCode::PolicyDenied)
+    );
+    assert!(denied.stdout.retained.is_empty());
+}

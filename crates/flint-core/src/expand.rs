@@ -48,6 +48,7 @@ struct MarkedChar {
     ch: char,
     split: bool,
     glob: bool,
+    backslash_separator: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +56,8 @@ struct MarkedChar {
 pub struct ExpandedWord {
     pub fields: Vec<String>,
     pub glob_masks: Vec<Vec<bool>>,
+    #[serde(default)]
+    pub backslash_separator_masks: Vec<Vec<bool>>,
     pub requests_glob: bool,
 }
 
@@ -254,6 +257,7 @@ pub fn expand_word(
         return Ok(ExpandedWord {
             fields: Vec::new(),
             glob_masks: Vec::new(),
+            backslash_separator_masks: Vec::new(),
             requests_glob: false,
         });
     }
@@ -295,7 +299,13 @@ pub fn expand_word(
                         .copied()
                         .is_some_and(double_quoted_backslash_consumes) =>
             {
-                push_text(&mut out, &(b[i + 1] as char).to_string(), false, false);
+                push_text_with_separator(
+                    &mut out,
+                    &(b[i + 1] as char).to_string(),
+                    false,
+                    false,
+                    b[i + 1] != b'\\',
+                );
                 i += 2;
             }
             b'\\' if quote == Some(b'"') => {
@@ -313,7 +323,13 @@ pub fn expand_word(
             }
             b'\\' if quote.is_none() => {
                 if let Some(next) = b.get(i + 1).copied() {
-                    push_text(&mut out, &(next as char).to_string(), false, false);
+                    push_text_with_separator(
+                        &mut out,
+                        &(next as char).to_string(),
+                        false,
+                        false,
+                        next != b'\\',
+                    );
                     i += 2;
                 } else {
                     i += 1;
@@ -403,45 +419,70 @@ pub fn expand_word(
                 .at(word.span.clone()),
         );
     }
-    let mut fields = split_fields(&out);
-    if fields.is_empty() && (saw_quoted_fragment || saw_empty_tilde) {
-        fields.push((String::new(), Vec::new()));
+    let mut expanded = split_fields(&out);
+    if expanded.is_empty() && (saw_quoted_fragment || saw_empty_tilde) {
+        expanded.push((String::new(), Vec::new(), Vec::new()));
     }
-    let requests_glob = fields
+    let requests_glob = expanded
         .iter()
-        .any(|(field, mask)| has_active_glob(field, mask));
-    let (fields, glob_masks): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+        .any(|(field, mask, _)| has_active_glob(field, mask));
+    let mut fields = Vec::with_capacity(expanded.len());
+    let mut glob_masks = Vec::with_capacity(expanded.len());
+    let mut backslash_separator_masks = Vec::with_capacity(expanded.len());
+    for (field, glob_mask, separator_mask) in expanded {
+        fields.push(field);
+        glob_masks.push(glob_mask);
+        backslash_separator_masks.push(separator_mask);
+    }
     Ok(ExpandedWord {
         fields,
         glob_masks,
+        backslash_separator_masks,
         requests_glob,
     })
 }
 
 fn push_text(out: &mut Vec<MarkedChar>, text: &str, split: bool, glob: bool) {
+    push_text_with_separator(out, text, split, glob, true);
+}
+
+fn push_text_with_separator(
+    out: &mut Vec<MarkedChar>,
+    text: &str,
+    split: bool,
+    glob: bool,
+    backslash_is_separator: bool,
+) {
     out.extend(text.chars().map(|ch| MarkedChar {
         ch,
         split,
         glob: glob && matches!(ch, '*' | '?' | '[' | ']'),
+        backslash_separator: ch == '\\' && backslash_is_separator,
     }));
 }
 
-fn split_fields(chars: &[MarkedChar]) -> Vec<(String, Vec<bool>)> {
+fn split_fields(chars: &[MarkedChar]) -> Vec<(String, Vec<bool>, Vec<bool>)> {
     let mut fields = Vec::new();
     let mut current = String::new();
     let mut glob = Vec::new();
+    let mut backslash_separator = Vec::new();
     for marked in chars {
         if marked.split && marked.ch.is_whitespace() {
             if !current.is_empty() {
-                fields.push((std::mem::take(&mut current), std::mem::take(&mut glob)));
+                fields.push((
+                    std::mem::take(&mut current),
+                    std::mem::take(&mut glob),
+                    std::mem::take(&mut backslash_separator),
+                ));
             }
         } else {
             current.push(marked.ch);
             glob.push(marked.glob);
+            backslash_separator.push(marked.backslash_separator);
         }
     }
     if !current.is_empty() {
-        fields.push((current, glob));
+        fields.push((current, glob, backslash_separator));
     }
     fields
 }

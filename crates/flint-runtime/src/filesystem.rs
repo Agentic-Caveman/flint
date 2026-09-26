@@ -248,7 +248,21 @@ impl FileSystem {
     }
 
     pub fn glob_with_mask(&self, cwd: &Path, pattern: &str, mask: &[bool]) -> Result<Vec<String>, FlintError> {
+        let backslash_separator_mask = vec![true; pattern.chars().count()];
+        self.glob_with_masks(cwd, pattern, mask, &backslash_separator_mask)
+    }
+
+    pub(crate) fn glob_with_masks(
+        &self,
+        cwd: &Path,
+        pattern: &str,
+        mask: &[bool],
+        backslash_separator_mask: &[bool],
+    ) -> Result<Vec<String>, FlintError> {
         if !has_active_glob(pattern, mask) { return Ok(vec![pattern.to_string()]); }
+        if has_literal_windows_backslash(pattern, backslash_separator_mask) {
+            return Ok(vec![pattern.to_string()]);
+        }
         let path = Path::new(pattern);
         let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
@@ -352,6 +366,21 @@ pub fn is_null(path: &Path) -> bool {
 
 fn absolute(cwd: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) }
+}
+
+pub(crate) fn has_literal_windows_backslash(pattern: &str, mask: &[bool]) -> bool {
+    #[cfg(windows)]
+    {
+        pattern
+            .chars()
+            .enumerate()
+            .any(|(index, ch)| ch == '\\' && !mask.get(index).copied().unwrap_or(false))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pattern, mask);
+        false
+    }
 }
 
 fn shell_pathname(path: &Path) -> String {

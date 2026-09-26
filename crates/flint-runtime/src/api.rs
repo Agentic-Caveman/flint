@@ -539,7 +539,12 @@ async fn execute_request(
                         &substitution_results,
                         &mut expansion_status,
                     )?;
-                    for (field, glob_mask) in expanded.fields.into_iter().zip(expanded.glob_masks) {
+                    for ((field, glob_mask), backslash_separator_mask) in expanded
+                        .fields
+                        .into_iter()
+                        .zip(expanded.glob_masks)
+                        .zip(expanded.backslash_separator_masks)
+                    {
                         let field_requests_glob = field
                             .chars()
                             .enumerate()
@@ -548,10 +553,17 @@ async fn execute_request(
                                     && matches!(character, '*' | '?' | '[')
                             });
                         if field_requests_glob && !words.is_empty() {
-                            let parent = std::path::Path::new(&field)
-                                .parent()
-                                .filter(|path| !path.as_os_str().is_empty())
-                                .unwrap_or_else(|| std::path::Path::new("."));
+                            let parent = if crate::filesystem::has_literal_windows_backslash(
+                                &field,
+                                &backslash_separator_mask,
+                            ) {
+                                std::path::Path::new(".")
+                            } else {
+                                std::path::Path::new(&field)
+                                    .parent()
+                                    .filter(|path| !path.as_os_str().is_empty())
+                                    .unwrap_or_else(|| std::path::Path::new("."))
+                            };
                             let decision = services
                                 .policy
                                 .evaluate(AuthorizationRequest::FileRead {
@@ -569,7 +581,12 @@ async fn execute_request(
                                 if let Some(steer) = steer { error = error.with_steer(steer); }
                                 return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
                             }
-                            words.extend(filesystem.glob_with_mask(&pipeline_cwd, &field, &glob_mask)?);
+                            words.extend(filesystem.glob_with_masks(
+                                &pipeline_cwd,
+                                &field,
+                                &glob_mask,
+                                &backslash_separator_mask,
+                            )?);
                         } else {
                             words.push(field);
                         }

@@ -131,6 +131,47 @@ fn c03_backslash_and_windows_path_contract() {
 }
 
 #[test]
+fn c20_backslash_separator_provenance_preserves_active_globs() {
+    let mut vars = BTreeMap::new();
+    let mut context = ExpansionContext {
+        variables: &mut vars,
+        home: None,
+    };
+    let escaped = expand_word(
+        &word(r"CaseDir\\Alpha\\*.RS"),
+        &mut context,
+        &[],
+        &mut ExpansionStatus { current: 0, last_substitution: None },
+    )
+    .unwrap();
+    assert_eq!(escaped.fields, [r"CaseDir\Alpha\*.RS"]);
+    assert_eq!(escaped.fields[0].matches('\\').count(), 2);
+    let escaped_star = escaped.fields[0].find('*').unwrap();
+    assert!(escaped.glob_masks[0][escaped_star]);
+    assert!(escaped.backslash_separator_masks[0]
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| escaped.fields[0].chars().nth(*index) == Some('\\'))
+        .all(|(_, is_separator)| !*is_separator));
+
+    let quoted_windows = expand_word(
+        &word(r"'C:\CaseDir\Alpha\'*.RS"),
+        &mut context,
+        &[],
+        &mut ExpansionStatus { current: 0, last_substitution: None },
+    )
+    .unwrap();
+    assert!(quoted_windows.fields[0].contains('\\'));
+    let quoted_star = quoted_windows.fields[0].find('*').unwrap();
+    assert!(quoted_windows.glob_masks[0][quoted_star]);
+    assert!(quoted_windows.backslash_separator_masks[0]
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| quoted_windows.fields[0].chars().nth(*index) == Some('\\'))
+        .all(|(_, is_separator)| *is_separator));
+}
+
+#[test]
 fn c04_field_splitting_preserves_mixed_quote_provenance() {
     let cases = [
         ("\"pre \"$X", "a b", vec!["pre a", "b"]),
