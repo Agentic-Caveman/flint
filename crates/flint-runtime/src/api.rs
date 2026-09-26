@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
@@ -967,6 +967,45 @@ async fn execute_request(
                             return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
                         }
                     }
+                    let archive_sources = match archive_plan.as_ref() {
+                        Some(ArchivePlan::ZipCreate { sources, .. })
+                        | Some(ArchivePlan::TarCreate { sources, .. }) => Some(sources.as_slice()),
+                        _ => None,
+                    };
+                    let archive_collection = if let Some(sources) = archive_sources {
+                        match collect_authorized_archive_entries(
+                            &id,
+                            &name,
+                            sources,
+                            &pipeline_cwd,
+                            &filesystem,
+                            &services,
+                            &events,
+                            &mut evidence,
+                            &budget.evidence,
+                        )
+                        .await
+                        {
+                            Ok(collection) => Some(collection),
+                            Err(error) => {
+                                let outcome = if matches!(error.code, ErrorCode::PolicyDenied) {
+                                    ExecutionOutcome::Denied
+                                } else {
+                                    ExecutionOutcome::Failed
+                                };
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    outcome,
+                                    error,
+                                    &request.limits,
+                                    evidence,
+                                )
+                                .into());
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let result = if name == "fetch" {
                         let fetch = run_fetch_builtin(
                             &id,
@@ -1015,7 +1054,13 @@ async fn execute_request(
                             Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied | ErrorCode::NetworkDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence).into()),
                         }
                     } else if let Some(plan) = archive_plan.as_ref() {
-                        match run_archive_builtin(plan, &pipeline_cwd, &request.limits, &filesystem) {
+                        match run_archive_builtin(
+                            plan,
+                            &pipeline_cwd,
+                            &request.limits,
+                            &filesystem,
+                            archive_collection.as_ref(),
+                        ) {
                             Ok(result) => result,
                             Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence).into()),
                         }
@@ -1588,6 +1633,12 @@ enum ArchivePlan {
     },
 }
 
+#[derive(Default)]
+struct AuthorizedArchiveCollection {
+    members: Vec<(PathBuf, PathBuf)>,
+    directories: BTreeMap<PathBuf, Vec<PathBuf>>,
+}
+
 impl ArchivePlan {
     fn add_effects(&self, effects: &mut BuiltinEffects) {
         match self {
@@ -1772,6 +1823,163 @@ fn builtin_authorizations(
     Ok(requests)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "archive authorization updates policy and evidence around filesystem access"
+)]
+async fn authorize_archive_descendant(
+    execution_id: &str,
+    command: &str,
+    path: &Path,
+    cwd: &Path,
+    filesystem: &crate::filesystem::FileSystem,
+    services: &RuntimeServices,
+    events: &broadcast::Sender<RuntimeEvent>,
+    evidence: &mut Vec<EvidenceEvent>,
+    sequence: &AtomicU64,
+) -> Result<(), FlintError> {
+    let decision = services
+        .policy
+        .evaluate(AuthorizationRequest::FileRead {
+            execution_id: execution_id.to_string(),
+            path: filesystem.lexical(cwd, path),
+        })
+        .await
+        .map_err(host_error)?;
+    record_evidence(
+        services,
+        events,
+        evidence,
+        sequence,
+        EvidenceEvent {
+            execution_id: execution_id.to_string(),
+            sequence: 0,
+            kind: "authorization_decision".into(),
+            fields: BTreeMap::from([
+                ("command".into(), serde_json::Value::String(command.into())),
+                (
+                    "decision".into(),
+                    serde_json::Value::String(policy_decision_name(&decision).into()),
+                ),
+            ]),
+        },
+    )
+    .await?;
+    if let PolicyDecision::Deny { code, reason, steer } = decision {
+        let mut error = FlintError::new(code, reason).construct("builtin");
+        if let Some(steer) = steer {
+            error = error.with_steer(steer);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "archive traversal spans policy, evidence, and filesystem state"
+)]
+async fn collect_authorized_archive_entries(
+    execution_id: &str,
+    command: &str,
+    sources: &[String],
+    cwd: &Path,
+    filesystem: &crate::filesystem::FileSystem,
+    services: &RuntimeServices,
+    events: &broadcast::Sender<RuntimeEvent>,
+    evidence: &mut Vec<EvidenceEvent>,
+    sequence: &AtomicU64,
+) -> Result<AuthorizedArchiveCollection, FlintError> {
+    if sources.is_empty() {
+        return Err(FlintError::new(
+            ErrorCode::ParseError,
+            "archive requires at least one path",
+        ));
+    }
+
+    let mut collection = AuthorizedArchiveCollection::default();
+    let mut pending = Vec::new();
+    for raw in sources {
+        let source = filesystem.resolve_existing(cwd, Path::new(raw))?;
+        let name = Path::new(raw)
+            .file_name()
+            .map(PathBuf::from)
+            .ok_or_else(|| crate::archive::unsafe_entry(raw))?;
+        pending.push((source, name, true));
+    }
+
+    while let Some((source, name, root)) = pending.pop() {
+        if !root {
+            authorize_archive_descendant(
+                execution_id,
+                command,
+                &source,
+                cwd,
+                filesystem,
+                services,
+                events,
+                evidence,
+                sequence,
+            )
+            .await?;
+        }
+
+        let metadata = filesystem.entry_metadata(cwd, &source)?;
+        if metadata.file_type().is_symlink() {
+            return Err(crate::archive::unsafe_entry(&source.to_string_lossy()));
+        }
+        if metadata.is_dir() {
+            let children = filesystem.read_dir(cwd, &source)?;
+            collection
+                .directories
+                .insert(source.clone(), children.clone());
+            for child in children.into_iter().rev() {
+                let child_name = child
+                    .file_name()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| crate::archive::unsafe_entry(&child.to_string_lossy()))?;
+                pending.push((child, name.join(child_name), false));
+            }
+        } else if metadata.is_file() {
+            collection.members.push((source, name));
+        }
+    }
+    Ok(collection)
+}
+
+fn read_authorized_archive_files(
+    collection: &AuthorizedArchiveCollection,
+    cwd: &Path,
+    filesystem: &crate::filesystem::FileSystem,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, FlintError> {
+    collection
+        .members
+        .iter()
+        .map(|(source, name)| Ok((name.clone(), filesystem.read(cwd, source)?)))
+        .collect()
+}
+
+fn validate_archive_entry_set(
+    collection: &AuthorizedArchiveCollection,
+    cwd: &Path,
+    filesystem: &crate::filesystem::FileSystem,
+) -> Result<(), FlintError> {
+    for (directory, expected) in &collection.directories {
+        let observed = filesystem.read_dir(cwd, directory)?;
+        if observed != *expected {
+            return Err(FlintError::new(
+                ErrorCode::IoDenied,
+                format!(
+                    "archive sources changed after authorization: {}",
+                    directory.display()
+                ),
+            )
+            .construct("archive"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default)]
 struct FetchPlan {
     url: Option<String>,
@@ -1861,19 +2069,30 @@ fn run_archive_builtin(
     cwd: &std::path::Path,
     limits: &ExecutionLimits,
     filesystem: &crate::filesystem::FileSystem,
+    authorized_sources: Option<&AuthorizedArchiveCollection>,
 ) -> Result<BuiltinOutput, FlintError> {
     let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: cwd.to_path_buf(), mutations: Vec::new() };
     match plan {
-        ArchivePlan::ZipCreate { archive, sources } => {
-            let bytes = crate::archive::create_zip(filesystem, cwd, sources)?;
+        ArchivePlan::ZipCreate { archive, .. } => {
+            let authorized_sources = authorized_sources.ok_or_else(|| {
+                FlintError::new(ErrorCode::InternalError, "archive inputs were not authorized")
+            })?;
+            let files = read_authorized_archive_files(authorized_sources, cwd, filesystem)?;
+            let bytes = crate::archive::create_zip(files)?;
+            validate_archive_entry_set(authorized_sources, cwd, filesystem)?;
             result.mutations.push(filesystem.write(cwd, std::path::Path::new(archive), &bytes, false)?);
         }
         ArchivePlan::Unzip { source, destination } => {
             let entries = crate::archive::extract_zip(&filesystem.read(cwd, std::path::Path::new(source))?, limits.archive_entries, limits.archive_expanded_bytes)?;
             result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?;
         }
-        ArchivePlan::TarCreate { archive, sources, gzip } => {
-            let bytes = crate::archive::create_tar(filesystem, cwd, sources, *gzip)?;
+        ArchivePlan::TarCreate { archive, gzip, .. } => {
+            let authorized_sources = authorized_sources.ok_or_else(|| {
+                FlintError::new(ErrorCode::InternalError, "archive inputs were not authorized")
+            })?;
+            let files = read_authorized_archive_files(authorized_sources, cwd, filesystem)?;
+            let bytes = crate::archive::create_tar(files, *gzip)?;
+            validate_archive_entry_set(authorized_sources, cwd, filesystem)?;
             result.mutations.push(filesystem.write(cwd, std::path::Path::new(archive), &bytes, false)?);
         }
         ArchivePlan::TarExtract { source, destination, gzip } => {
@@ -2164,7 +2383,10 @@ impl PolicyEngine for () {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_archive_plan, run_archive_builtin, BuiltinEffects, ExecutionLimits};
+    use super::{
+        parse_archive_plan, run_archive_builtin, AuthorizedArchiveCollection, BuiltinEffects,
+        ExecutionLimits,
+    };
     use crate::filesystem::FileSystem;
 
     #[test]
@@ -2195,11 +2417,19 @@ mod tests {
         authorized[0] = "other.tar".into();
         authorized[1] = "denied.txt".into();
         assert_eq!(authorized, vec!["other.tar", "denied.txt"]);
+        let authorized_sources = AuthorizedArchiveCollection {
+            members: vec![(
+                workspace.path().join("allowed.txt"),
+                std::path::PathBuf::from("allowed.txt"),
+            )],
+            directories: Default::default(),
+        };
         let result = run_archive_builtin(
             &plan,
             workspace.path(),
             &ExecutionLimits::default(),
             &filesystem,
+            Some(&authorized_sources),
         )
         .unwrap();
 

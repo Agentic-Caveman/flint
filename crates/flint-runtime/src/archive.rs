@@ -1,20 +1,19 @@
-use crate::filesystem::FileSystem;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use flint_core::{ErrorCode, FlintError};
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub fn create_zip(filesystem: &FileSystem, cwd: &Path, paths: &[String]) -> Result<Vec<u8>, FlintError> {
-    let mut files = Vec::new(); collect(filesystem, cwd, paths, &mut files)?;
+pub(crate) fn create_zip(mut files: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<u8>, FlintError> {
+    sort_files(&mut files);
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     for (name, bytes) in files { writer.start_file(path_text(&name)?, options).map_err(archive_error)?; writer.write_all(&bytes).map_err(archive_error)?; }
     Ok(writer.finish().map_err(archive_error)?.into_inner())
 }
 
-pub fn create_tar(filesystem: &FileSystem, cwd: &Path, paths: &[String], gzip: bool) -> Result<Vec<u8>, FlintError> {
-    let mut files = Vec::new(); collect(filesystem, cwd, paths, &mut files)?;
+pub(crate) fn create_tar(mut files: Vec<(PathBuf, Vec<u8>)>, gzip: bool) -> Result<Vec<u8>, FlintError> {
+    sort_files(&mut files);
     let mut builder = tar::Builder::new(Vec::new());
     for (name, bytes) in files {
         let mut header = tar::Header::new_gnu(); header.set_size(bytes.len() as u64); header.set_mode(0o644); header.set_cksum();
@@ -56,23 +55,8 @@ pub fn extract_tar(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64) 
     Ok(entries)
 }
 
-fn collect(filesystem: &FileSystem, cwd: &Path, paths: &[String], output: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<(), FlintError> {
-    if paths.is_empty() { return Err(FlintError::new(ErrorCode::ParseError, "archive requires at least one path")); }
-    for raw in paths {
-        let source = filesystem.resolve_existing(cwd, Path::new(raw))?;
-        let name = Path::new(raw).file_name().map(PathBuf::from).ok_or_else(|| unsafe_entry(raw))?;
-        collect_one(filesystem, cwd, &source, &name, output)?;
-    }
-    output.sort_by(|a, b| a.0.to_string_lossy().as_bytes().cmp(b.0.to_string_lossy().as_bytes()));
-    Ok(())
-}
-
-fn collect_one(filesystem: &FileSystem, cwd: &Path, source: &Path, name: &Path, output: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<(), FlintError> {
-    let metadata = filesystem.entry_metadata(cwd, source)?;
-    if metadata.file_type().is_symlink() { return Err(unsafe_entry(&source.to_string_lossy())); }
-    if metadata.is_dir() { for child in filesystem.read_dir(cwd, source)? { collect_one(filesystem, cwd, &child, &name.join(child.file_name().unwrap()), output)?; } }
-    else if metadata.is_file() { output.push((name.to_path_buf(), filesystem.read(cwd, source)?)); }
-    Ok(())
+fn sort_files(files: &mut [(PathBuf, Vec<u8>)]) {
+    files.sort_by(|a, b| a.0.to_string_lossy().as_bytes().cmp(b.0.to_string_lossy().as_bytes()));
 }
 
 fn safe_path(raw: &str) -> Result<PathBuf, FlintError> {
@@ -104,6 +88,6 @@ fn is_windows_device_name(component: &str) -> bool {
 }
 
 fn path_text(path: &Path) -> Result<String, FlintError> { path.to_str().map(|value| value.replace('\\', "/")).ok_or_else(|| unsafe_entry("non-UTF-8 archive path")) }
-fn unsafe_entry(path: &str) -> FlintError { FlintError::new(ErrorCode::IoDenied, format!("unsafe archive entry: {path}")).construct("archive_entry") }
+pub(crate) fn unsafe_entry(path: &str) -> FlintError { FlintError::new(ErrorCode::IoDenied, format!("unsafe archive entry: {path}")).construct("archive_entry") }
 fn limit_error(message: &str) -> FlintError { FlintError::new(ErrorCode::ArchiveLimitExceeded, message) }
 fn archive_error(error: impl std::fmt::Display) -> FlintError { FlintError::new(ErrorCode::IoDenied, error.to_string()).construct("archive") }

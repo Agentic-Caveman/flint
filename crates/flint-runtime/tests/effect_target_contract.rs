@@ -9,6 +9,7 @@ use flint_runtime::{
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn request(script: &str, cwd: &Path, state_root: &Path) -> ExecutionRequest {
@@ -92,17 +93,48 @@ fn runtime(
     denied: &str,
     requests: Arc<Mutex<Vec<AuthorizationRequest>>>,
 ) -> FlintRuntime {
+    runtime_with_policy(Arc::new(DenyBasenamePolicy {
+        denied: denied.into(),
+        requests,
+    }))
+}
+
+fn runtime_with_policy(policy: Arc<dyn PolicyEngine>) -> FlintRuntime {
     FlintRuntime::builder()
-        .policy_engine(Arc::new(DenyBasenamePolicy {
-            denied: denied.into(),
-            requests,
-        }))
+        .policy_engine(policy)
         .capability_resolver(Arc::new(NoCapabilities))
         .evidence_sink(Arc::new(NoEvidence))
         .event_sink(Arc::new(NoEvents))
         .mutation_sink(Arc::new(NoMutations))
         .build()
         .unwrap()
+}
+
+struct MutateOnReadPolicy {
+    trigger: String,
+    target: PathBuf,
+    replacement: &'static [u8],
+    requests: Arc<Mutex<Vec<AuthorizationRequest>>>,
+    mutated: AtomicBool,
+}
+
+#[async_trait]
+impl PolicyEngine for MutateOnReadPolicy {
+    async fn evaluate(&self, request: AuthorizationRequest) -> Result<PolicyDecision, HostError> {
+        let should_mutate = matches!(
+            &request,
+            AuthorizationRequest::FileRead { path, .. }
+                if path.file_name().and_then(|name| name.to_str()) == Some(self.trigger.as_str())
+        );
+        self.requests.lock().unwrap().push(request);
+        if should_mutate && !self.mutated.swap(true, Ordering::Relaxed) {
+            std::fs::write(&self.target, self.replacement).map_err(|error| HostError {
+                code: "test_mutation_failed".into(),
+                message: error.to_string(),
+            })?;
+        }
+        Ok(PolicyDecision::Allow)
+    }
 }
 
 fn file_read_paths(requests: &[AuthorizationRequest]) -> Vec<PathBuf> {
@@ -247,4 +279,112 @@ async fn fetch_authorizes_the_output_target_that_execution_writes() {
         )),
         "the final fetch output target must be authorized"
     );
+}
+
+#[tokio::test]
+async fn archive_creation_authorizes_descendants_before_reading_them() {
+    for command in ["zip bundle.zip sources", "tar -cf bundle.tar sources"] {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let sources = workspace.path().join("sources");
+        std::fs::create_dir(&sources).unwrap();
+        std::fs::write(sources.join("denied.txt"), b"secret").unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+
+        let result = runtime("denied.txt", requests.clone())
+            .execute(request(command, workspace.path(), state.path()))
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, ExecutionOutcome::Denied, "command: {command}");
+        assert_eq!(
+            result.runtime_error.as_ref().map(|error| &error.code),
+            Some(&ErrorCode::PolicyDenied),
+            "command: {command}"
+        );
+        assert!(
+            !workspace.path().join(if command.starts_with("zip") { "bundle.zip" } else { "bundle.tar" }).exists(),
+            "command: {command}"
+        );
+        assert!(
+            requests.lock().unwrap().iter().any(|request| matches!(
+                request,
+                AuthorizationRequest::FileRead { path, .. }
+                    if path.file_name().and_then(|name| name.to_str()) == Some("denied.txt")
+            )),
+            "the archive descendant must be authorized before it is read: {command}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn archive_creation_preserves_nested_members_for_zip_and_tar() {
+    let workspace = tempfile::tempdir().unwrap();
+    let sources = workspace.path().join("sources/nested/deeper");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(sources.join("allowed.txt"), b"nested payload").unwrap();
+
+    for (create, extract, member) in [
+        (
+            "zip bundle.zip sources",
+            "unzip bundle.zip -d zip-output",
+            "zip-output/sources/nested/deeper/allowed.txt",
+        ),
+        (
+            "tar -cf bundle.tar sources",
+            "tar -xf bundle.tar -C tar-output",
+            "tar-output/sources/nested/deeper/allowed.txt",
+        ),
+    ] {
+        let state = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let result = runtime("never-denied.txt", requests.clone())
+            .execute(request(create, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "command: {create}");
+
+        let result = runtime("never-denied.txt", requests)
+            .execute(request(extract, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "command: {extract}");
+        assert_eq!(
+            std::fs::read(workspace.path().join(member)).unwrap(),
+            b"nested payload",
+            "archive member: {member}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn archive_creation_rejects_entries_inserted_after_authorization() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let sources = workspace.path().join("sources");
+    std::fs::create_dir(&sources).unwrap();
+    let inserted = sources.join("inserted.txt");
+    std::fs::write(sources.join("allowed.txt"), b"allowed").unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let policy = Arc::new(MutateOnReadPolicy {
+        trigger: "allowed.txt".into(),
+        target: inserted.clone(),
+        replacement: b"inserted after authorization",
+        requests: requests.clone(),
+        mutated: AtomicBool::new(false),
+    });
+
+    let result = runtime_with_policy(policy)
+        .execute(request("zip bundle.zip sources", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(
+        result.runtime_error.as_ref().map(|error| &error.code),
+        Some(&ErrorCode::IoDenied)
+    );
+    assert!(!workspace.path().join("bundle.zip").exists());
+    assert!(inserted.exists());
+    assert!(!file_read_paths(&requests.lock().unwrap()).contains(&inserted));
 }
