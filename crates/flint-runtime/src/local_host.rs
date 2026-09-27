@@ -47,7 +47,9 @@ impl LocalHost {
             lock: Mutex::new(()),
         });
         let events = Arc::new(LocalEventSink);
-        let policy = Arc::new(LocalPolicy { workspace });
+        let policy = Arc::new(LocalPolicy {
+            workspace: workspace.clone(),
+        });
         let resolver = Arc::new(LocalCapabilities { capabilities });
         let mutations = Arc::new(LocalMutationSink);
         let runtime = FlintRuntime::builder()
@@ -56,6 +58,11 @@ impl LocalHost {
             .evidence_sink(evidence)
             .event_sink(events)
             .mutation_sink(mutations)
+            // C15: the LocalHost supplies the authoritative workspace root so the
+            // project-evidence walk is bounded to it. Standalone expresses no user
+            // intent of its own, so that half stays `None` and the canonical
+            // preference applies unless the embedding host overrides it.
+            .preference(crate::preference::PreferenceContext::none().with_workspace_root(&workspace))
             .build()
             .map_err(|e| {
                 FlintError::new(
@@ -256,6 +263,16 @@ impl CapabilityResolver for LocalCapabilities {
             .cloned()
             .map(CapabilityResolution::Granted)
             .unwrap_or(CapabilityResolution::Unknown))
+    }
+
+    /// C15: a plain map lookup, used to decide whether a preference row's
+    /// destination is actionable without recording a capability request.
+    fn probe(&self, command: &str) -> CapabilityProbe {
+        if self.capabilities.contains_key(command) {
+            CapabilityProbe::Granted
+        } else {
+            CapabilityProbe::Unknown
+        }
     }
 }
 struct LocalEvidenceSink {

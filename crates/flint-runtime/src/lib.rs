@@ -15,6 +15,7 @@ pub mod find;
 pub mod host;
 pub mod local_host;
 pub mod policy;
+pub mod preference;
 pub mod process;
 pub mod registry;
 pub mod search;

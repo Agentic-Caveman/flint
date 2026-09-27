@@ -9,6 +9,7 @@ use std::fmt;
 pub enum ErrorCode {
     ParseError,
     UnsupportedConstruct,
+    PreferenceRedirect,
     InvalidExpansion,
     ArithmeticError,
     InvalidPath,
@@ -110,6 +111,7 @@ impl fmt::Display for ErrorCode {
         let value = match self {
             Self::ParseError => "parse_error",
             Self::UnsupportedConstruct => "unsupported_construct",
+            Self::PreferenceRedirect => "preference_redirect",
             Self::InvalidExpansion => "invalid_expansion",
             Self::ArithmeticError => "arithmetic_error",
             Self::InvalidPath => "invalid_path",

@@ -186,6 +186,465 @@ fn json_check_omits_internal_ast_offsets() {
 }
 
 #[test]
+fn c15_cli_reports_the_classification_result_and_steer_matrix() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "frobnicate-3000",
+            77,
+            "denied",
+            "capability_unknown",
+            "unknown_command",
+            None,
+        ),
+        (
+            "echo ok && frobnicate-3000",
+            77,
+            "denied",
+            "capability_unknown",
+            "unknown_command",
+            None,
+        ),
+        (
+            "printf x | frobnicate-3000",
+            77,
+            "denied",
+            "capability_unknown",
+            "unknown_command",
+            None,
+        ),
+        (
+            "echo $(frobnicate-3000)",
+            77,
+            "denied",
+            "capability_unknown",
+            "unknown_command",
+            None,
+        ),
+        (
+            "name=frobnicate-3000; $name file",
+            77,
+            "denied",
+            "capability_unknown",
+            "unknown_command",
+            None,
+        ),
+        (
+            "printf x | xargs frobnicate-3000",
+            77,
+            "denied",
+            "capability_unknown",
+            "unknown_command",
+            None,
+        ),
+        (
+            "NewTool",
+            77,
+            "denied",
+            "capability_unknown",
+            "unknown_command",
+            None,
+        ),
+        (
+            "newtool",
+            77,
+            "denied",
+            "capability_unknown",
+            "unknown_command",
+            None,
+        ),
+        (
+            "NeW-ToOl",
+            77,
+            "denied",
+            "capability_unknown",
+            "unknown_command",
+            None,
+        ),
+        (
+            "NewTool.exe",
+            77,
+            "denied",
+            "capability_unknown",
+            "unknown_command",
+            None,
+        ),
+        (
+            "FROBNICATE-3000",
+            77,
+            "denied",
+            "capability_unknown",
+            "unknown_command",
+            None,
+        ),
+        (
+            r#"powershell.exe -NoProfile -Command "Get-ChildItem""#,
+            77,
+            "denied",
+            "capability_unknown",
+            "unknown_command",
+            None,
+        ),
+        (
+            "command -v cargo",
+            64,
+            "failed",
+            "unsupported_construct",
+            "unsupported_construct",
+            None,
+        ),
+        (
+            "echo ok && read value",
+            64,
+            "failed",
+            "unsupported_construct",
+            "unsupported_construct",
+            None,
+        ),
+        (
+            "printf x | read value",
+            64,
+            "failed",
+            "unsupported_construct",
+            "unsupported_construct",
+            None,
+        ),
+        (
+            "printf x | source file",
+            64,
+            "failed",
+            "unsupported_construct",
+            "unsupported_construct",
+            None,
+        ),
+        (
+            "echo $(source file)",
+            64,
+            "failed",
+            "unsupported_construct",
+            "unsupported_construct",
+            None,
+        ),
+        (
+            "name=source; $name file",
+            64,
+            "failed",
+            "unsupported_construct",
+            "unsupported_construct",
+            None,
+        ),
+        (
+            "printf x | xargs source file",
+            64,
+            "failed",
+            "unsupported_construct",
+            "unsupported_construct",
+            None,
+        ),
+        (
+            "Get-ChildItem src",
+            64,
+            "failed",
+            "unsupported_construct",
+            "unsupported_construct",
+            Some("ls"),
+        ),
+        (
+            "get-childitem src",
+            64,
+            "failed",
+            "unsupported_construct",
+            "unsupported_construct",
+            Some("ls"),
+        ),
+        (
+            "Get-Date",
+            64,
+            "failed",
+            "unsupported_construct",
+            "unsupported_construct",
+            None,
+        ),
+        (
+            "dir > denied.out",
+            64,
+            "failed",
+            "unsupported_construct",
+            "unsupported_construct",
+            Some("ls"),
+        ),
+        (
+            "DEL file.txt",
+            64,
+            "failed",
+            "unsupported_construct",
+            "unsupported_construct",
+            Some("rm"),
+        ),
+    ];
+
+    for (script, exit_code, outcome, error_code, steer_kind, suggested_command) in cases {
+        let output = cli()
+            .args([
+                "--json",
+                "run",
+                script,
+                "--cwd",
+                workspace.path().to_str().unwrap(),
+                "--state-dir",
+                state.path().to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(exit_code), "{script}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["ok"], true, "{script}");
+        assert_eq!(value["result"]["outcome"], outcome, "{script}");
+        assert_eq!(value["result"]["runtimeError"]["code"], error_code, "{script}");
+        assert_eq!(
+            value["result"]["runtimeError"]["steer"]["kind"],
+            steer_kind,
+            "{script}"
+        );
+        assert_eq!(
+            value["result"]["runtimeError"]["steer"]["command"],
+            suggested_command.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null),
+            "{script}"
+        );
+        assert_eq!(value["result"]["runtimeError"]["construct"], "command", "{script}");
+        let evidence = value["result"]["evidence"].as_array().unwrap();
+        if error_code == "capability_unknown" {
+            assert!(
+                evidence.iter().any(|event| {
+                    event["kind"] == "capability_resolution"
+                        && event["fields"]["resolution"] == "unknown"
+                }),
+                "{script}"
+            );
+            assert!(
+                evidence
+                    .iter()
+                    .all(|event| event["kind"] != "authorization_decision"),
+                "{script}"
+            );
+        } else {
+            assert!(
+                evidence.iter().all(|event| {
+                    event["kind"] != "capability_resolution"
+                        && event["kind"] != "authorization_decision"
+                }),
+                "{script}"
+            );
+        }
+        if error_code == "unsupported_construct" && suggested_command.is_none() {
+            assert_eq!(
+                value["result"]["runtimeError"]["steer"]["details"]["supportedAlternative"],
+                "rewrite using Flint's supported shell subset",
+                "{script}"
+            );
+        }
+    }
+}
+
+#[test]
+fn c15_cli_reports_the_alias_redirect_matrix() {
+    // C15 alias/redirect family, observed through the public CLI envelope.
+    //
+    // A Flint-owned redirect is a refusal that teaches a real supported path,
+    // so it exits 64 (`failed`) rather than 77 (`denied`), carries the
+    // `builtin_alias` steer kind Code Dweller also uses, and names its
+    // destination. The commands whose Code Dweller redirects were removed are
+    // ordinary unknowns instead, so they exit 77 with `unknown_command` — the
+    // same honest class both sides now report.
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run = |script: &str| {
+        let output = cli()
+            .args([
+                "--json",
+                "run",
+                script,
+                "--cwd",
+                workspace.path().to_str().unwrap(),
+                "--state-dir",
+                state.path().to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(64), "{script}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["ok"], true, "{script}");
+        assert_eq!(value["result"]["outcome"], "failed", "{script}");
+        assert_eq!(
+            value["result"]["runtimeError"]["code"], "unsupported_construct",
+            "{script}"
+        );
+        assert_eq!(
+            value["result"]["runtimeError"]["steer"]["kind"], "builtin_alias",
+            "{script}"
+        );
+        value
+    };
+
+    // HTTP: the destination `fetch` is a real builtin here, and it is set both
+    // as the steer command and as the taught alternative.
+    for script in [
+        "curl http://127.0.0.1:1/page.html",
+        "wget http://127.0.0.1:1/page.html",
+        "http GET http://127.0.0.1:1/",
+        "httpie GET http://127.0.0.1:1/",
+    ] {
+        let value = run(script);
+        assert_eq!(
+            value["result"]["runtimeError"]["steer"]["command"], "fetch",
+            "{script}"
+        );
+        assert_eq!(
+            value["result"]["runtimeError"]["steer"]["details"]["use"], "fetch",
+            "{script}"
+        );
+        // A redirect resolves once but never reaches authorization, so it can
+        // never have produced a grant card.
+        let evidence = value["result"]["evidence"].as_array().unwrap();
+        assert!(
+            evidence.iter().all(|event| event["kind"] != "authorization_decision"),
+            "{script}"
+        );
+    }
+
+    // Shell-host wrappers: prose destinations, taught in `details["use"]`.
+    for (script, use_instead) in [
+        ("bash -lc 'echo ok'", "the command directly"),
+        ("sh -c 'echo ok'", "the command directly"),
+        ("zsh -lc 'echo ok'", "the command directly"),
+        ("dash -c 'echo ok'", "the command directly"),
+        ("cmd /c dir", "POSIX syntax directly"),
+        ("cmd.exe /c dir", "POSIX syntax directly"),
+    ] {
+        let value = run(script);
+        assert_eq!(
+            value["result"]["runtimeError"]["steer"]["details"]["use"], use_instead,
+            "{script}"
+        );
+        assert!(
+            value["result"]["runtimeError"]["steer"]["command"].is_null(),
+            "{script} has no single runnable destination"
+        );
+    }
+
+    // The removed destinations are honest unknowns: exit 77, `unknown_command`,
+    // and no redirect invented for them. They are never steered, because they
+    // are what the canonical preference points at.
+    for script in ["bun install", "python -m pip install requests"] {
+        let output = cli()
+            .args([
+                "--json",
+                "run",
+                script,
+                "--cwd",
+                workspace.path().to_str().unwrap(),
+                "--state-dir",
+                state.path().to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(77), "{script}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["result"]["outcome"], "denied", "{script}");
+        assert_eq!(
+            value["result"]["runtimeError"]["code"], "capability_unknown",
+            "{script}"
+        );
+        assert_eq!(
+            value["result"]["runtimeError"]["steer"]["kind"], "unknown_command",
+            "{script}"
+        );
+    }
+
+    // The preference family itself. The CLI host has no grant store, so no
+    // destination is provably actionable and no preference may be promised —
+    // steering toward an unproven tool would just be a different dead end. The
+    // runtime-level C15 tests prove the steer DOES fire once a destination is
+    // granted; this proves the gate withholds it when it is not.
+    for script in [
+        "npm install",
+        "pnpm add left-pad",
+        "yarn install",
+        "npx vite",
+        "pip install requests",
+    ] {
+        let output = cli()
+            .args([
+                "--json",
+                "run",
+                script,
+                "--cwd",
+                workspace.path().to_str().unwrap(),
+                "--state-dir",
+                state.path().to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(77), "{script}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["result"]["outcome"], "denied", "{script}");
+        assert_eq!(
+            value["result"]["runtimeError"]["code"], "capability_unknown",
+            "{script}: a steer toward an unproven destination would be a dead end"
+        );
+        assert_eq!(
+            value["result"]["runtimeError"]["steer"]["kind"], "unknown_command",
+            "{script}"
+        );
+    }
+
+    // Public preference surface: once Bun is known-actionable through the
+    // host's grant store, npm is a preference redirect — not an unsupported
+    // construct and not a capability denial.
+    let preference_state = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    std::fs::write(
+        preference_state.path().join("capabilities-v1.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "commands": {
+                "bun": {
+                    "executable": executable,
+                    "sha256": "0".repeat(64),
+                    "environment": {}
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let output = cli()
+        .args([
+            "--json",
+            "run",
+            "npm install",
+            "--cwd",
+            workspace.path().to_str().unwrap(),
+            "--state-dir",
+            preference_state.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(64));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["result"]["outcome"], "failed");
+    assert_eq!(
+        value["result"]["runtimeError"]["code"],
+        "preference_redirect"
+    );
+    assert_eq!(
+        value["result"]["runtimeError"]["steer"]["kind"],
+        "preference"
+    );
+}
+
+#[test]
 fn ambient_path_cannot_alter_classification() {
     // Executables planted on the PATH the production entry point sees must
     // not change how a command is classified: an unconfigured ordinary
@@ -236,7 +695,7 @@ fn ambient_path_cannot_alter_classification() {
         );
         assert_eq!(
             value["result"]["runtimeError"]["steer"]["kind"],
-            "use_builtin",
+            "unsupported_construct",
             "{script}"
         );
         assert_eq!(

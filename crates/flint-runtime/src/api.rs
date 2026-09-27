@@ -4,8 +4,9 @@ use crate::builtins::{
 };
 use crate::evidence::EvidenceEvent;
 use crate::host::{
-    AuthorizationRequest, CapabilityRequest, CapabilityResolution, CapabilityResolver, EventSink,
-    EvidenceSink, HostError, PolicyDecision, PolicyEngine, RuntimeEvent, WorkspaceMutationSink,
+    AuthorizationRequest, CapabilityProbe, CapabilityRequest, CapabilityResolution,
+    CapabilityResolver, EventSink, EvidenceSink, HostError, PolicyDecision, PolicyEngine,
+    RuntimeEvent, WorkspaceMutationSink,
 };
 use async_trait::async_trait;
 use flint_core::{
@@ -114,6 +115,8 @@ pub struct FlintRuntimeBuilder {
     evidence: Option<Arc<dyn EvidenceSink>>,
     events: Option<Arc<dyn EventSink>>,
     mutations: Option<Arc<dyn WorkspaceMutationSink>>,
+    /// C15: trusted preference evidence. See [`crate::preference`].
+    preference: crate::preference::PreferenceContext,
 }
 
 impl Default for FlintRuntimeBuilder {
@@ -129,7 +132,21 @@ impl FlintRuntimeBuilder {
             evidence: None,
             events: None,
             mutations: None,
+            preference: crate::preference::PreferenceContext::none(),
         }
+    }
+    /// C15: express the trusted preference evidence for every execution this
+    /// runtime performs.
+    ///
+    /// It lives on the runtime rather than on [`ExecutionRequest`] because it is
+    /// a property of the host/session — the user's stated intent and the
+    /// project's package manager do not change between two scripts in one
+    /// session — and because that keeps it structurally outside anything a
+    /// script can influence. The default is "no trusted evidence", which is the
+    /// canonical-preference case.
+    pub fn preference(mut self, value: crate::preference::PreferenceContext) -> Self {
+        self.preference = value;
+        self
     }
     pub fn policy_engine(mut self, value: Arc<dyn PolicyEngine>) -> Self {
         self.policy = Some(value);
@@ -178,6 +195,7 @@ impl FlintRuntimeBuilder {
                 evidence: self.evidence.unwrap(),
                 events: self.events.unwrap(),
                 mutations: self.mutations.unwrap(),
+                preference: self.preference,
             },
         })
     }
@@ -189,6 +207,11 @@ struct RuntimeServices {
     evidence: Arc<dyn EvidenceSink>,
     events: Arc<dyn EventSink>,
     mutations: Arc<dyn WorkspaceMutationSink>,
+    /// C15: trusted preference evidence. It travels with the services because
+    /// that is exactly the set of host-supplied facts every dispatch path
+    /// already receives, and because it keeps the value structurally outside
+    /// anything a script can influence.
+    preference: crate::preference::PreferenceContext,
 }
 impl Clone for RuntimeServices {
     fn clone(&self) -> Self {
@@ -198,6 +221,7 @@ impl Clone for RuntimeServices {
             evidence: self.evidence.clone(),
             events: self.events.clone(),
             mutations: self.mutations.clone(),
+            preference: self.preference.clone(),
         }
     }
 }
@@ -606,6 +630,148 @@ async fn execute_request(
                 }
                 let name = words.first().cloned().unwrap_or_default();
                 let args = words.into_iter().skip(1).collect::<Vec<_>>();
+                let external_grant = if !name.is_empty()
+                    && !FOUNDATION_BUILTINS.contains(&name.as_str())
+                {
+                    if let Some(error) = unsupported_command_error(&name) {
+                        return Ok(failed_result_with_evidence(
+                            id,
+                            ExecutionOutcome::Failed,
+                            error,
+                            &request.limits,
+                            evidence,
+                        )
+                        .into());
+                    }
+                    // C15: preference classification is decided BEFORE capability
+                    // resolution is even consulted. A grant answers "may npm run?",
+                    // never "should the agent be choosing npm here?", so a durable
+                    // grant must not by itself suppress the preference. A
+                    // preference is bypassed only by trusted user/project evidence,
+                    // and is emitted only when its destination is actionable.
+                    //
+                    // Deciding it here also means the destination probe uses the
+                    // side-effect-free `probe`, so a preference can never
+                    // reach the resolver and therefore can never fabricate the
+                    // grant card the agent has to earn by running the destination.
+                    if let Some(error) = preference_redirect_error(
+                        &name,
+                        &services.preference,
+                        &pipeline_cwd,
+                        &*services.capabilities,
+                    ) {
+                        return Ok(failed_result_with_evidence(
+                            id,
+                            ExecutionOutcome::Failed,
+                            error,
+                            &request.limits,
+                            evidence,
+                        )
+                        .into());
+                    }
+                    let resolution = services
+                        .capabilities
+                        .resolve(CapabilityRequest {
+                            execution_id: id.clone(),
+                            command: name.clone(),
+                        })
+                        .await
+                        .map_err(host_error)?;
+                    record_evidence(
+                        &services,
+                        &events,
+                        &mut evidence,
+                        &budget.evidence,
+                        EvidenceEvent {
+                            execution_id: id.clone(),
+                            sequence: 0,
+                            kind: "capability_resolution".into(),
+                            fields: BTreeMap::from([
+                                ("command".into(), serde_json::Value::String(name.clone())),
+                                (
+                                    "resolution".into(),
+                                    serde_json::Value::String(
+                                        capability_resolution_name(&resolution).into(),
+                                    ),
+                                ),
+                            ]),
+                        },
+                    )
+                    .await?;
+
+                    Some(match resolution {
+                        CapabilityResolution::Granted(grant) => grant,
+                        CapabilityResolution::KnownUnavailable(_) => {
+                            // A Flint-owned alias/redirect is an UNCONDITIONAL
+                            // compatibility form, so it outranks the acquisition
+                            // path. The preference above was already decided.
+                            if let Some(error) = alias_redirect_error(&name) {
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    ExecutionOutcome::Failed,
+                                    error,
+                                    &request.limits,
+                                    evidence,
+                                )
+                                .into());
+                            }
+                            let error = FlintError::new(
+                                ErrorCode::CapabilityRequired,
+                                format!("{name} requires a capability grant"),
+                            )
+                            .construct("command")
+                            .with_steer(
+                                Steer::new("request_capability").detail("command", &name),
+                            );
+                            return Ok(failed_result_with_evidence(
+                                id,
+                                ExecutionOutcome::Denied,
+                                error,
+                                &request.limits,
+                                evidence,
+                            )
+                            .into());
+                        }
+                        CapabilityResolution::Denied { reason } => {
+                            let error = FlintError::new(ErrorCode::PolicyDenied, reason)
+                                .construct("command");
+                            return Ok(failed_result_with_evidence(
+                                id,
+                                ExecutionOutcome::Denied,
+                                error,
+                                &request.limits,
+                                evidence,
+                            )
+                            .into());
+                        }
+                        CapabilityResolution::Unknown => {
+                            // The resolver found no grant and no evidence, so
+                            // there is nothing to acquire. A recognized
+                            // compatibility form is still a teaching refusal and
+                            // must not be reported as an unknown command.
+                            if let Some(error) = alias_redirect_error(&name) {
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    ExecutionOutcome::Failed,
+                                    error,
+                                    &request.limits,
+                                    evidence,
+                                )
+                                .into());
+                            }
+                            return Ok(failed_result_with_evidence(
+                                id,
+                                ExecutionOutcome::Denied,
+                                unknown_capability_error(&name),
+                                &request.limits,
+                                evidence,
+                            )
+                            .into());
+                        }
+                    })
+                } else {
+                    None
+                };
                 // Redirection targets expand with the POST-assignment
                 // environment, exactly as embedded expands them after the
                 // assignment loop.
@@ -677,84 +843,7 @@ async fn execute_request(
                         "builtin",
                     )
                 } else if !FOUNDATION_BUILTINS.contains(&name.as_str()) {
-                    if let Some(error) = unsupported_command_error(&name) {
-                        return Ok(failed_result_with_evidence(
-                            id,
-                            ExecutionOutcome::Failed,
-                            error,
-                            &request.limits,
-                            evidence,
-                        )
-                        .into());
-                    }
-                    let resolution = services
-                        .capabilities
-                        .resolve(CapabilityRequest {
-                            execution_id: id.clone(),
-                            command: name.clone(),
-                        })
-                        .await
-                        .map_err(host_error)?;
-                    record_evidence(
-                        &services,
-                        &events,
-                        &mut evidence,
-                        &budget.evidence,
-                        EvidenceEvent {
-                            execution_id: id.clone(),
-                            sequence: 0,
-                            kind: "capability_resolution".into(),
-                            fields: BTreeMap::from([
-                                ("command".into(), serde_json::Value::String(name.clone())),
-                                (
-                                    "resolution".into(),
-                                    serde_json::Value::String(
-                                        capability_resolution_name(&resolution).into(),
-                                    ),
-                                ),
-                            ]),
-                        },
-                    )
-                    .await?;
-
-                    let grant = match resolution {
-                        CapabilityResolution::Granted(grant) => grant,
-                        CapabilityResolution::KnownUnavailable(_) => {
-                            let error = FlintError::new(
-                                ErrorCode::CapabilityRequired,
-                                format!("{name} requires a capability grant"),
-                            )
-                            .construct("command")
-                            .with_steer(Steer::new("request_capability").detail("command", &name));
-                            return Ok(failed_result_with_evidence(
-                                id,
-                                ExecutionOutcome::Denied,
-                                error,
-                                &request.limits,
-                                evidence,
-                            ).into());
-                        }
-                        CapabilityResolution::Denied { reason } => {
-                            let error = FlintError::new(ErrorCode::PolicyDenied, reason)
-                                .construct("command");
-                            return Ok(failed_result_with_evidence(
-                                id,
-                                ExecutionOutcome::Denied,
-                                error,
-                                &request.limits,
-                                evidence,
-                            ).into());
-                        }
-                        CapabilityResolution::Unknown => {
-                            return Ok(failed_result_with_evidence(
-                                id,
-                                ExecutionOutcome::Denied,
-                                unknown_capability_error(&name),
-                                &request.limits,
-                                evidence,
-                            ).into());
-                        }
-                    };
+                    let grant = external_grant.expect("external capability preflight");
 
                     let decision = services
                         .policy
@@ -1173,6 +1262,8 @@ async fn execute_request(
                                     &pipeline_cwd,
                                     &request,
                                     &services,
+                                    &events,
+                                    &mut evidence,
                                     &mut cancel,
                                     &cancel_reason,
                                     budget,
@@ -1186,14 +1277,7 @@ async fn execute_request(
                                         return Ok(failed_result_with_evidence(id, outcome, error, &request.limits, evidence).into());
                                     }
                                 };
-                                            record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
-                                    execution_id: id.clone(), sequence: 0, kind: "capability_resolution".into(),
-                                    fields: BTreeMap::from([("command".into(), serde_json::Value::String(plan.command.clone())), ("resolution".into(), serde_json::Value::String("granted".into()))]),
-                                }).await?;
-                                            record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
-                                    execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
-                                    fields: BTreeMap::from([("command".into(), serde_json::Value::String(plan.command.clone())), ("decision".into(), serde_json::Value::String("allow".into()))]),
-                                }).await?;
+
                                 combined.stdout.extend(result.stdout);
                                 combined.stderr.extend(result.stderr);
                                 combined.code = result.code;
@@ -1233,7 +1317,14 @@ async fn execute_request(
                         sequence: 0,
                         kind: "command_finished".into(),
                         fields: BTreeMap::from([
-                            ("command".into(), serde_json::Value::String(name)),
+                            (
+                                "command".into(),
+                                serde_json::Value::String(if name.is_empty() {
+                                    "assignment".into()
+                                } else {
+                                    name
+                                }),
+                            ),
                             (
                                 "kind".into(),
                                 serde_json::Value::String(command_kind.into()),
@@ -1629,7 +1720,7 @@ fn unsupported_command_error(command: &str) -> Option<FlintError> {
             )
             .construct("command")
             .with_steer(
-                Steer::new("use_builtin")
+                Steer::new("unsupported_construct")
                     .command(builtin)
                     .detail("command", command),
             ),
@@ -1656,7 +1747,7 @@ fn unsupported_command_error(command: &str) -> Option<FlintError> {
             )
             .construct("command")
             .with_steer(
-                Steer::new("use_builtin")
+                Steer::new("unsupported_construct")
                     .command(builtin)
                     .detail("command", command),
             ),
@@ -1689,7 +1780,7 @@ fn unsupported_command_error(command: &str) -> Option<FlintError> {
         FlintError::new(ErrorCode::UnsupportedConstruct, message)
             .construct("command")
             .with_steer(
-                Steer::new("rewrite_command")
+                Steer::new("unsupported_construct")
                     .detail("command", command)
                     .detail(
                         "supportedAlternative",
@@ -1697,6 +1788,216 @@ fn unsupported_command_error(command: &str) -> Option<FlintError> {
                     ),
             ),
     )
+}
+
+/// A recognized compatibility form whose supported destination is a real,
+/// already-implemented path in THIS runtime. Data, not match arms, so a rename
+/// can never silently orphan a steer and the matrix test can assert the whole
+/// surface.
+struct AliasSteer {
+    commands: &'static [&'static str],
+    /// The sanctioned alternative, spelled exactly as it is taught. When
+    /// `runnable`, it is also a real command head here.
+    use_instead: &'static str,
+    example: &'static str,
+    runnable: bool,
+}
+
+/// C15: the Flint-owned alias/redirect family.
+///
+/// A row is legitimate only when its destination is a path this runtime can
+/// actually take:
+///
+/// 1. The destination must be a real supported path on BOTH sides. `fetch`
+///    qualifies: it is a foundation builtin here and a builtin in Code Dweller.
+///    So does "the command directly", because this runtime is already the shell.
+///
+/// Package-manager and interpreter-ecosystem rows live in
+/// [`PREFERENCE_STEERS`] instead, because `bun` and `python` are ordinary
+/// external capabilities on both sides rather than Flint-owned paths, so the
+/// claim they support is only a preference. They are classified as preferences
+/// — never removed, and never described as unreachable.
+const ALIAS_STEERS: &[AliasSteer] = &[
+    AliasSteer {
+        commands: &["curl", "wget", "httpie", "http"],
+        use_instead: "fetch",
+        example: "fetch http://127.0.0.1:8000/page.html",
+        runnable: true,
+    },
+    AliasSteer {
+        commands: &["sh", "bash", "zsh", "dash"],
+        use_instead: "the command directly",
+        example: "printf '%s\\n' hello | grep hello",
+        runnable: false,
+    },
+    AliasSteer {
+        commands: &["cmd", "cmd.exe"],
+        use_instead: "POSIX syntax directly",
+        example: "ls -a | grep pattern",
+        runnable: false,
+    },
+];
+
+/// C15: preference steers — "no trusted reason to choose this noncanonical tool,
+/// so use the canonical one."
+///
+/// These make a deliberately WEAKER claim than [`ALIAS_STEERS`] and are therefore
+/// bypassable by trusted preference evidence, and are only emitted when their
+/// destination is provably reachable.
+///
+/// The package-manager family is a genuine external-capability family on both
+/// sides, so a preference is the honest classification — NOT a removal, and NOT
+/// a claim that the tool is unavailable. A prior C15 revision deleted these rows
+/// on the premise that `bun` and `python` were unreachable for lacking a builtin
+/// or static registry entry; production contradicts that (`INITIAL_CAPABILITIES`
+/// seeds them and the host resolves real executables), so they are restored here
+/// as preferences.
+///
+/// The destination gate is what keeps this honest from BOTH directions: a
+/// preference toward a tool the host cannot reach would replace one dead end
+/// with another, so the steer is withheld and the original tool is classified on
+/// its own evidence instead.
+const PREFERENCE_STEERS: &[AliasSteer] = &[
+    AliasSteer {
+        commands: &["npx", "bunx"],
+        use_instead: "bun x",
+        example: "bun x <package> [args]",
+        runnable: false,
+    },
+    AliasSteer {
+        commands: &["npm", "pnpm", "yarn"],
+        use_instead: "bun",
+        example: "bun install",
+        runnable: false,
+    },
+    AliasSteer {
+        commands: &["pip", "pip3"],
+        use_instead: "python -m pip",
+        example: "python -m pip install <package>",
+        runnable: false,
+    },
+];
+
+/// C15: is a preference row's destination something the agent could actually
+/// reach if it followed the advice?
+///
+/// A preference steer naming an unreachable tool is itself a dead end, so it may
+/// only be emitted when the destination is actionable: a Flint builtin, an
+/// already-granted command, or a `KnownUnavailable` command for which the host
+/// has real acquisition evidence. Standalone has no built-in PATH scanner or
+/// static registry; the resolver owns this evidence.
+///
+/// The probe is SIDE-EFFECT FREE: it calls `probe`, never `resolve`, so it
+/// never records a capability request and never fabricates the grant the agent
+/// would have to earn by running the destination.
+fn preference_destination_is_actionable(
+    head: &str,
+    capabilities: &dyn CapabilityResolver,
+) -> bool {
+    crate::builtins::FOUNDATION_BUILTINS.contains(&head)
+        || matches!(
+            capabilities.probe(head),
+            CapabilityProbe::Granted | CapabilityProbe::KnownUnavailable
+        )
+}
+
+/// C15: the refusal a Flint-owned alias/redirect produces.
+///
+/// This is a *classification*, not a coverage gap, so it is decided before any
+/// capability or policy acquisition. It carries the `builtin_alias` steer kind
+/// Code Dweller uses, so the same compatibility intent is named identically on
+/// both sides; only the representation of the destination differs (Code Dweller
+/// has a `use_instead` field, this runtime has `details["use"]`).
+///
+/// A granted command still runs: the caller consults this only once the
+/// resolver has not returned a grant, so an explicit capability grant keeps its
+/// authority over the redirect.
+fn alias_redirect_error(command: &str) -> Option<FlintError> {
+    let row = ALIAS_STEERS
+        .iter()
+        .find(|row| row.commands.iter().any(|name| name.eq_ignore_ascii_case(command)))?;
+    Some(compatibility_steer_error(command, row, "builtin_alias"))
+}
+
+/// C15: the preference-aware steer, or `None` when trusted evidence says this
+/// tool is the one that belongs here, or when the advertised destination is not
+/// actionable.
+///
+/// Bypassing restores ordinary capability classification — granted, then
+/// known-unavailable, then an honest unknown — so a user or project that
+/// genuinely needs `npm` is never blocked by a preference. Equally, a preference
+/// is never emitted toward a tool the host cannot prove it can run, because that
+/// would replace one dead end with another.
+fn preference_redirect_error(
+    command: &str,
+    preferences: &crate::preference::PreferenceContext,
+    cwd: &Path,
+    capabilities: &dyn CapabilityResolver,
+) -> Option<FlintError> {
+    // User deny-always is a stronger authority than preference. Standalone's
+    // denial lives behind the resolver abstraction, so use the side-effect-free
+    // probe to let the normal capability path return the real denial/reason.
+    if matches!(capabilities.probe(command), CapabilityProbe::Denied) {
+        return None;
+    }
+    if preferences.bypasses_preference(command) {
+        return None;
+    }
+    // Trusted project evidence for this tool, read from the command's EFFECTIVE
+    // cwd and bounded by the authoritative workspace root.
+    if let Some(tool) = preferences.project_tool(cwd) {
+        if tool == crate::preference::PackageTool::from_command(command)? {
+            return None;
+        }
+    }
+    let row = PREFERENCE_STEERS
+        .iter()
+        .find(|row| row.commands.iter().any(|name| name.eq_ignore_ascii_case(command)))?;
+    let head = row.use_instead.split_whitespace().next().unwrap_or(row.use_instead);
+    if !preference_destination_is_actionable(head, capabilities) {
+        return None;
+    }
+    let mut steer = Steer::new("preference")
+        .detail("command", command)
+        .detail("use", row.use_instead)
+        .detail("example", row.example);
+    if row.runnable {
+        steer = steer.command(row.use_instead);
+    }
+    Some(
+        FlintError::new(
+            ErrorCode::PreferenceRedirect,
+            format!(
+                "Flint prefers {} over {command} in this context",
+                row.use_instead
+            ),
+        )
+        .construct("command")
+        .with_steer(steer),
+    )
+}
+
+fn compatibility_steer_error(
+    command: &str,
+    row: &AliasSteer,
+    kind: &str,
+) -> FlintError {
+    let mut steer = Steer::new(kind)
+        .detail("command", command)
+        .detail("use", row.use_instead)
+        .detail("example", row.example);
+    if row.runnable {
+        steer = steer.command(row.use_instead);
+    }
+    FlintError::new(
+        ErrorCode::UnsupportedConstruct,
+        format!(
+            "{command} is a recognized Flint compatibility form; use {} instead",
+            row.use_instead
+        ),
+    )
+    .construct("command")
+    .with_steer(steer)
 }
 
 fn unknown_capability_error(command: &str) -> FlintError {
@@ -2367,6 +2668,8 @@ async fn run_xargs_capability(
     cwd: &std::path::Path,
     request: &ExecutionRequest,
     services: &RuntimeServices,
+    events: &broadcast::Sender<RuntimeEvent>,
+    evidence: &mut Vec<EvidenceEvent>,
     cancel: &mut oneshot::Receiver<()>,
     cancel_reason: &AtomicU8,
     budget: &ExecutionBudget,
@@ -2382,9 +2685,41 @@ async fn run_xargs_capability(
         })
         .await
         .map_err(host_error)?;
+    record_evidence(
+        services,
+        events,
+        evidence,
+        &budget.evidence,
+        EvidenceEvent {
+            execution_id: execution_id.to_string(),
+            sequence: 0,
+            kind: "capability_resolution".into(),
+            fields: BTreeMap::from([
+                ("command".into(), serde_json::Value::String(command.to_string())),
+                (
+                    "resolution".into(),
+                    serde_json::Value::String(capability_resolution_name(&resolution).into()),
+                ),
+            ]),
+        },
+    )
+    .await?;
     let grant = match resolution {
         CapabilityResolution::Granted(grant) => grant,
         CapabilityResolution::KnownUnavailable(_) => {
+            // Same ordering as the top-level dispatcher. A compatibility form
+            // outranks the acquisition path; a preference is decided before the
+            // grant, because a grant is not project intent.
+            if let Some(error) = preference_redirect_error(
+                command,
+                &services.preference,
+                cwd,
+                &*services.capabilities,
+            )
+            .or_else(|| alias_redirect_error(command))
+            {
+                return Err(error);
+            }
             return Err(FlintError::new(
                 ErrorCode::CapabilityRequired,
                 format!("{command} requires a capability grant"),
@@ -2396,10 +2731,20 @@ async fn run_xargs_capability(
             return Err(FlintError::new(ErrorCode::PolicyDenied, reason).construct("command"))
         }
         CapabilityResolution::Unknown => {
+            if let Some(error) = preference_redirect_error(
+                command,
+                &services.preference,
+                cwd,
+                &*services.capabilities,
+            )
+            .or_else(|| alias_redirect_error(command))
+            {
+                return Err(error);
+            }
             return Err(unknown_capability_error(command))
         }
     };
-    match services
+    let decision = services
         .policy
         .evaluate(AuthorizationRequest::ExternalProcess {
             execution_id: execution_id.to_string(),
@@ -2408,8 +2753,27 @@ async fn run_xargs_capability(
             cwd: cwd.to_path_buf(),
         })
         .await
-        .map_err(host_error)?
-    {
+        .map_err(host_error)?;
+    record_evidence(
+        services,
+        events,
+        evidence,
+        &budget.evidence,
+        EvidenceEvent {
+            execution_id: execution_id.to_string(),
+            sequence: 0,
+            kind: "authorization_decision".into(),
+            fields: BTreeMap::from([
+                ("command".into(), serde_json::Value::String(command.to_string())),
+                (
+                    "decision".into(),
+                    serde_json::Value::String(policy_decision_name(&decision).into()),
+                ),
+            ]),
+        },
+    )
+    .await?;
+    match decision {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { code, reason, steer } => {
             let mut error = FlintError::new(code, reason).construct("command");
