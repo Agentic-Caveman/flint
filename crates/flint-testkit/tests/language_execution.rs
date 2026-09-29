@@ -109,7 +109,6 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
         "cp --bad",
         "mv --bad",
         "touch --bad",
-        "find --bad",
         "xargs --bad echo",
         "test --bad",
         "sha256sum --bad",
@@ -132,4 +131,20 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
             "{script}"
         );
     }
+
+    // D-21: `find` is the exception to the unlisted-option sweep. The
+    // reference refuses its unknown predicates with `unsupported_construct`
+    // and the owned-surface diagnostic, not the generic option typing.
+    let result = host
+        .runtime()
+        .execute(request("find --bad", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Failed, "find --bad");
+    let error = result.runtime_error.unwrap();
+    assert_eq!(error.code, ErrorCode::UnsupportedConstruct, "find --bad");
+    assert!(
+        error.message.contains("find does not support --bad"),
+        "{error:?}"
+    );
 }

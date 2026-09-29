@@ -3759,8 +3759,9 @@ Supported options are intentionally narrow:
   reported in order while later operands continue; status is `0` for a match,
   `1` for no match, and `2` when any operand could not be searched.
 - `find`: roots plus `-name`, `-iname`, `-path`, `-ipath`, `-type f|d`,
-  `-maxdepth N`, `-mtime`, `-mmin`, `-size`, parenthesized groups, `!`/`-not`,
-  implicit or explicit `-a`/`-and`, `-o`/`-or`, `-print`, and `-prune`.
+  `-maxdepth N`, `-mtime`, `-mmin`, `-newermt`, `-size`, parenthesized groups,
+  `!`/`-not`, implicit or explicit `-a`/`-and`, `-o`/`-or`, `-print`, and
+  `-prune`.
 - `xargs`: `-0`, `-n N`; it dispatches only through the same builtin/capability registry.
 - `test`: unary `-e -f -d -s`, string `= !=`, integer `-eq -ne -lt -le -gt -ge`.
 - `sha256sum`: files or stdin.
@@ -3771,7 +3772,11 @@ Supported options are intentionally narrow:
 - `fetch`: `fetch [-o PATH] URL`; only `http` and `https`.
 
 For builtins other than `echo`, `:`, `true`, and `false`, every unlisted option
-returns `unsupported_option`. The `:`, `true`, and `false` builtins ignore all
+returns `unsupported_option`. The exception is `find`, whose unlisted
+predicates and unsupported type/unit spellings follow the reference contract:
+`unsupported_construct` naming the owned surface, while a missing flag operand
+and invalid numeric values stay `execution_failed`. The `:`, `true`, and
+`false` builtins ignore all
 arguments, including dash-prefixed arguments, and return statuses `0`, `0`, and
 `1`, respectively. Builtins never invoke external programs. Pipelines use
 bounded Tokio channels.
@@ -3782,7 +3787,11 @@ Redirections apply left-to-right.
 multi-file contract does not add `-o`, `-l`, `-L`, `-c`, `-h`, or `-H`; those remain
 honest refusals. `find` does not follow directory symlinks; `-exec`, `-execdir`,
 `-delete`, and `-ok` are policy-denied, while `-printf` is an explicit unsupported
-construct. `xargs` performs no invocation for empty input and
+construct. `find -newermt` accepts `YYYY-MM-DD`, `YYYY-MM-DD HH:MM`, and
+`YYYY-MM-DD HH:MM:SS` (non-padded digit fields included) in the host's local
+timezone — resolved through the OS timezone rules, refusing skipped DST
+readings — and selects strictly newer entries, so a file stamped at the exact
+threshold instant is not selected. `xargs` performs no invocation for empty input and
 splits non-`-0` input on ASCII whitespace with Flint quote parsing disabled. Recursive
 file operations never follow symlinks and apply lexical ordering before effects.
 

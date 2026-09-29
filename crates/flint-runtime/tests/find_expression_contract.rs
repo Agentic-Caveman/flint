@@ -5,6 +5,8 @@
 //! Flint-sorted and listings are asserted exactly.
 
 use flint_runtime::{ExecutionRequest, ExecutionLimits, ExecutionOutcome, LocalHost, LocalHostOptions};
+use flint_core::{ErrorCode, IoFailure};
+use flint_runtime::find::{parse_find, FindExpr, FindPredicate};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -166,24 +168,25 @@ async fn explicit_and_spellings_join_like_juxtaposition() {
 
 #[tokio::test]
 async fn parenthesized_groups_override_precedence() {
-    // Quoted parens — the spelling the embedded certificates were earned
-    // with. The backslash-escaped spelling `\( … \)` is a separate lexer
-    // parity item (flint-core's escape-consumed set does not yet include
-    // parentheses); see docs/parity-map.md.
-    let (workspace, state, host) = seeded_tree().await;
-    let result = host
-        .runtime()
-        .execute(request(
-            "find . '(' -name '*.rs' -o -name '*.toml' ')' -type f | sort",
-            workspace.path(),
-            state.path(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(
-        String::from_utf8(result.stdout.retained).unwrap(),
-        "./sub/c.rs\n./vend/z.rs\n./x.rs\n./y.toml\n"
-    );
+    // Both paren spellings reach the expression parser: the quoted form the
+    // embedded certificates were earned with, and the backslash-escaped form
+    // that C03 pinned as ordinary argv characters.
+    for script in [
+        "find . '(' -name '*.rs' -o -name '*.toml' ')' -type f | sort",
+        "find . \\( -name '*.rs' -o -name '*.toml' \\) -type f | sort",
+    ] {
+        let (workspace, state, host) = seeded_tree().await;
+        let result = host
+            .runtime()
+            .execute(request(script, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(result.stdout.retained).unwrap(),
+            "./sub/c.rs\n./vend/z.rs\n./x.rs\n./y.toml\n",
+            "{script}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -347,4 +350,284 @@ async fn multiple_start_points_compose_under_one_expression() {
         String::from_utf8(result.stdout.retained).unwrap(),
         "a/f.json\nb\n"
     );
+}
+
+// --- C39: `-newermt` (B-18) and expression/error spellings (D-21) -----------
+
+/// The exact instant `-newermt WALL` resolves to, extracted from the same
+/// parse the executor will run. Fixtures stamp files RELATIVE to this
+/// instant, mirroring the reference certificate's methodology: `touch -t`
+/// there and the parser here both speak the host's local rules, so the
+/// comparison stays local-to-local and no absolute UTC offset is trusted.
+fn newermt_threshold(wall: &str) -> SystemTime {
+    match parse_find(&[".".to_string(), "-newermt".to_string(), wall.to_string()])
+        .unwrap()
+        .expr
+    {
+        FindExpr::Predicate(FindPredicate::NewerMt(instant)) => instant,
+        other => panic!("expected a -newermt threshold, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn newermt_boundary_is_strict_and_the_listing_stays_ordered() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let threshold = newermt_threshold("2026-08-04 12:00:00");
+    for (name, modified) in [
+        ("a_before.txt", threshold - Duration::from_secs(1)),
+        ("b_exact.txt", threshold),
+        ("c_after.txt", threshold + Duration::from_secs(1)),
+    ] {
+        let path = workspace.path().join(name);
+        std::fs::write(&path, b"x").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+    let (host, _state_guard) = host_for(workspace.path()).await;
+
+    // STRICTLY newer: the exact threshold second is not selected. No `sort`
+    // in the pipeline -- traversal order is part of the pinned contract.
+    let result = host
+        .runtime()
+        .execute(request(
+            "find . -maxdepth 1 -newermt '2026-08-04 12:00:00'",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(result.stdout.retained).unwrap(),
+        ".\n./c_after.txt\n"
+    );
+
+    // Date-only means local midnight of that day: every file stamped that
+    // afternoon is strictly newer than midnight.
+    let result = host
+        .runtime()
+        .execute(request(
+            "find . -maxdepth 1 -type f -newermt 2026-08-04",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(result.stdout.retained).unwrap(),
+        "./a_before.txt\n./b_exact.txt\n./c_after.txt\n"
+    );
+}
+
+#[tokio::test]
+async fn newermt_composes_with_negation_groups_and_windows() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let threshold = newermt_threshold("2026-08-04 12:00:00");
+    for (name, modified) in [
+        ("old.txt", threshold - Duration::from_secs(60)),
+        ("new.txt", threshold + Duration::from_secs(60)),
+    ] {
+        let path = workspace.path().join(name);
+        std::fs::write(&path, b"x").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+    let (host, _state_guard) = host_for(workspace.path()).await;
+
+    // Negation flips the window.
+    let result = host
+        .runtime()
+        .execute(request(
+            "find . -maxdepth 1 -name '*.txt' ! -newermt '2026-08-04 12:00:00'",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(result.stdout.retained).unwrap(), "./old.txt\n");
+
+    // A group alternation composes with the time test.
+    let result = host
+        .runtime()
+        .execute(request(
+            "find . -maxdepth 1 '(' -name 'o*' -o -name 'n*' ')' -newermt '2026-08-04 12:00:00'",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(result.stdout.retained).unwrap(), "./new.txt\n");
+
+    // Two -newermt spellings bound one window (the observed census shape).
+    let result = host
+        .runtime()
+        .execute(request(
+            "find . -maxdepth 1 -name '*.txt' -newermt '2026-08-04 00:00' ! -newermt '2026-08-04 13:00'",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(result.stdout.retained).unwrap(),
+        "./new.txt\n./old.txt\n"
+    );
+}
+
+#[tokio::test]
+async fn newermt_refuses_before_traversal_with_no_partial_listing() {
+    let (workspace, state, host) = seeded_tree().await;
+    let result = host
+        .runtime()
+        .execute(request(
+            "find . -newermt garbage -name '*.rs'",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    let error = result.runtime_error.as_ref().expect("parse refusal");
+    assert_eq!(error.code, ErrorCode::ExecutionFailed);
+    assert!(error.message.contains("cannot interpret 'garbage'"), "{error:?}");
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    // The whole argv is one parse: nothing was traversed, nothing printed.
+    assert!(result.stdout.retained.is_empty(), "{result:?}");
+}
+
+#[tokio::test]
+async fn find_error_spellings_carry_the_reference_classes() {
+    let (workspace, state, host) = seeded_tree().await;
+    for (script, expected_code, expected_fragment) in [
+        ("find . -name", ErrorCode::ExecutionFailed, "missing argument to '-name'"),
+        ("find . -mtime x", ErrorCode::ExecutionFailed, "invalid -mtime value x"),
+        ("find . -mmin x", ErrorCode::ExecutionFailed, "invalid -mmin value x"),
+        ("find . -size x", ErrorCode::ExecutionFailed, "invalid -size value x"),
+        ("find . -type q", ErrorCode::UnsupportedConstruct, "find -type supports f and d only, got q"),
+        ("find . -size 10Z", ErrorCode::UnsupportedConstruct, "find -size unit Z is not supported"),
+        ("find . -lname x", ErrorCode::UnsupportedConstruct, "find does not support -lname"),
+        ("find . -name a b", ErrorCode::UnsupportedConstruct, "paths must precede expression: 'b'"),
+        ("find . -name a ')'", ErrorCode::UnsupportedConstruct, "unexpected argument ')' after the expression"),
+        ("find .", ErrorCode::UnsupportedConstruct, "expected an expression"),
+    ] {
+        let result = host
+            .runtime()
+            .execute(request(script, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        let error = result.runtime_error.as_ref().unwrap_or_else(|| panic!("{script} produced no error"));
+        assert_eq!(error.code, expected_code, "{script}");
+        assert!(error.message.contains(expected_fragment), "{script} -> {error:?}");
+        assert_eq!(result.outcome, ExecutionOutcome::Failed, "{script}");
+    }
+    // The unknown-predicate diagnostic names the full owned surface,
+    // including the -newermt this batch added.
+    let result = host
+        .runtime()
+        .execute(request("find . -lname x", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    let message = result.runtime_error.as_ref().unwrap().message.clone();
+    assert!(message.contains("-newermt"), "{message}");
+    assert!(message.contains("(pipe into xargs instead of -exec)"), "{message}");
+}
+
+#[tokio::test]
+async fn find_policy_and_formatting_refusals_carry_the_reference_steers() {
+    let (workspace, state, host) = seeded_tree().await;
+    let exec = host
+        .runtime()
+        .execute(request("find . -name '*.rs' -exec wc -c {} ;", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    let error = exec.runtime_error.as_ref().expect("policy refusal");
+    assert_eq!(error.code, ErrorCode::PolicyDenied);
+    assert!(error.message.contains("only enumerates"), "{error:?}");
+    assert!(!error.message.contains("pipe into"), "the guidance lives in the steer, not the message: {error:?}");
+    // A builtin policy refusal surfaces as a Failed execution, not a command
+    // status.
+    assert_eq!(exec.outcome, ExecutionOutcome::Failed);
+    let steer = error.steer.as_ref().expect("policy steer");
+    assert_eq!(steer.kind, "policy");
+    assert_eq!(steer.details.get("use").map(String::as_str), Some("a pipe into xargs"));
+    assert!(steer.details.get("example").is_some_and(|example| example.contains("xargs")));
+
+    let printf = host
+        .runtime()
+        .execute(request("find . -printf '%s\\n'", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    let error = printf.runtime_error.as_ref().expect("formatting refusal");
+    assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
+    assert!(error.message.contains("deferred"), "{error:?}");
+    let steer = error.steer.as_ref().expect("formatting steer");
+    assert_eq!(steer.kind, "formatting");
+    assert!(steer.details.get("use").is_some_and(|use_instead| use_instead.contains("ls -l")));
+}
+
+#[tokio::test]
+async fn missing_start_path_is_an_operational_failure_not_a_parse_invention() {
+    let (workspace, state, host) = seeded_tree().await;
+    let result = host
+        .runtime()
+        .execute(request(
+            "find does-not-exist -name '*.rs'",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    let error = result.runtime_error.as_ref().expect("operational failure");
+    assert_eq!(error.code, ErrorCode::ExecutionFailed);
+    assert_eq!(error.io_failure, Some(IoFailure::NotFound));
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+}
+
+/// The C12-inherited traversal posture find must keep: a junction child that
+/// resolves outside the workspace fails the walk closed, and no outside name
+/// is ever emitted. This is a deliberate divergence from the reference's
+/// "report the entry unfollowed and continue" listing — confinement wins,
+/// and reopening it belongs to the recursive-traversal batch, not to find
+/// expression work.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_outside_junction_child_fails_the_find_walk_closed() {
+    use std::process::Command;
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), b"outside").unwrap();
+    std::fs::write(workspace.path().join("kept.txt"), b"kept").unwrap();
+    // Build with per-component joins: a mixed-separator single join breaks mklink.
+    let junction = workspace.path().join("Escape");
+    let junction_arg = junction.to_string_lossy().into_owned();
+    let outside_arg = outside.path().to_string_lossy().into_owned();
+    let output = Command::new("cmd")
+        .args(["/c", "mklink", "/J", &junction_arg, &outside_arg])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "could not create test junction: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let (host, _state_guard) = host_for(workspace.path()).await;
+    let result = host
+        .runtime()
+        .execute(request(
+            "find . -name '*.txt'",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    let rendered = String::from_utf8_lossy(&result.stdout.retained).to_string();
+    assert!(
+        !rendered.contains("secret") && !rendered.contains("outside"),
+        "outside bytes leaked into the listing: {rendered:?}"
+    );
+    let error = result.runtime_error.as_ref().expect("fail-closed refusal");
+    assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
 }

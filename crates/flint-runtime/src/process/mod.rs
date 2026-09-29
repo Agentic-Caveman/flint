@@ -300,3 +300,6 @@ fn process_join_error(error: tokio::task::JoinError) -> flint_core::FlintError {
 pub mod unix;
 #[cfg(windows)]
 pub mod windows;
+
+/// Raw OS local-time queries (`find -newermt`'s threshold resolution).
+pub mod clock;
