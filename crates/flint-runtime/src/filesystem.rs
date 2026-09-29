@@ -1,4 +1,5 @@
 use flint_core::{ErrorCode, FlintError, IoFailure, Steer};
+use crate::archive::ArchiveEntry;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -282,26 +283,96 @@ impl FileSystem {
         Ok(entries.iter().map(|(path, _)| destination.join(path)).collect())
     }
 
-    pub fn commit_entries(&self, cwd: &Path, destination: &Path, entries: &[(PathBuf, Vec<u8>)]) -> Result<Vec<PathBuf>, FlintError> {
-        let base = self.resolve_for_create(cwd, destination)?;
-        let created_base = !base.exists();
-        if created_base { fs::create_dir_all(&base).map_err(io_error)?; }
-        let base = self.resolve_existing(cwd, &base)?;
-        let mut targets = Vec::new();
-        for (relative, bytes) in entries {
-            if relative.is_absolute() || relative.components().any(|part| !matches!(part, Component::Normal(_))) { return Err(denied(relative)); }
-            let target = base.join(relative);
-            self.ensure_within(&target)?;
-            targets.push((target, bytes));
+    pub(crate) fn commit_entries(&self, cwd: &Path, destination: &Path, entries: &[ArchiveEntry]) -> Result<Vec<PathBuf>, FlintError> {
+        let base = self.lexical(cwd, destination);
+        self.ensure_within(&base)?;
+        self.preflight_archive_entries(&base, entries)?;
+        let mut changed = Vec::new();
+        for entry in entries {
+            let target = base.join(entry.path());
+            let result = match entry {
+                ArchiveEntry::Directory(_) => self.create_confined_directories(&base, &target, &mut changed),
+                ArchiveEntry::File(_, bytes) => self
+                    .create_confined_directories(&base, target.parent().expect("archive file has a parent"), &mut changed)
+                    .and_then(|_| self.atomic_replace_confined(&base, &target, bytes))
+                    .map(|_| changed.push(target)),
+            };
+            if let Err(error) = result {
+                if changed.is_empty() { return Err(error); }
+                return Err(FlintError::new(
+                    ErrorCode::ExecutionFailed,
+                    format!("archive extraction partially published {} path(s) before failure: {error}", changed.len()),
+                ).construct("archive_partial_publication").cleanup(false).partial_mutations(changed));
+            }
         }
-        let originals = targets.iter().map(|(target, _)| if target.exists() { fs::read(target).map(Some).map_err(io_error) } else { Ok(None) }).collect::<Result<Vec<_>, _>>()?;
-        for (index, (target, bytes)) in targets.iter().enumerate() {
-            if let Some(parent) = target.parent() { if let Err(error) = fs::create_dir_all(parent) { rollback(&targets[..index], &originals[..index]); return Err(io_error(error)); } }
-            if let Err(error) = self.atomic_replace(target, bytes) { rollback(&targets[..index], &originals[..index]); return Err(error); }
-        }
-        let mut changed = targets.into_iter().map(|(target, _)| target).collect::<Vec<_>>();
-        if created_base && changed.is_empty() { changed.push(base); }
         Ok(changed)
+    }
+
+    fn preflight_archive_entries(&self, base: &Path, entries: &[ArchiveEntry]) -> Result<(), FlintError> {
+        self.validate_archive_chain(base, true)?;
+        for entry in entries {
+            let target = base.join(entry.path());
+            self.ensure_within(&target)?;
+            self.validate_archive_chain(target.parent().unwrap_or(base), true)?;
+            match fs::symlink_metadata(&target) {
+                Ok(metadata) if is_reparse_point(&metadata) => return Err(denied(&target)),
+                Ok(metadata) if entry.is_directory() && !metadata.is_dir() => return Err(archive_conflict(&target)),
+                Ok(metadata) if !entry.is_directory() && !metadata.is_file() => return Err(archive_conflict(&target)),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error_for_path(&target, error)),
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_archive_chain(&self, target: &Path, require_directories: bool) -> Result<(), FlintError> {
+        self.ensure_within(target)?;
+        let relative = target.strip_prefix(&self.root).map_err(|_| denied(target))?;
+        let mut current = self.root.clone();
+        for component in relative.components() {
+            current.push(component.as_os_str());
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) if is_reparse_point(&metadata) => return Err(denied(&current)),
+                Ok(metadata) if require_directories && !metadata.is_dir() => return Err(archive_conflict(&current)),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(io_error_for_path(&current, error)),
+            }
+        }
+        Ok(())
+    }
+
+    fn create_confined_directories(&self, base: &Path, target: &Path, changed: &mut Vec<PathBuf>) -> Result<(), FlintError> {
+        self.ensure_within(target)?;
+        let relative = target.strip_prefix(&self.root).map_err(|_| denied(target))?;
+        let mut current = self.root.clone();
+        for component in relative.components() {
+            current.push(component.as_os_str());
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) if is_reparse_point(&metadata) => return Err(denied(&current)),
+                Ok(metadata) if !metadata.is_dir() => return Err(archive_conflict(&current)),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&current).map_err(io_error)?;
+                    let metadata = fs::symlink_metadata(&current).map_err(io_error)?;
+                    if is_reparse_point(&metadata) || !metadata.is_dir() { return Err(denied(&current)); }
+                    if current.starts_with(base) { changed.push(current.clone()); }
+                }
+                Err(error) => return Err(io_error_for_path(&current, error)),
+            }
+        }
+        Ok(())
+    }
+
+    fn atomic_replace_confined(&self, base: &Path, target: &Path, bytes: &[u8]) -> Result<(), FlintError> {
+        let parent = target.parent().ok_or_else(|| denied(target))?;
+        self.validate_archive_chain(parent, true)?;
+        if !parent.starts_with(base) && parent != base { return Err(denied(parent)); }
+        if let Ok(metadata) = fs::symlink_metadata(target) {
+            if is_reparse_point(&metadata) || !metadata.is_file() { return Err(denied(target)); }
+        }
+        self.atomic_replace(target, bytes)
     }
 
     pub fn glob(&self, cwd: &Path, pattern: &str) -> Result<Vec<String>, FlintError> {
@@ -423,12 +494,6 @@ impl FileSystem {
     }
 }
 
-fn rollback(targets: &[(PathBuf, &Vec<u8>)], originals: &[Option<Vec<u8>>]) {
-    for ((target, _), original) in targets.iter().zip(originals).rev() {
-        match original { Some(bytes) => { let _ = fs::write(target, bytes); }, None => { let _ = fs::remove_file(target); } }
-    }
-}
-
 pub fn is_null(path: &Path) -> bool {
     path == Path::new("/dev/null") || path.to_string_lossy().eq_ignore_ascii_case("NUL")
 }
@@ -480,6 +545,11 @@ fn denied(path: &Path) -> FlintError {
     FlintError::new(ErrorCode::PolicyDenied, format!("path escapes workspace: {}", path.display()))
         .construct("path")
         .with_steer(Steer::new("use_workspace_path"))
+}
+
+fn archive_conflict(path: &Path) -> FlintError {
+    FlintError::new(ErrorCode::ExecutionFailed, format!("archive entry conflicts with existing filesystem object: {}", path.display()))
+        .construct("archive_entry")
 }
 
 fn io_error(error: std::io::Error) -> FlintError {

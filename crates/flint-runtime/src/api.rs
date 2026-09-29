@@ -57,8 +57,8 @@ impl Default for ExecutionLimits {
             stderr_retained_bytes: 1024 * 1024,
             combined_observed_bytes: 64 * 1024 * 1024,
             network_response_bytes: 16 * 1024 * 1024,
-            archive_entries: 10_000,
-            archive_expanded_bytes: 512 * 1024 * 1024,
+            archive_entries: u64::MAX,
+            archive_expanded_bytes: u64::MAX,
             process_count: 32,
         }
     }

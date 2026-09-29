@@ -2,14 +2,14 @@ use flint_core::ErrorCode;
 use flint_runtime::{ExecutionLimits, ExecutionOutcome, LocalHost, LocalHostOptions, OutputDescriptor};
 
 #[test]
-fn foundation_defaults_are_bounded() {
+fn foundation_defaults_leave_archive_budgets_to_the_caller() {
     let limits = ExecutionLimits::default();
     assert_eq!(limits.stdout_retained_bytes, 1024 * 1024);
     assert_eq!(limits.stderr_retained_bytes, 1024 * 1024);
     assert_eq!(limits.combined_observed_bytes, 64 * 1024 * 1024);
     assert_eq!(limits.network_response_bytes, 16 * 1024 * 1024);
-    assert_eq!(limits.archive_entries, 10_000);
-    assert_eq!(limits.archive_expanded_bytes, 512 * 1024 * 1024);
+    assert_eq!(limits.archive_entries, u64::MAX);
+    assert_eq!(limits.archive_expanded_bytes, u64::MAX);
     assert_eq!(limits.process_count, 32);
 }
 

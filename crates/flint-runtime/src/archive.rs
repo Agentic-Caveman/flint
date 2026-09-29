@@ -1,6 +1,7 @@
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use flint_core::{ErrorCode, FlintError};
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -25,34 +26,90 @@ pub(crate) fn create_tar(mut files: Vec<(PathBuf, Vec<u8>)>, gzip: bool) -> Resu
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default()); encoder.write_all(&tar).map_err(archive_error)?; encoder.finish().map_err(archive_error)
 }
 
-pub fn extract_zip(bytes: &[u8], entry_limit: u64, byte_limit: u64) -> Result<Vec<(PathBuf, Vec<u8>)>, FlintError> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(archive_error)?;
-    if archive.len() as u64 > entry_limit { return Err(limit_error("archive entry limit exceeded")); }
-    let mut entries = Vec::new(); let mut total = 0u64;
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(archive_error)?;
-        if entry.is_dir() { continue; }
-        if entry.unix_mode().map(|mode| mode & 0o170000 == 0o120000).unwrap_or(false) { return Err(unsafe_entry(entry.name())); }
-        let path = safe_path(entry.name())?; total = total.checked_add(entry.size()).ok_or_else(|| limit_error("archive size overflow"))?;
-        if total > byte_limit { return Err(limit_error("archive expansion limit exceeded")); }
-        let mut content = Vec::new(); entry.read_to_end(&mut content).map_err(archive_error)?; entries.push((path, content));
-    }
-    Ok(entries)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ArchiveEntry {
+    Directory(PathBuf),
+    File(PathBuf, Vec<u8>),
 }
 
-pub fn extract_tar(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64) -> Result<Vec<(PathBuf, Vec<u8>)>, FlintError> {
-    let reader: Box<dyn Read> = if gzip { Box::new(flate2::read::GzDecoder::new(bytes)) } else { Box::new(Cursor::new(bytes)) };
-    let mut archive = tar::Archive::new(reader); let mut entries = Vec::new(); let mut count = 0u64; let mut total = 0u64;
-    for entry in archive.entries().map_err(archive_error)? {
-        let mut entry = entry.map_err(archive_error)?; count += 1; if count > entry_limit { return Err(limit_error("archive entry limit exceeded")); }
-        let kind = entry.header().entry_type();
-        if kind.is_dir() { continue; }
-        if !kind.is_file() { return Err(unsafe_entry("link or special TAR entry")); }
-        let path = safe_path(&entry.path().map_err(archive_error)?.to_string_lossy())?;
-        total = total.checked_add(entry.size()).ok_or_else(|| limit_error("archive size overflow"))?; if total > byte_limit { return Err(limit_error("archive expansion limit exceeded")); }
-        let mut content = Vec::new(); entry.read_to_end(&mut content).map_err(archive_error)?; entries.push((path, content));
+impl ArchiveEntry {
+    pub(crate) fn path(&self) -> &Path {
+        match self { Self::Directory(path) | Self::File(path, _) => path }
     }
-    Ok(entries)
+
+    pub(crate) fn is_directory(&self) -> bool { matches!(self, Self::Directory(_)) }
+}
+
+#[derive(Debug)]
+enum PlannedEntry {
+    Directory,
+    File(Vec<u8>),
+}
+
+pub(crate) fn extract_zip(bytes: &[u8], entry_limit: u64, byte_limit: u64) -> Result<Vec<ArchiveEntry>, FlintError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(archive_error)?;
+    if archive.len() as u64 > entry_limit { return Err(limit_error("archive entry limit exceeded")); }
+    let mut entries = BTreeMap::new(); let mut total = 0u64;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(archive_error)?;
+        let path = safe_path(entry.name())?;
+        let kind = entry.unix_mode().map(|mode| mode & 0o170000).unwrap_or(0);
+        if entry.is_dir() || kind == 0o040000 {
+            insert_entry(&mut entries, path, PlannedEntry::Directory)?;
+            continue;
+        }
+        if !matches!(kind, 0 | 0o100000) { return Err(unsafe_entry(entry.name())); }
+        total = total.checked_add(entry.size()).ok_or_else(|| limit_error("archive size overflow"))?;
+        if total > byte_limit { return Err(limit_error("archive expansion limit exceeded")); }
+        let mut content = Vec::new(); entry.read_to_end(&mut content).map_err(archive_error)?;
+        insert_entry(&mut entries, path, PlannedEntry::File(content))?;
+    }
+    finish_plan(entries)
+}
+
+pub(crate) fn extract_tar(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64) -> Result<Vec<ArchiveEntry>, FlintError> {
+    let reader: Box<dyn Read> = if gzip { Box::new(flate2::read::GzDecoder::new(bytes)) } else { Box::new(Cursor::new(bytes)) };
+    let mut archive = tar::Archive::new(reader); let mut entries = BTreeMap::new(); let mut count = 0u64; let mut total = 0u64;
+    for entry in archive.entries().map_err(archive_error)? {
+        let mut entry = entry.map_err(archive_error)?; count = count.checked_add(1).ok_or_else(|| limit_error("archive entry count overflow"))?; if count > entry_limit { return Err(limit_error("archive entry limit exceeded")); }
+        let kind = entry.header().entry_type();
+        let path = safe_path(&entry.path().map_err(archive_error)?.to_string_lossy())?;
+        if kind.is_dir() { insert_entry(&mut entries, path, PlannedEntry::Directory)?; continue; }
+        if !kind.is_file() { return Err(unsafe_entry("link or special TAR entry")); }
+        total = total.checked_add(entry.size()).ok_or_else(|| limit_error("archive size overflow"))?; if total > byte_limit { return Err(limit_error("archive expansion limit exceeded")); }
+        let mut content = Vec::new(); entry.read_to_end(&mut content).map_err(archive_error)?;
+        insert_entry(&mut entries, path, PlannedEntry::File(content))?;
+    }
+    finish_plan(entries)
+}
+
+fn insert_entry(entries: &mut BTreeMap<PathBuf, PlannedEntry>, path: PathBuf, entry: PlannedEntry) -> Result<(), FlintError> {
+    if let Some(existing) = entries.get(&path) {
+        if !matches!((existing, &entry), (PlannedEntry::File(_), PlannedEntry::File(_)) | (PlannedEntry::Directory, PlannedEntry::Directory)) {
+            return Err(unsafe_entry(&format!("file/directory conflict at {}", path.display())));
+        }
+    }
+    entries.insert(path, entry);
+    Ok(())
+}
+
+fn finish_plan(entries: BTreeMap<PathBuf, PlannedEntry>) -> Result<Vec<ArchiveEntry>, FlintError> {
+    for (path, entry) in &entries {
+        let mut parent = path.parent();
+        while let Some(candidate) = parent.filter(|value| !value.as_os_str().is_empty()) {
+            if matches!(entries.get(candidate), Some(PlannedEntry::File(_))) {
+                return Err(unsafe_entry(&format!("file parent conflict at {}", candidate.display())));
+            }
+            parent = candidate.parent();
+        }
+        if matches!(entry, PlannedEntry::File(_)) && entries.iter().any(|(other, _)| other != path && other.starts_with(path)) {
+            return Err(unsafe_entry(&format!("file/directory conflict at {}", path.display())));
+        }
+    }
+    Ok(entries.into_iter().map(|(path, entry)| match entry {
+        PlannedEntry::Directory => ArchiveEntry::Directory(path),
+        PlannedEntry::File(bytes) => ArchiveEntry::File(path, bytes),
+    }).collect())
 }
 
 fn sort_files(files: &mut [(PathBuf, Vec<u8>)]) {
@@ -60,7 +117,9 @@ fn sort_files(files: &mut [(PathBuf, Vec<u8>)]) {
 }
 
 fn safe_path(raw: &str) -> Result<PathBuf, FlintError> {
-    let path = PathBuf::from(raw.replace('\\', "/"));
+    let normalized = raw.replace('\\', "/");
+    let path = PathBuf::from(&normalized);
+    if normalized.split('/').any(|component| matches!(component, "." | "..")) { return Err(unsafe_entry(raw)); }
     if path.is_absolute() || path.components().any(|part| !matches!(part, Component::Normal(_))) || raw.contains(':') { return Err(unsafe_entry(raw)); }
     if path
         .components()
@@ -91,3 +150,78 @@ fn path_text(path: &Path) -> Result<String, FlintError> { path.to_str().map(|val
 pub(crate) fn unsafe_entry(path: &str) -> FlintError { FlintError::new(ErrorCode::IoDenied, format!("unsafe archive entry: {path}")).construct("archive_entry") }
 fn limit_error(message: &str) -> FlintError { FlintError::new(ErrorCode::ArchiveLimitExceeded, message) }
 fn archive_error(error: impl std::fmt::Display) -> FlintError { FlintError::new(ErrorCode::IoDenied, error.to_string()).construct("archive") }
+
+#[cfg(test)]
+mod c48_tests {
+    use super::*;
+
+    fn tar_with(entries: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, kind, bytes) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, name, *bytes).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn c48_tar_keeps_empty_directories_in_the_extraction_plan() {
+        let bytes = tar_with(&[("empty/", tar::EntryType::Directory, b"")]);
+        let plan = extract_tar(&bytes, false, u64::MAX, u64::MAX).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].path(), Path::new("empty"));
+        assert!(plan[0].is_directory());
+    }
+
+    #[test]
+    fn c48_preflight_rejects_file_parent_conflicts() {
+        let bytes = tar_with(&[
+            ("foo", tar::EntryType::Regular, b"file"),
+            ("foo/bar.txt", tar::EntryType::Regular, b"child"),
+        ]);
+        assert!(extract_tar(&bytes, false, u64::MAX, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn c48_zip_rejects_unix_symlink_metadata() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer.add_symlink("link", "target", zip::write::SimpleFileOptions::default()).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        assert!(extract_zip(&bytes, u64::MAX, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn c48_duplicate_regular_file_uses_the_later_entry() {
+        let bytes = tar_with(&[
+            ("same.txt", tar::EntryType::Regular, b"first"),
+            ("same.txt", tar::EntryType::Regular, b"second"),
+        ]);
+        let plan = extract_tar(&bytes, false, u64::MAX, u64::MAX).unwrap();
+        assert_eq!(plan, vec![ArchiveEntry::File(PathBuf::from("same.txt"), b"second".to_vec())]);
+    }
+
+    #[test]
+    fn c48_tar_rejects_links_and_special_types() {
+        for kind in [
+            tar::EntryType::Symlink,
+            tar::EntryType::Link,
+            tar::EntryType::Char,
+            tar::EntryType::Block,
+            tar::EntryType::Fifo,
+        ] {
+            let bytes = tar_with(&[("special", kind, b"")]);
+            assert!(extract_tar(&bytes, false, u64::MAX, u64::MAX).is_err(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn c48_paths_reject_absolute_unc_mixed_and_dot_components() {
+        for path in ["/absolute", "C:/drive", "//server/share", "..\\escape", "a/./b"] {
+            assert!(safe_path(path).is_err(), "{path}");
+        }
+    }
+}

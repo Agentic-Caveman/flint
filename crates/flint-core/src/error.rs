@@ -3,6 +3,7 @@ use crate::steer::Steer;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -67,6 +68,8 @@ pub struct FlintError {
     pub construct: Option<String>,
     pub steer: Option<Steer>,
     pub cleanup_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial_mutations: Vec<PathBuf>,
 }
 
 impl FlintError {
@@ -79,6 +82,7 @@ impl FlintError {
             construct: None,
             steer: None,
             cleanup_complete: None,
+            partial_mutations: Vec::new(),
         }
     }
     pub fn at(mut self, span: Span) -> Self {
@@ -99,6 +103,10 @@ impl FlintError {
     }
     pub fn cleanup(mut self, complete: bool) -> Self {
         self.cleanup_complete = Some(complete);
+        self
+    }
+    pub fn partial_mutations(mut self, paths: Vec<PathBuf>) -> Self {
+        self.partial_mutations = paths;
         self
     }
     pub fn details(&self) -> BTreeMap<String, String> {
