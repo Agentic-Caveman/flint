@@ -434,9 +434,8 @@ async fn execute_request(
 ) -> Result<InternalExecutionOutcome, FlintError> {
     let ast = parse(&request.script)?;
     let filesystem = crate::filesystem::FileSystem::new(&request.cwd)?;
-    // The shell's variable state. Seeded from the request environment and
-    // mutated by assignment words for the rest of the script, exactly as
-    // embedded's state.env persists across commands and pipelines.
+    // Parent variables seed each pipeline. Only a one-command pipeline
+    // commits its command-local mutations; multi-stage members stay isolated.
     let mut variables = request.environment.clone();
     let mut cwd = request.cwd.clone();
     let mut stdout = Vec::new();
@@ -472,6 +471,7 @@ async fn execute_request(
             let pipeline_cwd = cwd.clone();
             let mut pipeline_code = 0;
             for command in &pipeline.commands {
+                let mut command_variables = variables.clone();
                 // One status per COMMAND, shared by every word it expands: a
                 // substitution in word one is visible to `$?` in word two
                 let mut expansion_status = ExpansionStatus {
@@ -482,7 +482,7 @@ async fn execute_request(
                 let mut words: Vec<String> = Vec::new();
                 for word in &command.words {
                     let mut nested_state = NestedShellState {
-                        variables: variables.clone(),
+                        variables: command_variables.clone(),
                         cwd: pipeline_cwd.clone(),
                         status: last_code,
                     };
@@ -546,15 +546,15 @@ async fn execute_request(
                         .collect();
                     // Word expansion sees the PRE-assignment environment at
                     // the start of this word, while braced `:=` mutations
-                    // update the shared shell state at their scan position.
+                    // update this command's state clone at their scan position.
                     // The home value is copied so the mutable variable map
                     // can be held by the expansion context without aliasing.
-                    let home = variables
+                    let home = command_variables
                         .get("HOME")
-                        .or_else(|| variables.get("USERPROFILE"))
+                        .or_else(|| command_variables.get("USERPROFILE"))
                         .cloned();
                     let mut context = ExpansionContext {
-                        variables: &mut variables,
+                        variables: &mut command_variables,
                         home: home.as_deref(),
                     };
                     let expanded = expand_word(
@@ -616,17 +616,14 @@ async fn execute_request(
                         }
                     }
                 }
-                // Assignment prefixes (embedded contract): the words were
-                // expanded with the pre-assignment environment; leading
-                // `NAME=value` words are now stripped and applied
-                // PERSISTENTLY — embedded's model has no temporary
-                // command-prefix scope (`X=1 cmd` and a bare `X=1` both
-                // mutate the shell env, "exactly as export does"). The
-                // command actually authorized is the post-assignment argv.
+                // Assignment prefixes apply to this command's state clone.
+                // A one-command pipeline commits it below; a multi-stage
+                // pipeline discards it with the rest of that member's state.
+                // The command actually authorized is the post-assignment argv.
                 while words.first().is_some_and(|word| is_assignment(word)) {
                     let assignment = words.remove(0);
                     let (key, value) = assignment.split_once('=').unwrap();
-                    variables.insert(key.to_string(), value.to_string());
+                    command_variables.insert(key.to_string(), value.to_string());
                 }
                 let name = words.first().cloned().unwrap_or_default();
                 let args = words.into_iter().skip(1).collect::<Vec<_>>();
@@ -1349,6 +1346,7 @@ async fn execute_request(
                 stderr.extend(result.stderr);
                 pipeline_code = result.code;
                 if pipeline.commands.len() == 1 {
+                    variables = command_variables;
                     cwd = result.cwd;
                 }
             }
