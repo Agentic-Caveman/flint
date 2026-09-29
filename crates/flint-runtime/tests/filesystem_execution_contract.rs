@@ -702,3 +702,221 @@ fn glob_rejects_outside_junction_candidates_and_missing_tails() {
         .expect_err("an escaping reparse candidate must be denied before it is rendered");
     assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
 }
+
+#[tokio::test]
+async fn c29_mutations_honor_double_dash_for_dash_prefixed_paths() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    for (command, path, is_directory) in [
+        ("mkdir -- -c29-dir", "-c29-dir", true),
+        ("touch -- -c29-file", "-c29-file", false),
+    ] {
+        let result = host
+            .runtime()
+            .execute(request(command, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{command}: {result:?}");
+        assert_eq!(workspace.path().join(path).is_dir(), is_directory, "{command}");
+        assert_eq!(workspace.path().join(path).is_file(), !is_directory, "{command}");
+    }
+
+    let result = host
+        .runtime()
+        .execute(request("rm -- -c29-file", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert!(!workspace.path().join("-c29-file").exists());
+}
+
+#[tokio::test]
+async fn c29_touch_timestamp_is_not_a_write_target() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "touch -t 202608040000 stamped.txt",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert!(workspace.path().join("stamped.txt").is_file());
+    assert!(!workspace.path().join("202608040000").exists());
+    assert!(
+        std::fs::metadata(workspace.path().join("stamped.txt"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            < std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 60 * 60),
+        "touch -t must set the requested timestamp, not the current time"
+    );
+}
+
+#[tokio::test]
+async fn c29_touch_timestamp_failure_and_missing_parent_keep_runtime_errors() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    for (command, target, io_failure) in [
+        ("touch -t invalid bad-stamp.txt", "bad-stamp.txt", None),
+        (
+            "touch missing-parent/file.txt",
+            "missing-parent/file.txt",
+            Some(flint_core::IoFailure::NotFound),
+        ),
+    ] {
+        let result = host
+            .runtime()
+            .execute(request(command, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Failed, "{command}: {result:?}");
+        assert_eq!(result.shell_exit_code, None);
+        assert_eq!(
+            result.runtime_error.as_ref().map(|error| &error.code),
+            Some(&ErrorCode::ExecutionFailed)
+        );
+        assert_eq!(
+            result.runtime_error.as_ref().and_then(|error| error.io_failure),
+            io_failure
+        );
+        assert!(!workspace.path().join(target).exists());
+    }
+}
+
+#[tokio::test]
+async fn c29_mutation_matrix_preserves_owned_operand_behavior() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+    macro_rules! run {
+        ($command:expr) => {
+            host.runtime()
+                .execute(request($command, workspace.path(), state.path()))
+                .await
+                .unwrap()
+        };
+    }
+
+    let result = run!("mkdir one two");
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert!(workspace.path().join("one").is_dir());
+    assert!(workspace.path().join("two").is_dir());
+    assert_eq!(run!("mkdir one").outcome, ExecutionOutcome::Failed);
+    assert_eq!(run!("mkdir no-parent/child").outcome, ExecutionOutcome::Failed);
+    assert!(!workspace.path().join("no-parent").exists());
+    assert_eq!(run!("mkdir -p nested/path").outcome, ExecutionOutcome::Completed);
+    assert_eq!(run!("mkdir -p nested/path").outcome, ExecutionOutcome::Completed);
+    assert_eq!(run!("mkdir --parents long/parents").outcome, ExecutionOutcome::Completed);
+
+    assert_eq!(run!("touch first.txt second.txt").outcome, ExecutionOutcome::Completed);
+    std::fs::write(workspace.path().join("existing.txt"), b"preserve").unwrap();
+    assert_eq!(run!("touch existing.txt").outcome, ExecutionOutcome::Completed);
+    assert_eq!(std::fs::read(workspace.path().join("existing.txt")).unwrap(), b"preserve");
+
+    assert_eq!(run!("rm first.txt second.txt").outcome, ExecutionOutcome::Completed);
+    assert!(!workspace.path().join("first.txt").exists());
+    assert!(!workspace.path().join("second.txt").exists());
+    assert_eq!(run!("rm -f absent.txt").outcome, ExecutionOutcome::Completed);
+    assert_eq!(run!("rm --force absent-long.txt").outcome, ExecutionOutcome::Completed);
+    assert_eq!(run!("mkdir directory; touch directory/child").outcome, ExecutionOutcome::Completed);
+    assert_eq!(run!("rm directory").outcome, ExecutionOutcome::Failed);
+    assert!(workspace.path().join("directory/child").is_file());
+    assert_eq!(run!("rm -r directory").outcome, ExecutionOutcome::Completed);
+    assert!(!workspace.path().join("directory").exists());
+    assert_eq!(run!("mkdir -p recursive/child; touch recursive/child/file").outcome, ExecutionOutcome::Completed);
+    assert_eq!(run!("rm -rf recursive").outcome, ExecutionOutcome::Completed);
+    assert!(!workspace.path().join("recursive").exists());
+
+    for (index, flags) in ["-R", "--recursive", "-fr", "-Rf", "-fR", "--force --recursive"]
+        .into_iter()
+        .enumerate()
+    {
+        let tree = format!("owned-tree-{index}");
+        std::fs::create_dir_all(workspace.path().join(&tree)).unwrap();
+        std::fs::write(workspace.path().join(&tree).join("child"), b"remove").unwrap();
+        assert_eq!(
+            run!(&format!("rm {flags} {tree}")).outcome,
+            ExecutionOutcome::Completed,
+            "rm {flags}"
+        );
+        assert!(!workspace.path().join(tree).exists());
+    }
+
+    std::fs::write(workspace.path().join("refused-rm"), b"keep").unwrap();
+
+    for (command, target) in [
+        ("mkdir --bad refused-dir", "refused-dir"),
+        ("rm --bad refused-rm", "refused-rm"),
+        ("touch --bad refused-file", "refused-file"),
+    ] {
+        let result = run!(command);
+        assert_eq!(result.outcome, ExecutionOutcome::Failed, "{command}: {result:?}");
+        assert_eq!(
+            result.runtime_error.as_ref().map(|error| &error.code),
+            Some(&ErrorCode::UnsupportedOption)
+        );
+        if target == "refused-rm" {
+            assert!(workspace.path().join(target).is_file());
+        } else {
+            assert!(!workspace.path().join(target).exists());
+        }
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn c29_nonrecursive_rm_removes_junction_entry_only() {
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("outside.txt"), b"safe").unwrap();
+    let link = workspace.path().join("link");
+    let link_arg = link.to_string_lossy().into_owned();
+    let target_arg = outside.path().to_string_lossy().into_owned();
+    let output = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J", &link_arg, &target_arg])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let filesystem = flint_runtime::filesystem::FileSystem::new(workspace.path()).unwrap();
+    let result = filesystem.remove(workspace.path(), Path::new("link"), false, false);
+    assert!(result.is_ok(), "removing junction entry failed: {result:?}");
+    assert!(outside.path().exists());
+    assert!(outside.path().join("outside.txt").exists());
+}

@@ -35,6 +35,7 @@ impl PolicyEngine for DenyBasenamePolicy {
             &request,
             AuthorizationRequest::FileRead { path, .. }
                 | AuthorizationRequest::FileWrite { path, .. }
+                | AuthorizationRequest::FileDelete { path, .. }
                 if path.file_name().and_then(|name| name.to_str()) == Some(self.denied.as_str())
         );
         self.requests.lock().unwrap().push(request);
@@ -439,4 +440,166 @@ async fn archive_creation_refuses_windows_junction_descendants() {
             "no archive may be written from a tree containing an unapproved junction: {command}"
         );
     }
+}
+
+#[tokio::test]
+async fn c29_recursive_rm_authorizes_descendants_without_following_links() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let tree = std::fs::canonicalize(workspace.path()).unwrap().join("tree");
+    std::fs::create_dir_all(tree.join("nested")).unwrap();
+    std::fs::write(tree.join("root.txt"), b"root").unwrap();
+    std::fs::write(tree.join("nested/child.txt"), b"child").unwrap();
+    std::fs::write(state.path().join("outside.txt"), b"outside").unwrap();
+    let outside_link = tree.join("outside-link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(state.path(), &outside_link).unwrap();
+    #[cfg(windows)]
+    {
+        let link_arg = outside_link.to_string_lossy().into_owned();
+        let target_arg = state.path().to_string_lossy().into_owned();
+        let output = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", &link_arg, &target_arg])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "could not create test junction: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let result = runtime("not-denied", requests.clone())
+        .execute(request("rm -rf tree", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result.outcome,
+        ExecutionOutcome::Completed,
+        "{result:?}; root={}, nested={}, child={}, junction={}, root-file={}",
+        tree.exists(),
+        tree.join("nested").exists(),
+        tree.join("nested/child.txt").exists(),
+        outside_link.exists(),
+        tree.join("root.txt").exists()
+    );
+    assert!(!tree.exists());
+    assert_eq!(std::fs::read(state.path().join("outside.txt")).unwrap(), b"outside");
+
+    let delete_paths = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| match request {
+            AuthorizationRequest::FileDelete { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let expected = [
+        tree.clone(),
+        tree.join("root.txt"),
+        tree.join("nested"),
+        tree.join("nested/child.txt"),
+    ];
+    for path in expected {
+        assert!(
+            delete_paths.contains(&path),
+            "missing delete authorization for {path:?}: {delete_paths:?}"
+        );
+    }
+    assert!(!delete_paths.contains(&state.path().join("outside.txt")));
+    assert!(delete_paths.contains(&outside_link));
+}
+
+#[tokio::test]
+async fn c29_rm_force_does_not_suppress_policy_denial() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("locked.txt"), b"keep").unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+
+    let result = runtime("locked.txt", requests.clone())
+        .execute(request("rm -f locked.txt", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Denied);
+    assert_eq!(result.shell_exit_code, None);
+    assert_eq!(
+        result.runtime_error.as_ref().map(|error| &error.code),
+        Some(&ErrorCode::PolicyDenied)
+    );
+    assert!(workspace.path().join("locked.txt").exists());
+    assert!(requests.lock().unwrap().iter().any(|request| matches!(
+        request,
+        AuthorizationRequest::FileDelete { path, .. }
+            if path.file_name().and_then(|name| name.to_str()) == Some("locked.txt")
+    )));
+}
+
+#[tokio::test]
+async fn c29_touch_timestamp_authorizes_only_its_file_operand() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+
+    let result = runtime("not-denied", requests.clone())
+        .execute(
+            request(
+                "touch -t 202608040000 stamped.txt",
+                workspace.path(),
+                state.path(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    let writes = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| match request {
+            AuthorizationRequest::FileWrite { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        writes,
+        vec![std::fs::canonicalize(workspace.path()).unwrap().join("stamped.txt")]
+    );
+}
+
+#[tokio::test]
+async fn c29_recursive_rm_denial_on_a_descendant_prevents_all_mutation() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join("tree/nested")).unwrap();
+    std::fs::write(workspace.path().join("tree/nested/child.txt"), b"keep").unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+
+    let result = runtime("child.txt", requests.clone())
+        .execute(request("rm -rf tree", workspace.path(), state.path()))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Denied);
+    assert_eq!(result.shell_exit_code, None);
+    assert_eq!(
+        result.runtime_error.as_ref().map(|error| &error.code),
+        Some(&ErrorCode::PolicyDenied)
+    );
+    assert!(workspace.path().join("tree/nested/child.txt").is_file());
+    let paths = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| match request {
+            AuthorizationRequest::FileDelete { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(paths.iter().any(|path| path.ends_with("tree/nested/child.txt")));
 }

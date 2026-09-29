@@ -133,10 +133,53 @@ impl FileSystem {
         Ok(target)
     }
 
-    pub fn touch(&self, cwd: &Path, path: &Path) -> Result<PathBuf, FlintError> {
+    pub fn touch(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        stamp: Option<std::time::SystemTime>,
+    ) -> Result<PathBuf, FlintError> {
         let target = self.resolve_for_create(cwd, path)?;
-        OpenOptions::new().create(true).append(true).open(&target).map_err(io_error)?;
+        let file = OpenOptions::new().create(true).append(true).open(&target).map_err(io_error)?;
+        if let Some(stamp) = stamp {
+            file.set_times(fs::FileTimes::new().set_modified(stamp).set_accessed(stamp))
+                .map_err(io_error)?;
+        }
         Ok(target)
+    }
+
+    pub fn recursive_delete_targets(&self, cwd: &Path, path: &Path) -> Result<Vec<PathBuf>, FlintError> {
+        let target = match self.resolve_entry(cwd, path) {
+            Ok(target) => target,
+            Err(error) if error.io_failure == Some(IoFailure::NotFound) => {
+                return Ok(vec![absolute(cwd, path)]);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut targets = vec![target.clone()];
+        if target != self.root {
+            let metadata = fs::symlink_metadata(&target).map_err(io_error)?;
+            if metadata.is_dir() && !is_reparse_point(&metadata) {
+                self.collect_recursive_delete_targets(cwd, &target, &mut targets)?;
+            }
+        }
+        Ok(targets)
+    }
+
+    fn collect_recursive_delete_targets(
+        &self,
+        cwd: &Path,
+        directory: &Path,
+        targets: &mut Vec<PathBuf>,
+    ) -> Result<(), FlintError> {
+        for child in self.read_dir(cwd, directory)? {
+            targets.push(child.clone());
+            let metadata = fs::symlink_metadata(&child).map_err(io_error)?;
+            if metadata.is_dir() && !is_reparse_point(&metadata) {
+                self.collect_recursive_delete_targets(cwd, &child, targets)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn write(&self, cwd: &Path, path: &Path, bytes: &[u8], append: bool) -> Result<PathBuf, FlintError> {
@@ -162,9 +205,28 @@ impl FileSystem {
         };
         if target == self.root { return Err(denied(&target)); }
         let metadata = fs::symlink_metadata(&target).map_err(io_error)?;
-        if metadata.is_dir() {
-            if recursive { fs::remove_dir_all(&target) } else { fs::remove_dir(&target) }
-        } else { fs::remove_file(&target) }.map_err(io_error)?;
+        if recursive && metadata.is_dir() && !is_reparse_point(&metadata) {
+            let targets = self.recursive_delete_targets(cwd, &target)?;
+            let mut first_io_error = None;
+            for child in targets.iter().rev() {
+                match self.remove(cwd, child, false, force) {
+                    Ok(_) => {}
+                    Err(error) if error.io_failure.is_some() => {
+                        first_io_error.get_or_insert(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(error) = first_io_error {
+                return Err(error);
+            }
+            return Ok(target);
+        }
+        if is_directory_entry(&metadata) {
+            fs::remove_dir(&target).map_err(io_error)?;
+        } else {
+            fs::remove_file(&target).map_err(io_error)?;
+        }
         Ok(target)
     }
 
@@ -462,6 +524,21 @@ pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     #[cfg(not(windows))]
     {
         is_symlink
+    }
+}
+
+fn is_directory_entry(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.is_dir()
+            || metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY
+                != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.is_dir()
     }
 }
 

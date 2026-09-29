@@ -142,6 +142,9 @@ fn redirect_at(source: &str, start: usize) -> Result<Option<Token>, FlintError> 
     while i < b.len() && b[i].is_ascii_digit() {
         i += 1;
     }
+    if i >= b.len() || !matches!(b[i], b'<' | b'>') {
+        return Ok(None);
+    }
     let fd = if i > fd_start {
         Some(
             source[fd_start..i]
@@ -151,9 +154,6 @@ fn redirect_at(source: &str, start: usize) -> Result<Option<Token>, FlintError> 
     } else {
         None
     };
-    if i >= b.len() || !matches!(b[i], b'<' | b'>') {
-        return Ok(None);
-    }
     let op = match b[i] {
         b'<' if i + 1 < b.len() && b[i + 1] == b'&' => {
             i += 2;

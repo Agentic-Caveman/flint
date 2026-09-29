@@ -1041,6 +1041,20 @@ async fn execute_request(
                             effects.writes.push(path.clone());
                         }
                     }
+                    if let Err(error) = prepare_recursive_remove_effects(
+                        &mut effects,
+                        &pipeline_cwd,
+                        &filesystem,
+                    ) {
+                        return Ok(failed_result_with_evidence(
+                            id,
+                            ExecutionOutcome::Failed,
+                            error,
+                            &request.limits,
+                            evidence,
+                        )
+                        .into());
+                    }
                     for authorization in builtin_authorizations(&id, &name, &effects, &pipeline_cwd, &filesystem)? {
                         let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
                             record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
@@ -1194,6 +1208,20 @@ async fn execute_request(
                                     Ok(effects) => effects,
                                     Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence).into()),
                                 };
+                                if let Err(error) = prepare_recursive_remove_effects(
+                                    &mut invocation_effects,
+                                    &pipeline_cwd,
+                                    &filesystem,
+                                ) {
+                                    return Ok(failed_result_with_evidence(
+                                        id,
+                                        ExecutionOutcome::Failed,
+                                        error,
+                                        &request.limits,
+                                        evidence,
+                                    )
+                                    .into());
+                                }
                                 for authorization in builtin_authorizations(&id, &plan.command, &invocation_effects, &pipeline_cwd, &filesystem)? {
                                     let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
                                                     record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
@@ -2167,6 +2195,36 @@ fn parse_archive_plan(name: &str, args: &[String]) -> Result<Option<ArchivePlan>
         }
         _ => Ok(None),
     }
+}
+
+fn prepare_recursive_remove_effects(
+    effects: &mut BuiltinEffects,
+    cwd: &Path,
+    filesystem: &crate::filesystem::FileSystem,
+) -> Result<(), FlintError> {
+    let Some((recursive, paths)) = effects
+        .rm_plan
+        .as_ref()
+        .map(|plan| (plan.recursive, plan.paths.clone()))
+    else {
+        return Ok(());
+    };
+    if !recursive {
+        return Ok(());
+    }
+    let targets = paths
+        .iter()
+        .map(|path| filesystem.recursive_delete_targets(cwd, std::path::Path::new(path)))
+        .collect::<Result<Vec<_>, _>>()?;
+    effects.deletes = targets
+        .iter()
+        .flatten()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    if let Some(plan) = effects.rm_plan.as_mut() {
+        plan.recursive_targets = targets;
+    }
+    Ok(())
 }
 
 fn builtin_authorizations(

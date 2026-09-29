@@ -277,3 +277,39 @@ async fn c09_directory_symlink_missing_child_is_suppressed_by_rm_f() {
     }
 }
 
+#[tokio::test]
+async fn c29_rm_continues_after_an_operationally_failed_operand() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("later.txt"), b"keep until rm").unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "rm missing.txt later.txt",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(result.shell_exit_code, None);
+    assert_eq!(
+        result.runtime_error.as_ref().map(|error| &error.code),
+        Some(&ErrorCode::ExecutionFailed)
+    );
+    assert_eq!(
+        result.runtime_error.as_ref().and_then(|error| error.io_failure),
+        Some(flint_core::IoFailure::NotFound)
+    );
+    assert!(!workspace.path().join("later.txt").exists());
+}
+

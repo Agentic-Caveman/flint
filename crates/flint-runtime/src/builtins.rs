@@ -162,6 +162,7 @@ pub(crate) struct BuiltinEffects {
     pub(crate) grep_plan: Option<GrepPlan>,
     pub(crate) ls_plan: Option<LsPlan>,
     pub(crate) mkdir_plan: Option<MkdirPlan>,
+    pub(crate) touch_plan: Option<TouchPlan>,
     pub(crate) rm_plan: Option<RmPlan>,
     pub(crate) cp_plan: Option<CpPlan>,
     pub(crate) mv_plan: Option<MvPlan>,
@@ -244,6 +245,13 @@ pub(crate) struct MkdirPlan {
 pub(crate) struct RmPlan {
     pub(crate) force: bool,
     pub(crate) recursive: bool,
+    pub(crate) paths: Vec<String>,
+    pub(crate) recursive_targets: Vec<Vec<PathBuf>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TouchPlan {
+    pub(crate) timestamp: Option<String>,
     pub(crate) paths: Vec<String>,
 }
 
@@ -405,7 +413,8 @@ pub(crate) fn interpret_builtin_effects(
         }
         "touch" => {
             let plan = parse_touch_plan(args)?;
-            effects.writes = plan.clone();
+            effects.writes = plan.paths.clone();
+            effects.touch_plan = Some(plan);
         }
         "rm" => {
             let plan = parse_rm_plan(args)?;
@@ -620,10 +629,13 @@ fn parse_sha256_plan(args: &[String]) -> Result<Sha256Plan, FlintError> {
 fn parse_mkdir_plan(args: &[String]) -> Result<MkdirPlan, FlintError> {
     let mut parents = false;
     let mut paths = Vec::new();
+    let mut options = true;
     for arg in args {
-        if arg == "-p" {
+        if options && arg == "--" {
+            options = false;
+        } else if options && matches!(arg.as_str(), "-p" | "--parents") {
             parents = true;
-        } else if arg.starts_with('-') {
+        } else if options && arg.starts_with('-') && arg != "-" {
             return Err(unsupported_option(arg));
         } else {
             paths.push(arg.clone());
@@ -632,34 +644,113 @@ fn parse_mkdir_plan(args: &[String]) -> Result<MkdirPlan, FlintError> {
     Ok(MkdirPlan { parents, paths })
 }
 
-fn parse_touch_plan(args: &[String]) -> Result<Vec<String>, FlintError> {
-    if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
-        return Err(unsupported_option(option));
+fn parse_touch_plan(args: &[String]) -> Result<TouchPlan, FlintError> {
+    let mut timestamp = None;
+    let mut paths = Vec::new();
+    let mut options = true;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if options && arg == "--" {
+            options = false;
+            index += 1;
+        } else if options && arg == "-t" {
+            let Some(value) = args.get(index + 1) else {
+                return Err(FlintError::new(
+                    ErrorCode::ExecutionFailed,
+                    "touch: option requires an argument -- 't'",
+                ));
+            };
+            timestamp.get_or_insert_with(|| value.clone());
+            index += 2;
+        } else if options && arg.starts_with('-') && arg != "-" {
+            return Err(unsupported_option(arg));
+        } else {
+            paths.push(arg.clone());
+            index += 1;
+        }
     }
-    Ok(args.to_vec())
+    Ok(TouchPlan { timestamp, paths })
 }
 
 fn parse_rm_plan(args: &[String]) -> Result<RmPlan, FlintError> {
     let mut force = false;
     let mut recursive = false;
     let mut paths = Vec::new();
+    let mut options = true;
     for arg in args {
-        match arg.as_str() {
-            "-f" => force = true,
-            "-r" => recursive = true,
-            "-rf" | "-fr" => {
-                force = true;
-                recursive = true;
+        if options && arg == "--" {
+            options = false;
+        } else if options && matches!(arg.as_str(), "--force") {
+            force = true;
+        } else if options && matches!(arg.as_str(), "--recursive") {
+            recursive = true;
+        } else if options && arg.starts_with('-') && arg != "-" {
+            let flags = arg.strip_prefix('-').unwrap();
+            if flags.is_empty() || !flags.chars().all(|flag| matches!(flag, 'f' | 'r' | 'R')) {
+                return Err(unsupported_option(arg));
             }
-            value if value.starts_with('-') => return Err(unsupported_option(value)),
-            value => paths.push(value.to_string()),
+            force |= flags.contains('f');
+            recursive |= flags.contains('r') || flags.contains('R');
+        } else {
+            paths.push(arg.clone());
         }
     }
     Ok(RmPlan {
         force,
         recursive,
         paths,
+        recursive_targets: Vec::new(),
     })
+}
+
+fn parse_touch_stamp(raw: &str) -> Result<std::time::SystemTime, FlintError> {
+    use chrono::{Local, TimeZone};
+    let (digits, seconds) = match raw.split_once('.') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (raw, None),
+    };
+    if !digits.chars().all(|ch| ch.is_ascii_digit())
+        || !matches!(digits.len(), 8 | 10 | 12)
+        || seconds.is_some_and(|value| value.len() != 2 || !value.chars().all(|ch| ch.is_ascii_digit()))
+    {
+        return Err(FlintError::new(
+            ErrorCode::ExecutionFailed,
+            format!("touch: invalid date format '{raw}'"),
+        ));
+    }
+    let number = |start: usize, length: usize| digits[start..start + length].parse::<u32>().unwrap();
+    let (year, offset) = match digits.len() {
+        8 => (chrono::Local::now().year(), 0),
+        10 => {
+            let year = number(0, 2) as i32;
+            (if year < 70 { 2000 + year } else { 1900 + year }, 2)
+        }
+        _ => (number(0, 4) as i32, 4),
+    };
+    let month = number(offset, 2);
+    let day = number(offset + 2, 2);
+    let hour = number(offset + 4, 2);
+    let minute = number(offset + 6, 2);
+    let second = seconds.map(|value| value.parse::<u32>().unwrap()).unwrap_or(0);
+    use chrono::Datelike;
+    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)
+        .and_then(|date| date.and_hms_opt(hour, minute, second))
+        .ok_or_else(|| {
+            FlintError::new(
+                ErrorCode::ExecutionFailed,
+                format!("touch: invalid date format '{raw}'"),
+            )
+        })?;
+    match Local.from_local_datetime(&naive) {
+        chrono::LocalResult::Single(value) | chrono::LocalResult::Ambiguous(value, _) => {
+            Ok(std::time::SystemTime::from(value.with_timezone(&chrono::Utc)))
+        }
+        chrono::LocalResult::None => Err(FlintError::new(
+            ErrorCode::ExecutionFailed,
+            format!("touch: invalid date format '{raw}'"),
+        )),
+    }
 }
 
 fn parse_cp_plan(args: &[String]) -> Result<CpPlan, FlintError> {
@@ -1762,19 +1853,40 @@ pub(crate) fn run_builtin_with_effects(
             let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
         }
         "touch" => {
+            let plan = effects.touch_plan.as_ref().expect("touch interpretation");
+            let stamp = plan.timestamp.as_deref().map(parse_touch_stamp).transpose()?;
             let mut mutations = Vec::new();
-            for path in &effects.writes {
-                if path.starts_with('-') {
-                    return Err(unsupported_option(path));
-                }
-                mutations.push(filesystem.touch(cwd, Path::new(path))?);
+            for path in &plan.paths {
+                mutations.push(filesystem.touch(cwd, Path::new(path), stamp)?);
             }
             let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
         }
         "rm" => {
             let plan = effects.rm_plan.as_ref().expect("rm interpretation");
             let mut mutations = Vec::new();
-            for path in &plan.paths { mutations.push(filesystem.remove(cwd, Path::new(path), plan.recursive, plan.force)?); }
+            let mut first_io_error = None;
+            for (index, path) in plan.paths.iter().enumerate() {
+                let targets = if plan.recursive {
+                    plan.recursive_targets
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_else(|| vec![PathBuf::from(path)])
+                } else {
+                    vec![PathBuf::from(path)]
+                };
+                for target in targets.iter().rev() {
+                    match filesystem.remove(cwd, target, false, plan.force) {
+                        Ok(path) => mutations.push(path),
+                        Err(error) if error.io_failure.is_some() => {
+                            first_io_error.get_or_insert(error);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            if let Some(error) = first_io_error {
+                return Err(error);
+            }
             let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
         }
         "cp" => {
