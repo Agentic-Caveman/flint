@@ -1161,9 +1161,9 @@ async fn execute_request(
                             }
                         };
                         match fetched {
-                            Ok((result, authorized_urls)) => {
-                                for url in authorized_urls {
-                                                    record_evidence(
+                            Ok((result, response)) => {
+                                for url in &response.authorized_urls {
+                                    record_evidence(
                                         &services,
                                         &events,
                                         &mut evidence,
@@ -1175,14 +1175,44 @@ async fn execute_request(
                                             fields: BTreeMap::from([
                                                 ("command".into(), serde_json::Value::String("fetch".into())),
                                                 ("decision".into(), serde_json::Value::String("allow".into())),
-                                                ("url".into(), serde_json::Value::String(url)),
+                                                ("url".into(), serde_json::Value::String(url.clone())),
                                             ]),
                                         },
                                     )
                                     .await?;
                                 }
+                                record_evidence(
+                                    &services,
+                                    &events,
+                                    &mut evidence,
+                                    &budget.evidence,
+                                    EvidenceEvent {
+                                        execution_id: id.clone(),
+                                        sequence: 0,
+                                        kind: "fetch_response".into(),
+                                        fields: BTreeMap::from([
+                                            ("command".into(), serde_json::json!("fetch")),
+                                            ("method".into(), serde_json::json!("GET")),
+                                            ("host".into(), serde_json::json!(response.host)),
+                                            ("status".into(), serde_json::json!(response.status)),
+                                            ("headers".into(), serde_json::json!(response.headers)),
+                                            ("responseBytes".into(), serde_json::json!(response.bytes.len())),
+                                            ("finalUrl".into(), serde_json::json!(response.final_url)),
+                                            ("hops".into(), serde_json::json!(response.authorized_urls)),
+                                            ("truncated".into(), serde_json::json!(response.truncated)),
+                                        ]),
+                                    },
+                                )
+                                .await?;
                                 result
                             }
+                            Err(error) if error.code == ErrorCode::ExecutionFailed => BuiltinOutput {
+                                stdout: Vec::new(),
+                                stderr: format!("{}\n", error.message).into_bytes(),
+                                code: 7,
+                                cwd: pipeline_cwd.clone(),
+                                mutations: Vec::new(),
+                            },
                             Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied | ErrorCode::NetworkDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence).into()),
                         }
                     } else if let Some(plan) = archive_plan.as_ref() {
@@ -2622,11 +2652,37 @@ fn parse_fetch_args(args: &[String]) -> Result<FetchPlan, FlintError> {
     Ok(plan)
 }
 
-async fn run_fetch_builtin(execution_id: &str, plan: &FetchPlan, cwd: &std::path::Path, limits: &ExecutionLimits, services: &RuntimeServices, filesystem: &crate::filesystem::FileSystem) -> Result<(BuiltinOutput, Vec<String>), FlintError> {
-    let response = crate::fetch::get(execution_id, plan.url.as_deref().ok_or_else(|| FlintError::new(ErrorCode::ParseError, "fetch requires a URL"))?, limits.network_response_bytes, services.policy.as_ref()).await?;
-    let mut result = BuiltinOutput { stdout: response.bytes.clone(), stderr: Vec::new(), code: 0, cwd: cwd.to_path_buf(), mutations: Vec::new() };
-    if let Some(path) = &plan.output_path { result.mutations.push(filesystem.write(cwd, std::path::Path::new(path), &response.bytes, false)?); result.stdout.clear(); }
-    Ok((result, response.authorized_urls))
+async fn run_fetch_builtin(
+    execution_id: &str,
+    plan: &FetchPlan,
+    cwd: &std::path::Path,
+    limits: &ExecutionLimits,
+    services: &RuntimeServices,
+    filesystem: &crate::filesystem::FileSystem,
+) -> Result<(BuiltinOutput, crate::fetch::FetchResponse), FlintError> {
+    let response = crate::fetch::get(
+        execution_id,
+        plan.url.as_deref().ok_or_else(|| FlintError::new(ErrorCode::ParseError, "fetch requires a URL"))?,
+        limits.network_response_bytes.min(crate::fetch::RESPONSE_LIMIT_BYTES),
+        services.policy.as_ref(),
+    )
+    .await?;
+    let mut bytes = response.bytes.clone();
+    if response.truncated {
+        bytes.extend_from_slice(crate::fetch::TRUNCATION_MARKER.as_bytes());
+    }
+    let mut result = BuiltinOutput {
+        stdout: bytes.clone(),
+        stderr: Vec::new(),
+        code: 0,
+        cwd: cwd.to_path_buf(),
+        mutations: Vec::new(),
+    };
+    if let Some(path) = &plan.output_path {
+        result.mutations.push(filesystem.write(cwd, std::path::Path::new(path), &bytes, false)?);
+        result.stdout.clear();
+    }
+    Ok((result, response))
 }
 
 fn parse_unzip_args(args: &[String]) -> Result<(&str, &str), FlintError> {
