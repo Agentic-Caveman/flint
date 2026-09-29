@@ -1837,3 +1837,190 @@ async fn c15_alias_family_preserves_the_grant_and_execution_paths() {
         "a granted alias destination must really execute"
     );
 }
+
+/// K02 (G-02): the standalone `CapabilityRegistry` was removed as dead
+/// architecture, so capability authority rests solely on the host resolver.
+/// These tests pin the boundary that makes its absence safe: registry STATE is
+/// grant evidence and nothing else. It cannot manufacture `KnownUnavailable`
+/// when empty, and it cannot buy a recognized compatibility form when full.
+#[tokio::test]
+async fn k02_an_empty_capability_registry_never_manufactures_known_unavailable() {
+    // A present-but-empty registry is the sharpest form of "no evidence". It
+    // must produce the same honest unknown as an absent file, never
+    // `KnownUnavailable` — which the runtime would report as
+    // `capability_required` and steer toward acquiring, exactly the blanket
+    // "registry miss means known-unavailable" inference C14 rejected.
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(
+        state.path().join("capabilities-v1.json"),
+        br#"{"schemaVersion":1,"commands":{}}"#,
+    )
+    .unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    for script in [
+        "frobnicate-3000",
+        // Package managers are C15 preference rows; with `bun` and `python`
+        // ungranted the destination is not actionable, so the preference is
+        // withheld and each command is classified on its own evidence.
+        "npm install",
+        "npx vite",
+        "pip install left-pad",
+    ] {
+        let result = host
+            .runtime()
+            .execute(request(script, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Denied, "{script}");
+        let error = result.runtime_error.unwrap();
+        assert_eq!(error.code, ErrorCode::CapabilityUnknown, "{script}");
+        assert_eq!(error.steer.unwrap().kind, "unknown_command", "{script}");
+    }
+}
+
+#[tokio::test]
+async fn k02_an_explicit_grant_cannot_rescue_a_refused_compatibility_form() {
+    // The inverse. A registry full of explicit, structurally valid grants still
+    // cannot buy a recognized compatibility form, because C14 classifies before
+    // it resolves: an explicit grant rescues only genuine external names. Every
+    // grant below names a real runnable executable with a correct digest, so
+    // these refusals cannot be explained by an unusable or absent grant.
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let commands: serde_json::Map<String, serde_json::Value> =
+        ["move", "dir", "del", "Get-ChildItem", "exit", "source"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    serde_json::json!({
+                        "executable": executable,
+                        "sha256": file_sha256(&executable),
+                        "environment": { "FLINT_EXTERNAL_PROBE": "1" }
+                    }),
+                )
+            })
+            .collect();
+    std::fs::write(
+        state.path().join("capabilities-v1.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "commands": commands,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    for (script, suggested_command) in [
+        ("move a.txt b.txt", Some("mv")),
+        ("dir", Some("ls")),
+        ("del file.txt", Some("rm")),
+        ("Get-ChildItem src", Some("ls")),
+        ("exit 0", None),
+        ("source file", None),
+    ] {
+        let result = host
+            .runtime()
+            .execute(request(script, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Failed, "{script}");
+        let error = result.runtime_error.unwrap();
+        assert_eq!(error.code, ErrorCode::UnsupportedConstruct, "{script}");
+        let steer = error.steer.unwrap();
+        assert_eq!(steer.kind, "unsupported_construct", "{script}");
+        assert_eq!(steer.command.as_deref(), suggested_command, "{script}");
+        assert!(
+            !String::from_utf8_lossy(&result.stdout.retained)
+                .contains("FLINT_EXTERNAL_PROCESS_OK"),
+            "{script} must refuse before acquisition rather than run the granted binary"
+        );
+    }
+}
+
+#[tokio::test]
+async fn k02_preference_destination_gating_reads_only_the_live_registry() {
+    // C15 steering is untouched by the removal. Destination actionability is
+    // still decided by the side-effect-free `probe`, and `probe` still reads
+    // only the host's grant map — the removed static registry was never part of
+    // that path. Granting `bun` makes the preference fire; emptying that very
+    // same registry withholds it, which is what proves the live resolver, and
+    // not some other source of knowledge, is the only input.
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let capability_file = state.path().join("capabilities-v1.json");
+    let entry = serde_json::json!({
+        "executable": executable,
+        "sha256": file_sha256(&executable),
+        "environment": { "FLINT_EXTERNAL_PROBE": "1" }
+    });
+
+    std::fs::write(
+        &capability_file,
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "commands": { "bun": entry },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // `bun` is a real, granted destination, so the preference is honest.
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+    let result = host
+        .runtime()
+        .execute(request("npm install", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    let error = result.runtime_error.expect("a preference must carry an error");
+    assert_eq!(error.code, ErrorCode::PreferenceRedirect);
+    assert_eq!(error.steer.unwrap().kind, "preference");
+
+    // The identical registry, emptied, withholds the preference: an
+    // unreachable destination would only trade one dead end for another.
+    std::fs::write(
+        &capability_file,
+        br#"{"schemaVersion":1,"commands":{}}"#,
+    )
+    .unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+    let result = host
+        .runtime()
+        .execute(request("npm install", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Denied);
+    let error = result.runtime_error.unwrap();
+    assert_eq!(error.code, ErrorCode::CapabilityUnknown);
+    assert_eq!(error.steer.unwrap().kind, "unknown_command");
+}

@@ -3181,7 +3181,6 @@ crates/
       local_host.rs
       policy.rs
       process/{mod,unix,windows}.rs
-      registry.rs
       search.rs
     tests/ (foundation and convergence contract suites)
   flint-cli/
