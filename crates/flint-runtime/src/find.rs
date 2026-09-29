@@ -12,13 +12,17 @@
 //! `-newermt` accepts exactly the timestamp forms agents actually emit —
 //! `YYYY-MM-DD`, `YYYY-MM-DD HH:MM`, `YYYY-MM-DD HH:MM:SS` — interpreted in
 //! the host's local timezone and compared STRICTLY newer. The reference
-//! resolves local time through chrono; this workspace stays on its vendored
-//! offline dependency set, so the same Windows rule evaluation
-//! (`GetTimeZoneInformationForYear` bias/transition arithmetic, gap → refuse,
-//! fold → the earlier instant) is carried here directly, and unix resolves
-//! through libc `mktime`. The selected contract is local-to-local relative
-//! behavior, which is what the reference certificates actually pin; the
-//! absolute offset is whatever the OS says for both sides of every comparison.
+//! resolves local time through chrono's `Local.from_local_datetime` with
+//! `Single` accepted, `Ambiguous(first, _)` taking the earlier instant, and
+//! `None` refused. This workspace stays on its vendored offline dependency
+//! set, so the same contract is resolved through the OS: Windows carries
+//! chrono's own rule evaluation (`GetTimeZoneInformationForYear`
+//! bias/transition arithmetic), and unix probes libc's `mktime` flavors and
+//! keeps only candidates whose `localtime_r` round trip re-renders the
+//! requested wall reading. Both platforms share the resolver states — a
+//! skipped DST reading refuses, a repeated one selects the earlier instant —
+//! and the selected contract is local-to-local relative behavior, which is
+//! what the reference certificates actually pin.
 //!
 //! Output formatting is part of the contract: each match prints the display
 //! path built from the start point as written (`.` yields `./sub/file`),
@@ -235,26 +239,69 @@ fn local_naive_to_epoch(naive_seconds: i64, year: i64) -> Option<i64> {
     }
 }
 
-/// libc `mktime` resolves the local wall reading to an epoch instant itself
-/// (through the confined `process::clock` surface); the calendar fields are
-/// pre-validated, so the platform has nothing to normalize, and isdst -1 asks
-/// its rule set which offset applies. A gap reading resolves to one side
-/// instead of refusing -- the one known unix divergence from the reference's
-/// explicit gap refusal.
+/// The resolution states of a local wall-clock reading over round-trip
+/// validated epoch candidates — the same three states the reference's
+/// `Local.from_local_datetime` produces on every platform: `Single` accepts,
+/// a fold selects the FIRST (earlier) instant, and a skipped reading refuses.
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WallResolution {
+    /// Exactly one epoch instant denotes the reading.
+    Single(i64),
+    /// A repeated reading (DST fall-back). The reference's consumer selects
+    /// `Ambiguous(first, _)` — the earlier instant — so only it is carried.
+    Fold { earlier: i64 },
+    /// No epoch instant renders back as the requested reading: a DST gap, or
+    /// a reading the calendar never contained. The reference refuses it with
+    /// "cannot interpret".
+    Missing,
+}
+
+/// Round-trip validation and the Single/Fold/Missing decision, kept pure so
+/// the resolver states are testable without touching process timezone state.
+/// Candidates arrive from the raw platform probe as `(epoch, rendering)`
+/// pairs; only candidates whose rendering EQUALS the requested wall reading
+/// survive — this is what rejects a gap reading the platform normalized to
+/// another wall time, and what legitimizes a `-1` scalar whose rendering
+/// matches. Surviving epochs are deduplicated (the isdst flavors overlap);
+/// one distinct instant is `Single`, and two or more resolve to the earliest.
+#[cfg(any(not(windows), test))]
+fn resolve_wall_instant(requested: [i64; 6], candidates: &[(i64, [i64; 6])]) -> WallResolution {
+    let mut valid: Vec<i64> = candidates
+        .iter()
+        .filter(|(_, rendering)| *rendering == requested)
+        .map(|(epoch, _)| *epoch)
+        .collect();
+    valid.sort_unstable();
+    valid.dedup();
+    match valid.as_slice() {
+        [] => WallResolution::Missing,
+        [only] => WallResolution::Single(*only),
+        [earlier, ..] => WallResolution::Fold { earlier: *earlier },
+    }
+}
+
 #[cfg(not(windows))]
 fn local_naive_to_epoch(naive_seconds: i64, _year: i64) -> Option<i64> {
     let days = naive_seconds.div_euclid(86_400);
     let seconds_of_day = naive_seconds.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
-    let hour = seconds_of_day / 3_600;
-    let minute = seconds_of_day % 3_600 / 60;
-    let second = seconds_of_day % 60;
-    let resolved = crate::process::clock::mktime_local(year, month, day, hour, minute, second)?;
-    if resolved == -1 && !(year == 1_969 && month == 12 && day == 31 && seconds_of_day == 86_399) {
-        // (time_t)-1 is both "error" and "one second before the epoch".
-        return None;
+    let requested = [
+        year,
+        month,
+        day,
+        seconds_of_day / 3_600,
+        seconds_of_day % 3_600 / 60,
+        seconds_of_day % 60,
+    ];
+    let candidates = crate::process::clock::local_epoch_candidates(
+        year, month, day, requested[3], requested[4], requested[5],
+    );
+    match resolve_wall_instant(requested, &candidates) {
+        WallResolution::Single(epoch) => Some(epoch),
+        WallResolution::Fold { earlier } => Some(earlier),
+        WallResolution::Missing => None,
     }
-    Some(resolved)
 }
 
 /// A zone's offsets and its two transitions, in local wall-clock seconds.
@@ -1151,6 +1198,145 @@ mod newermt_tests {
         // A zero year AND month disables the transition.
         let none = SYSTEMTIME { wYear: 0, wMonth: 0, ..last_sunday_of_march };
         assert_eq!(transition_instant(none, 2026).unwrap(), None);
+    }
+
+    // --- the wall-clock resolution states (pure, platform-neutral) ----------
+
+    fn reading(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> [i64; 6] {
+        [year, month, day, hour, minute, second]
+    }
+
+    #[test]
+    fn an_ordinary_reading_with_one_round_trip_match_is_single() {
+        // The wrong-flavor probe produced an epoch that renders back as
+        // 11:00, so only the true candidate survives.
+        let requested = reading(2026, 1, 15, 12, 0, 0);
+        let candidates = [
+            (1_768_496_400, reading(2026, 1, 15, 12, 0, 0)),
+            (1_768_492_800, reading(2026, 1, 15, 11, 0, 0)),
+        ];
+        assert_eq!(
+            resolve_wall_instant(requested, &candidates),
+            WallResolution::Single(1_768_496_400)
+        );
+    }
+
+    #[test]
+    fn a_spring_forward_gap_normalizes_to_no_candidate() {
+        // US Eastern, 2026-03-08: clocks jump 02:00 -> 03:00. Both probes
+        // return epochs, but each renders back as a DIFFERENT wall time
+        // (03:30 and 01:30), so the requested 02:30 keeps nothing and the
+        // caller refuses instead of accepting a normalized instant.
+        let requested = reading(2026, 3, 8, 2, 30, 0);
+        let base = days_from_civil(2026, 3, 8) * 86_400;
+        let candidates = [
+            (base + 27_000, reading(2026, 3, 8, 3, 30, 0)),
+            (base + 23_400, reading(2026, 3, 8, 1, 30, 0)),
+        ];
+        assert_eq!(resolve_wall_instant(requested, &candidates), WallResolution::Missing);
+    }
+
+    #[test]
+    fn an_autumn_fold_resolves_to_the_earlier_instant() {
+        // US Eastern, 2026-11-01: 01:30 happens twice; both epochs genuinely
+        // re-render as 01:30, and the reference takes the FIRST (earlier).
+        let requested = reading(2026, 11, 1, 1, 30, 0);
+        let base = days_from_civil(2026, 11, 1) * 86_400;
+        let candidates = [
+            (base + 19_800, reading(2026, 11, 1, 1, 30, 0)),
+            (base + 23_400, reading(2026, 11, 1, 1, 30, 0)),
+        ];
+        assert_eq!(
+            resolve_wall_instant(requested, &candidates),
+            WallResolution::Fold { earlier: base + 19_800 }
+        );
+    }
+
+    #[test]
+    fn repeated_flavor_candidates_deduplicate_before_the_decision() {
+        // Two probes agreeing on the same instant is ONE instant, not a fold.
+        let requested = reading(2026, 8, 4, 12, 0, 0);
+        let candidates = [
+            (1_785_854_400, reading(2026, 8, 4, 12, 0, 0)),
+            (1_785_854_400, reading(2026, 8, 4, 12, 0, 0)),
+        ];
+        assert_eq!(
+            resolve_wall_instant(requested, &candidates),
+            WallResolution::Single(1_785_854_400)
+        );
+    }
+
+    #[test]
+    fn the_epoch_second_minus_one_is_preserved_when_its_round_trip_matches() {
+        // A -1 scalar is a legitimate epoch second: when the platform renders
+        // it back as the requested reading, it is accepted like any other.
+        let requested = reading(1969, 12, 31, 23, 59, 59);
+        let candidates = [(-1, reading(1969, 12, 31, 23, 59, 59))];
+        assert_eq!(
+            resolve_wall_instant(requested, &candidates),
+            WallResolution::Single(-1)
+        );
+        // A failed probe also surfaces as -1, but its rendering names a
+        // different wall time, so the round trip discards it.
+        let failed = [(-1, reading(2026, 8, 4, 12, 0, 0))];
+        assert_eq!(resolve_wall_instant(reading(1969, 12, 31, 23, 59, 59), &failed), WallResolution::Missing);
+        // And a -1 candidate is not special when folded: two distinct valid
+        // instants around it still take the earlier one.
+        let folded = [
+            (-1, reading(1969, 12, 31, 23, 59, 59)),
+            (1, reading(1969, 12, 31, 23, 59, 59)),
+            (2, reading(1969, 12, 31, 23, 59, 59)),
+        ];
+        assert_eq!(
+            resolve_wall_instant(reading(1969, 12, 31, 23, 59, 59), &folded),
+            WallResolution::Fold { earlier: -1 }
+        );
+    }
+
+    #[test]
+    fn an_invalid_calendar_reading_survives_no_candidate() {
+        // February 30th does not exist; whatever the platform normalized the
+        // probes into (March 2nd) renders back as a different reading.
+        let requested = reading(2026, 2, 30, 0, 0, 0);
+        let candidates = [(0, reading(2026, 3, 2, 0, 0, 0))];
+        assert_eq!(resolve_wall_instant(requested, &candidates), WallResolution::Missing);
+    }
+
+    #[test]
+    fn the_local_resolver_refuses_gaps_and_folds_to_the_earlier_epoch() {
+        // Same two shapes, driven through the local entry point's pure
+        // decision exactly as the unix resolver drives them.
+        let gap_candidates = [
+            (10, reading(2026, 3, 8, 3, 30, 0)),
+            (20, reading(2026, 3, 8, 1, 30, 0)),
+        ];
+        assert_eq!(
+            resolve_wall_instant(reading(2026, 3, 8, 2, 30, 0), &gap_candidates),
+            WallResolution::Missing
+        );
+        let fold_candidates = [
+            (20, reading(2026, 11, 1, 1, 30, 0)),
+            (10, reading(2026, 11, 1, 1, 30, 0)),
+        ];
+        assert_eq!(
+            resolve_wall_instant(reading(2026, 11, 1, 1, 30, 0), &fold_candidates),
+            WallResolution::Fold { earlier: 10 }
+        );
+    }
+
+    /// On a real unix host an ordinary reading must resolve to exactly one
+    /// instant without any process timezone manipulation (which would be
+    /// flaky under parallel tests); the semantic gap/fold shapes are pinned
+    /// by the pure tests above.
+    #[cfg(all(test, unix))]
+    #[test]
+    fn host_candidates_for_an_ordinary_reading_resolve_to_one_instant() {
+        let candidates = crate::process::clock::local_epoch_candidates(2026, 8, 4, 12, 0, 30);
+        assert!(candidates.len() >= 2, "all three isdst flavors are probed");
+        match resolve_wall_instant(reading(2026, 8, 4, 12, 0, 30), &candidates) {
+            WallResolution::Single(_) => {}
+            other => panic!("an ordinary host reading must be single, got {other:?}"),
+        }
     }
 
     // --- the local conversion against the OS rule set ------------------------

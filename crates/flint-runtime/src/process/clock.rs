@@ -36,33 +36,55 @@ pub(crate) fn raw_time_zone_rules(year: u16) -> Option<RawTimeZoneRules> {
     })
 }
 
-/// Resolve a local wall-clock reading to a unix epoch second through libc
-/// `mktime` (the platform's own rule set; isdst -1 lets it pick the offset).
-/// Returns `None` only when `mktime` reports the error sentinel `-1`; the
-/// caller distinguishes the legitimate pre-epoch second.
+/// Every epoch candidate libc offers for a local wall-clock reading, one
+/// probe per `tm_isdst` flavor (0, 1, and -1), each paired with the local
+/// rendering the platform gives that epoch back. Deliberately UNFILTERED:
+/// a normalized or failed probe is returned too, and the caller's round-trip
+/// validation decides which candidates genuinely denote the requested
+/// reading — including a candidate whose scalar is `-1`, which is both the
+/// error sentinel and a legitimate epoch second.
 #[cfg(unix)]
-pub(crate) fn mktime_local(
+pub(crate) fn local_epoch_candidates(
     year: i64,
     month: i64,
     day: i64,
     hour: i64,
     minute: i64,
     second: i64,
-) -> Option<i64> {
-    // Ownership invariant: `tm` is a fully initialized stack value with no
-    // pointers, and nothing outlives the call.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = (year - 1900) as libc::c_int;
-    tm.tm_mon = (month - 1) as libc::c_int;
-    tm.tm_mday = day as libc::c_int;
-    tm.tm_hour = hour as libc::c_int;
-    tm.tm_min = minute as libc::c_int;
-    tm.tm_sec = second as libc::c_int;
-    tm.tm_isdst = -1;
-    // Ownership invariant: the call reads `tm` and returns a scalar.
-    let resolved = unsafe { libc::mktime(&mut tm) };
-    if resolved == -1 {
-        return None;
+) -> Vec<(i64, [i64; 6])> {
+    let mut candidates = Vec::new();
+    for isdst in [0, 1, -1] {
+        // Ownership invariant: `tm` is a fully initialized stack value with
+        // no pointers, and nothing outlives the call.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = (year - 1900) as libc::c_int;
+        tm.tm_mon = (month - 1) as libc::c_int;
+        tm.tm_mday = day as libc::c_int;
+        tm.tm_hour = hour as libc::c_int;
+        tm.tm_min = minute as libc::c_int;
+        tm.tm_sec = second as libc::c_int;
+        tm.tm_isdst = isdst;
+        // Ownership invariant: the call reads `tm` and returns a scalar.
+        let epoch = unsafe { libc::mktime(&mut tm) };
+        // Ownership invariant: `rendering` is a fully initialized stack value
+        // written by the call below.
+        let mut rendering: libc::tm = unsafe { std::mem::zeroed() };
+        // Ownership invariant: the call only fills `rendering` or reports
+        // failure through its null return.
+        if unsafe { libc::localtime_r(&epoch, &mut rendering) }.is_null() {
+            continue;
+        }
+        candidates.push((
+            epoch as i64,
+            [
+                rendering.tm_year as i64 + 1900,
+                rendering.tm_mon as i64 + 1,
+                rendering.tm_mday as i64,
+                rendering.tm_hour as i64,
+                rendering.tm_min as i64,
+                rendering.tm_sec as i64,
+            ],
+        ));
     }
-    Some(resolved as i64)
+    candidates
 }
