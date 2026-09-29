@@ -149,6 +149,13 @@ pub(crate) struct BuiltinEffects {
     pub(crate) deletes: Vec<String>,
     pub(crate) archive_expand: Option<(String, String)>,
     pub(crate) find_plan: Option<crate::find::ValidatedFind>,
+    /// D-15 / C28: the ordered `cat` operand list, pseudo-inputs included.
+    ///
+    /// `-`, `/dev/stdin`, and `/dev/null` are inputs, not filesystem paths, so
+    /// they are modelled here instead of in `reads`. That keeps
+    /// authorization honest (C11) while preserving operand order, which is what
+    /// makes `cat a - b` interleave stdin at its written position.
+    pub(crate) cat_plan: Option<CatPlan>,
     pub(crate) head_tail_plan: Option<HeadTailPlan>,
     pub(crate) wc_plan: Option<WcPlan>,
     pub(crate) sort_plan: Option<SortPlan>,
@@ -164,6 +171,27 @@ pub(crate) struct BuiltinEffects {
     pub(crate) sha256_plan: Option<Sha256Plan>,
     pub(crate) test_plan: Option<TestPlan>,
     pub(crate) cd_target: Option<String>,
+}
+
+/// One `cat` input operand, in the order the user wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CatInput {
+    /// `-` or `/dev/stdin`: the command's own stdin.
+    Stdin,
+    /// `/dev/null`: an input that is always empty. Not a filesystem read.
+    Empty,
+    /// An ordinary operand: a real filesystem read, and authorized as one.
+    File(String),
+}
+
+/// The interpretation `cat` will execute.
+///
+/// An EMPTY operand list means "no operand given", which reads stdin — a
+/// different thing from a list containing only `/dev/null`, which reads
+/// nothing. Keeping the two distinct is why this is a plan and not a bool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CatPlan {
+    pub(crate) inputs: Vec<CatInput>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,10 +333,15 @@ pub(crate) fn interpret_builtin_effects(
             effects.cd_target = Some(target);
         }
         "cat" => {
-            if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
-                return Err(unsupported_option(option));
-            }
-            effects.reads.extend(args.iter().cloned());
+            let plan = parse_cat_plan(args)?;
+            // Only REAL filesystem operands are declared for authorization.
+            // `-` and `/dev/null` are inputs the runtime already holds; giving
+            // them a filesystem grant would authorize a path nothing reads.
+            effects.reads.extend(plan.inputs.iter().filter_map(|input| match input {
+                CatInput::File(path) => Some(path.clone()),
+                CatInput::Stdin | CatInput::Empty => None,
+            }));
+            effects.cat_plan = Some(plan);
         }
         "head" | "tail" => {
             let plan = parse_head_tail_plan(args)?;
@@ -413,6 +446,39 @@ pub(crate) fn interpret_builtin_effects(
         _ => {}
     }
     Ok(effects)
+}
+
+/// Interpret `cat`'s operands into the ordered input list it will execute.
+///
+/// Three operand spellings are inputs rather than paths, and each has to be
+/// recognized BEFORE it becomes a filesystem grant:
+///
+/// - no operand at all — the command reads its own stdin;
+/// - `-` or `/dev/stdin` — stdin again, at this operand's position;
+/// - `/dev/null` — an always-empty input.
+///
+/// Everything else is an ordinary file operand. `cat` reads no flags, so a
+/// `-`-prefixed word is either the stdin operand or a refusal: it is never
+/// silently dropped. `--` ends option parsing, exactly as it does for `ls` and
+/// `du` here, so `cat -- -weird` names a file called `-weird`.
+fn parse_cat_plan(args: &[String]) -> Result<CatPlan, FlintError> {
+    let mut inputs = Vec::new();
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if options && arg.starts_with('-') && arg != "-" {
+            return Err(unsupported_option(arg));
+        }
+        inputs.push(match arg.as_str() {
+            "-" | "/dev/stdin" => CatInput::Stdin,
+            "/dev/null" => CatInput::Empty,
+            path => CatInput::File(path.to_string()),
+        });
+    }
+    Ok(CatPlan { inputs })
 }
 
 fn parse_cd_target(args: &[String]) -> Result<String, FlintError> {
@@ -1223,34 +1289,45 @@ pub(crate) fn run_builtin_with_effects(
             Ok(output(Vec::new(), 0, &resolved))
         }
         "cat" => {
-            // Embedded: each failed operand contributes its own diagnostic,
-            // operands that DID read still produce their output, and any
-            // failure fails the command — a shell result, not an abort.
+            // D-15: `cat` is the only reader that takes more than one operand,
+            // so it is the only one that can show multi-operand continuation.
+            // Each operand contributes in the order it was written; a failed
+            // operand contributes its own diagnostic WITHOUT stopping the ones
+            // after it and WITHOUT discarding what already read. Any failure
+            // makes the command fail, and that is a shell result, not an abort.
+            let plan = effects.cat_plan.as_ref().expect("cat interpretation");
             let mut out = Vec::new();
             let mut stderr = Vec::new();
             let mut code = 0;
-            if effects.reads.is_empty() {
-                out.extend(input);
-            } else {
-                for path in &effects.reads {
-                    if let Err(failure) = classify_operand(filesystem, cwd, path) {
-                        let reported = operand_failure("cat", path, failure, cwd);
-                        stderr.extend_from_slice(&reported.stderr);
-                        code = reported.code;
+            if plan.inputs.is_empty() {
+                out.extend_from_slice(input);
+            }
+            for source in &plan.inputs {
+                let path = match source {
+                    CatInput::Stdin => {
+                        out.extend_from_slice(input);
                         continue;
                     }
-                    match read_path(filesystem, path, cwd) {
-                        Ok(bytes) => out.extend(bytes),
-                        Err(error) => {
-                            let reported = operand_failure(
-                                "cat",
-                                path,
-                                OperandFailure::Unreadable(error.message),
-                                cwd,
-                            );
-                            stderr.extend_from_slice(&reported.stderr);
-                            code = reported.code;
-                        }
+                    CatInput::Empty => continue,
+                    CatInput::File(path) => path,
+                };
+                if let Err(failure) = classify_operand(filesystem, cwd, path) {
+                    let reported = operand_failure("cat", path, failure, cwd);
+                    stderr.extend_from_slice(&reported.stderr);
+                    code = reported.code;
+                    continue;
+                }
+                match read_path(filesystem, path, cwd) {
+                    Ok(bytes) => out.extend(bytes),
+                    Err(error) => {
+                        let reported = operand_failure(
+                            "cat",
+                            path,
+                            OperandFailure::Unreadable(error.message),
+                            cwd,
+                        );
+                        stderr.extend_from_slice(&reported.stderr);
+                        code = reported.code;
                     }
                 }
             }
