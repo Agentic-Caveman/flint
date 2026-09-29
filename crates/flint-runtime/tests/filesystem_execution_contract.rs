@@ -535,6 +535,22 @@ async fn glob_expansion_renders_windows_paths_with_shell_slashes() {
 
     let result = host
         .runtime()
+        .execute(request(
+            "printf '<%s>\\n' ./CaseDir/Inside.txt; printf '<%s>\\n' $(printf '%s\\n' ./CaseDir/*.txt)",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(
+        result.stdout.retained,
+        b"<./CaseDir/Inside.txt>\n<./CaseDir/Inside.txt>\n"
+    );
+
+    let result = host
+        .runtime()
         .execute(request("echo CaseDir/./*.txt", workspace.path(), state.path()))
         .await
         .unwrap();
@@ -557,6 +573,51 @@ async fn glob_expansion_renders_windows_paths_with_shell_slashes() {
 
     assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
     assert_eq!(result.stdout.retained, format!("{absolute_workspace}/CaseDir/Inside.txt\n").as_bytes());
+}
+
+#[tokio::test]
+async fn glob_case_and_bracket_matrix_matches_reference() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    for name in ["Alpha.TXT", "a.txt", "b.txt", "c.txt"] {
+        std::fs::write(workspace.path().join(name), name).unwrap();
+    }
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "printf 'case-exact:<%s>\\n' Al*.TXT; printf 'case-mismatch:<%s>\\n' al*.TXT; printf 'lower-extension:<%s>\\n' *.txt; printf 'upper-extension:<%s>\\n' *.TXT; printf 'question:<%s>\\n' ?.txt; printf 'set:<%s>\\n' [a-c].txt",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(
+        result.stdout.retained,
+        b"case-exact:<Alpha.TXT>\ncase-mismatch:<al*.TXT>\nlower-extension:<a.txt>\nlower-extension:<b.txt>\nlower-extension:<c.txt>\nupper-extension:<Alpha.TXT>\nquestion:<a.txt>\nquestion:<b.txt>\nquestion:<c.txt>\nset:<a.txt>\nset:<c.txt>\n"
+    );
+
+    std::fs::create_dir(workspace.path().join("sub")).unwrap();
+    let result = host
+        .runtime()
+        .execute(request(
+            "cd sub; printf 'confined-parent:<%s>\\n' ../*.TXT",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.stdout.retained, b"confined-parent:<../Alpha.TXT>\n");
 }
 
 #[tokio::test]
@@ -593,7 +654,7 @@ async fn glob_with_missing_parent_preserves_pattern_and_continues() {
 
 #[cfg(windows)]
 #[test]
-fn glob_with_missing_tail_through_outside_junction_is_denied() {
+fn glob_rejects_outside_junction_candidates_and_missing_tails() {
     use std::process::Command;
 
     let parent = tempfile::tempdir().unwrap();
@@ -601,6 +662,20 @@ fn glob_with_missing_tail_through_outside_junction_is_denied() {
     let outside = parent.path().join("outside");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
+    let inside = workspace.join("inside");
+    std::fs::create_dir_all(&inside).unwrap();
+    let safe_junction = workspace.join("Safe");
+    let safe_junction_arg = safe_junction.to_string_lossy().into_owned();
+    let inside_arg = inside.to_string_lossy().into_owned();
+    let output = Command::new("cmd")
+        .args(["/c", "mklink", "/J", &safe_junction_arg, &inside_arg])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "could not create in-workspace test junction: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     let junction = workspace.join("Escape");
     let junction_arg = junction.to_string_lossy().into_owned();
     let outside_arg = outside.to_string_lossy().into_owned();
@@ -615,9 +690,15 @@ fn glob_with_missing_tail_through_outside_junction_is_denied() {
     );
 
     let filesystem = flint_runtime::filesystem::FileSystem::new(&workspace).unwrap();
+    assert_eq!(filesystem.glob(&workspace, "S*").unwrap(), ["Safe"]);
     let error = filesystem
         .glob(&workspace, "Escape/MissingDir/*.RS")
         .unwrap_err();
 
+    assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
+
+    let error = filesystem
+        .glob(&workspace, "E*")
+        .expect_err("an escaping reparse candidate must be denied before it is rendered");
     assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
 }

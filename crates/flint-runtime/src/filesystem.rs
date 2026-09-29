@@ -286,14 +286,21 @@ impl FileSystem {
             }
             Err(error) => return Err(error),
         };
-        let mut matches = entries.into_iter()
-            .filter(|entry| entry.file_name().and_then(|value| value.to_str()).map(|value| glob_match_masked(name, name_mask, value)).unwrap_or(false))
-            .map(|entry| {
-                let name = entry.file_name().expect("directory entries have names");
-                let path = format!("{path_prefix}{}", name.to_string_lossy());
-                shell_pathname(Path::new(&path))
-            })
-            .collect::<Vec<_>>();
+        let mut matches = Vec::new();
+        for entry in entries {
+            let Some(entry_name) = entry.file_name().and_then(|value| value.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            if !glob_match_masked(name, name_mask, &entry_name) {
+                continue;
+            }
+            let path = format!("{path_prefix}{entry_name}");
+            match self.resolve_existing(cwd, Path::new(&path)) {
+                Ok(_) => matches.push(shell_pathname(Path::new(&path))),
+                Err(error) if error.io_failure == Some(IoFailure::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
         matches.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         if matches.is_empty() { matches.push(pattern.to_string()); }
         Ok(matches)
