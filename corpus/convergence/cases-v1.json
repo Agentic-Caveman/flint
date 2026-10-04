@@ -586,16 +586,28 @@
       "platform": "all",
       "inventoryKey": "tar",
       "invocation": {
-        "script": "tar -cf bundle.tar source.txt",
+        "script": "tar -cf bundle.tar tree",
         "stdinBase64": ""
       },
       "workspace": {
         "cwd": ".",
-        "directories": [],
+        "directories": [
+          "tree",
+          "tree/nested",
+          "tree/empty"
+        ],
         "files": [
           {
-            "path": "source.txt",
-            "contentUtf8": "archive"
+            "path": "tree/alpha.txt",
+            "contentUtf8": "alpha\n"
+          },
+          {
+            "path": "tree/nested/beta.bin",
+            "contentBytes": [66, 0, 255, 10]
+          },
+          {
+            "path": "tree/nested/gamma.txt",
+            "contentUtf8": "gamma\n"
           }
         ]
       },
@@ -612,21 +624,30 @@
         "stderrUtf8": "",
         "steerKind": null,
         "effects": {
-          "reads": [],
-          "writes": []
+          "reads": ["tree"],
+          "writes": ["bundle.tar"]
         },
         "files": [],
         "evidenceOrder": [],
         "archiveProfile": {
           "output": "bundle.tar",
           "fileMode": "0644",
+          "directoryMode": "0755",
           "uid": 0,
           "gid": 0,
           "mtime": 0,
-          "recordMultiple": 10240
+          "recordMultiple": 10240,
+          "sha256": "92b93914e465ea2b1619f7cd6141eb8bf6546a1e59203af9eb9d65ea12772a64",
+          "entryNames": [
+            "tree/",
+            "tree/alpha.txt",
+            "tree/empty/",
+            "tree/nested/",
+            "tree/nested/beta.bin",
+            "tree/nested/gamma.txt"
+          ]
         }
-      },
-      "developmentState": "expected-incomplete:C49"
+      }
     },
     {
       "id": "t01-c15-powershell-suffix",

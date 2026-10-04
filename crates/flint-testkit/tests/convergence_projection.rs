@@ -1,5 +1,6 @@
 use flint_runtime::{ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
@@ -13,6 +14,44 @@ fn safe_relative(raw: &str) -> &Path {
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_else(|| panic!("missing {key}: {value}"))
+}
+
+fn fixture_bytes(file: &Value) -> Vec<u8> {
+    if let Some(bytes) = file["contentBytes"].as_array() {
+        bytes.iter().map(|byte| u8::try_from(byte.as_u64().unwrap()).unwrap()).collect()
+    } else {
+        text(file, "contentUtf8").as_bytes().to_vec()
+    }
+}
+
+fn tar_octal(field: &[u8]) -> u64 {
+    let value = std::str::from_utf8(field).unwrap().trim_matches('\0').trim();
+    if value.is_empty() { 0 } else { u64::from_str_radix(value, 8).unwrap() }
+}
+
+fn assert_tar_profile(workspace: &Path, profile: &Value, id: &str) {
+    let archive = std::fs::read(workspace.join(safe_relative(text(profile, "output"))))
+        .unwrap_or_else(|error| panic!("{id}: archive output missing: {error}"));
+    assert_eq!(format!("{:x}", Sha256::digest(&archive)), text(profile, "sha256"), "{id}: archive bytes");
+    let record_multiple = profile["recordMultiple"].as_u64().unwrap() as usize;
+    assert_eq!(archive.len() % record_multiple, 0, "{id}: tar record size");
+
+    let mut names = Vec::new();
+    for entry in tar::Archive::new(archive.as_slice()).entries().unwrap() {
+        let entry = entry.unwrap();
+        let header = entry.header();
+        let raw = header.as_bytes();
+        assert_eq!(tar_octal(&raw[108..116]), profile["uid"].as_u64().unwrap(), "{id}: uid");
+        assert_eq!(tar_octal(&raw[116..124]), profile["gid"].as_u64().unwrap(), "{id}: gid");
+        assert_eq!(tar_octal(&raw[136..148]), profile["mtime"].as_u64().unwrap(), "{id}: mtime");
+        let mode_field = if header.entry_type().is_dir() { "directoryMode" } else { "fileMode" };
+        let expected_mode = u32::from_str_radix(text(profile, mode_field).trim_start_matches('0'), 8).unwrap();
+        assert_eq!(tar_octal(&raw[100..108]) as u32, expected_mode, "{id}: {mode_field}");
+        names.push(entry.path().unwrap().to_string_lossy().into_owned());
+    }
+    let expected_names = profile["entryNames"].as_array().unwrap().iter()
+        .map(|name| name.as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(names, expected_names, "{id}: archive entries");
 }
 
 #[tokio::test]
@@ -63,7 +102,7 @@ async fn t01_exact_safe_cases_run_through_standalone() {
         for file in case["workspace"]["files"].as_array().unwrap() {
             let path = workspace.path().join(safe_relative(text(file, "path")));
             if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).unwrap(); }
-            std::fs::write(path, text(file, "contentUtf8")).unwrap();
+            std::fs::write(path, fixture_bytes(file)).unwrap();
         }
         let environment = case["environment"].as_object().unwrap().iter()
             .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_string()))
@@ -93,13 +132,16 @@ async fn t01_exact_safe_cases_run_through_standalone() {
         }
         for file in expected["files"].as_array().unwrap() {
             assert_eq!(std::fs::read(workspace.path().join(safe_relative(text(file, "path")))).unwrap(),
-                text(file, "contentUtf8").as_bytes(), "{id}");
+                fixture_bytes(file), "{id}");
+        }
+        if let Some(profile) = expected.get("archiveProfile") {
+            assert_tar_profile(workspace.path(), profile, id);
         }
     }
     for batch in ["C01","C02","C03","C04","C05","C06","C07","C08","C09","C10","C14","C15"] {
         assert!(batches.contains(batch), "missing starter batch {batch}");
     }
-    assert_eq!(incomplete, ["t01-p02-xargs-empty", "t01-p03-evidence-order", "t01-p05-tar-metadata"]);
+    assert_eq!(incomplete, ["t01-p02-xargs-empty", "t01-p03-evidence-order"]);
     for (id, script, key) in [
         ("t01-c14-cmdlet-literal", "Get-ChildItem .", "get-childitem"),
         ("t01-c15-unknown-uppercase", "FROBNICATE-3000.EXE --version", "frobnicate-3000"),
