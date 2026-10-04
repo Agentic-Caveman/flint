@@ -1,0 +1,112 @@
+use flint_runtime::{ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
+
+const CASES: &str = include_str!("../../../corpus/convergence/cases-v1.json");
+
+fn safe_relative(raw: &str) -> &Path {
+    let path = Path::new(raw);
+    assert!(!path.as_os_str().is_empty() && path.components().all(|part| matches!(part, Component::Normal(_))), "unsafe fixture path: {raw}");
+    path
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or_else(|| panic!("missing {key}: {value}"))
+}
+
+#[tokio::test]
+async fn t01_exact_safe_cases_run_through_standalone() {
+    let bank: Value = serde_json::from_str(CASES).unwrap();
+    assert_eq!(bank["schemaVersion"], 1);
+    assert_eq!(bank["safety"], "curated-inert");
+    assert_eq!(bank["hostEvidence"], "none");
+    let cases = bank["cases"].as_array().unwrap();
+    let mut ids = BTreeSet::new();
+    let mut batches = BTreeSet::new();
+    let mut incomplete = Vec::new();
+    for case in cases {
+        let id = text(case, "id");
+        assert!(ids.insert(id), "duplicate case ID: {id}");
+        batches.insert(text(case, "batch"));
+        let platform = case["platform"].as_str().unwrap();
+        assert!(matches!(platform, "all" | "windows"), "{id}");
+        assert_eq!(case["workspace"]["cwd"], ".", "{id}");
+        assert_eq!(case["invocation"]["stdinBase64"], "", "{id}: top-level stdin is not exposed by this adapter");
+        assert_eq!(case["authority"]["policy"], "default", "{id}");
+        assert!(case["authority"]["grants"].as_array().unwrap().is_empty(), "{id}");
+        assert!(case["limits"].as_object().unwrap().is_empty(), "{id}");
+        assert!(case["expected"]["evidenceOrder"].is_array(), "{id}");
+        for directory in case["workspace"]["directories"].as_array().unwrap() {
+            safe_relative(directory.as_str().unwrap());
+        }
+        for file in case["workspace"]["files"].as_array().unwrap()
+            .iter().chain(case["expected"]["files"].as_array().unwrap()) {
+            safe_relative(text(file, "path"));
+        }
+        for kind in ["reads", "writes"] {
+            for path in case["expected"]["effects"][kind].as_array().unwrap() {
+                safe_relative(path.as_str().unwrap());
+            }
+        }
+        if let Some(state) = case["developmentState"].as_str() {
+            assert!(state.starts_with("expected-incomplete:"), "{id}: {state}");
+            incomplete.push(id);
+            continue;
+        }
+        if platform == "windows" && !cfg!(windows) { continue; }
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        for directory in case["workspace"]["directories"].as_array().unwrap() {
+            std::fs::create_dir_all(workspace.path().join(safe_relative(directory.as_str().unwrap()))).unwrap();
+        }
+        for file in case["workspace"]["files"].as_array().unwrap() {
+            let path = workspace.path().join(safe_relative(text(file, "path")));
+            if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).unwrap(); }
+            std::fs::write(path, text(file, "contentUtf8")).unwrap();
+        }
+        let environment = case["environment"].as_object().unwrap().iter()
+            .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_string()))
+            .collect::<BTreeMap<_, _>>();
+        let host = LocalHost::open(LocalHostOptions {
+            workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+        }).await.unwrap();
+        let result = host.runtime().execute(ExecutionRequest {
+            script: text(&case["invocation"], "script").into(),
+            cwd: workspace.path().into(),
+            state_root: state.path().into(),
+            environment,
+            limits: ExecutionLimits::default(),
+            correlation: BTreeMap::new(),
+        }).await.unwrap();
+        let expected = &case["expected"];
+        if text(expected, "resultClass") == "completed" {
+            assert_eq!(result.outcome, ExecutionOutcome::Completed, "{id}: {result:?}");
+            assert_eq!(result.shell_exit_code.map(i64::from), expected["shellStatus"].as_i64(), "{id}");
+            assert_eq!(result.stdout.retained, text(expected, "stdoutUtf8").as_bytes(), "{id}");
+            assert_eq!(result.stderr.retained, text(expected, "stderrUtf8").as_bytes(), "{id}");
+        } else {
+            assert_ne!(result.outcome, ExecutionOutcome::Completed, "{id}");
+            let error = result.runtime_error.as_ref().unwrap_or_else(|| panic!("{id}: missing error"));
+            assert_eq!(error.code.to_string(), text(expected, "resultClass"), "{id}: {error:?}");
+            assert_eq!(error.steer.as_ref().map(|steer| steer.kind.as_str()), expected["steerKind"].as_str(), "{id}");
+        }
+        for file in expected["files"].as_array().unwrap() {
+            assert_eq!(std::fs::read(workspace.path().join(safe_relative(text(file, "path")))).unwrap(),
+                text(file, "contentUtf8").as_bytes(), "{id}");
+        }
+    }
+    for batch in ["C01","C02","C03","C04","C05","C06","C07","C08","C09","C10","C14","C15"] {
+        assert!(batches.contains(batch), "missing starter batch {batch}");
+    }
+    assert_eq!(incomplete, ["t01-p02-xargs-empty", "t01-p03-evidence-order", "t01-p05-tar-metadata"]);
+    for (id, script, key) in [
+        ("t01-c14-cmdlet-literal", "Get-ChildItem .", "get-childitem"),
+        ("t01-c15-unknown-uppercase", "FROBNICATE-3000.EXE --version", "frobnicate-3000"),
+        ("t01-c15-powershell-suffix", "powershell.exe -NoProfile -Command Get-ChildItem", "powershell"),
+    ] {
+        let case = cases.iter().find(|case| case["id"] == id).unwrap();
+        assert_eq!(case["invocation"]["script"], script);
+        assert_eq!(case["inventoryKey"], key);
+    }
+}
