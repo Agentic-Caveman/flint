@@ -2406,11 +2406,11 @@ async fn collect_authorized_archive_entries(
     let mut collection = AuthorizedArchiveCollection::default();
     let mut pending = Vec::new();
     for raw in sources.iter().rev() {
-        let source = filesystem.resolve_existing(cwd, Path::new(raw))?;
-        let name = PathBuf::from(raw.trim_end_matches(['/', '\\']));
+        let name = crate::archive::safe_path(raw.trim_end_matches(['/', '\\']))?;
         if name.file_name().is_none() {
             return Err(crate::archive::unsafe_entry(raw));
         }
+        let source = filesystem.resolve_existing(cwd, Path::new(raw))?;
         pending.push((source, name, true));
     }
 
@@ -2447,7 +2447,10 @@ async fn collect_authorized_archive_entries(
                     .file_name()
                     .map(PathBuf::from)
                     .ok_or_else(|| crate::archive::unsafe_entry(&child.to_string_lossy()))?;
-                pending.push((child, name.join(child_name), false));
+                let child_name = crate::archive::safe_path(
+                    &name.join(child_name).to_string_lossy(),
+                )?;
+                pending.push((child, child_name, false));
             }
         } else if metadata.is_file() {
             collection

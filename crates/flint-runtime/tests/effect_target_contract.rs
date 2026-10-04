@@ -550,6 +550,76 @@ async fn archive_creation_matches_p05_layout_metadata_and_bytes() {
     }
 }
 
+#[tokio::test]
+async fn archive_creation_never_emits_unsafe_source_names() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::create_dir(workspace.path().join("sub")).unwrap();
+    std::fs::write(workspace.path().join("sub/absolute.txt"), b"absolute").unwrap();
+    std::fs::write(workspace.path().join("file.txt"), b"parent").unwrap();
+    let absolute = workspace
+        .path()
+        .join("sub/absolute.txt")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let cases = [
+        (format!("zip absolute.zip '{absolute}'"), "absolute.zip", true),
+        (
+            format!("tar -cf absolute.tar '{absolute}'"),
+            "absolute.tar",
+            false,
+        ),
+        ("zip parent.zip sub/../file.txt".into(), "parent.zip", true),
+        (
+            "tar -cf parent.tar sub/../file.txt".into(),
+            "parent.tar",
+            false,
+        ),
+    ];
+    let mut unsafe_entries = Vec::new();
+    for (command, name, is_zip) in cases {
+        let result = runtime("never-denied.txt", Arc::new(Mutex::new(Vec::new())))
+            .execute(request(&command, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        let archive_path = workspace.path().join(name);
+        if result.outcome == ExecutionOutcome::Completed && result.shell_exit_code == Some(0) {
+            let bytes = std::fs::read(&archive_path).unwrap();
+            let entries = if is_zip {
+                zip_entry_names(&bytes)
+            } else {
+                tar_entry_names(&bytes)
+            };
+            assert_eq!(entries.len(), 1, "{command}");
+            for entry in entries {
+                let normalized = entry.replace('\\', "/");
+                if normalized.starts_with('/')
+                    || normalized.contains(':')
+                    || normalized.split('/').any(|part| matches!(part, "." | ".."))
+                {
+                    unsafe_entries.push(format!("{command}: {entry}"));
+                }
+            }
+        } else {
+            assert!(
+                !archive_path.exists(),
+                "a refused archive creation must not publish {name}: {:?}",
+                result.runtime_error
+            );
+            assert!(
+                result
+                    .runtime_error
+                    .as_ref()
+                    .is_some_and(|error| error.message.contains("unsafe archive entry")),
+                "archive refusal should explain the unsafe name: {:?}",
+                result.runtime_error
+            );
+        }
+    }
+    assert!(unsafe_entries.is_empty(), "unsafe archive entries: {unsafe_entries:?}");
+}
+
 fn zip_entry_names(bytes: &[u8]) -> Vec<String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     (0..archive.len())

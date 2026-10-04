@@ -164,7 +164,7 @@ fn finish_plan(entries: BTreeMap<PathBuf, PlannedEntry>) -> Result<Vec<ArchiveEn
     }).collect())
 }
 
-fn safe_path(raw: &str) -> Result<PathBuf, FlintError> {
+pub(crate) fn safe_path(raw: &str) -> Result<PathBuf, FlintError> {
     let normalized = raw.replace('\\', "/");
     let path = PathBuf::from(&normalized);
     if normalized.split('/').any(|component| matches!(component, "." | "..")) { return Err(unsafe_entry(raw)); }
