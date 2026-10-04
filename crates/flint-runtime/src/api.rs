@@ -345,7 +345,16 @@ impl FlintRuntime {
                     );
                 }
                 if let Some(error) = result.runtime_error.take() {
-                    result.runtime_error = Some(error.cleanup(true));
+                    // An operation that already recorded its own cleanup
+                    // outcome owns that field. Archive publication reports
+                    // `false` when it could not roll back what it wrote, and
+                    // overwriting it here would make a partial publication
+                    // indistinguishable from a clean failure.
+                    result.runtime_error = Some(if error.cleanup_complete.is_some() {
+                        error
+                    } else {
+                        error.cleanup(true)
+                    });
                 }
                 let terminal = EvidenceEvent {
                     execution_id: task_id.clone(),
