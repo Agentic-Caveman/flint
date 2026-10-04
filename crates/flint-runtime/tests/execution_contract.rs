@@ -1,3 +1,4 @@
+use flint_core::ErrorCode;
 use flint_runtime::{
     ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions,
 };
@@ -123,7 +124,10 @@ async fn comments_and_empty_scripts_preserve_execution_contract() {
     assert_eq!(result.shell_exit_code, Some(0));
     assert_eq!(std::fs::read(workspace.path().join("marker.txt")).unwrap(), b"ok");
 
-    assert!(host
+    // The comment does not complete the `&&`, so the script is refused. The
+    // refusal arrives as an authoritative terminal result (C18) rather than a
+    // transport error, so assert the refusal itself: it must not run.
+    let incomplete = match host
         .runtime()
         .execute(request(
             "true &&# adjacent\n",
@@ -131,7 +135,20 @@ async fn comments_and_empty_scripts_preserve_execution_contract() {
             state.path().into(),
         ))
         .await
-        .is_err());
+    {
+        Ok(result) => result,
+        Err(error) => {
+            assert_eq!(&error.code, &ErrorCode::ParseError);
+            return;
+        }
+    };
+    assert_eq!(incomplete.outcome, ExecutionOutcome::Failed);
+    assert_eq!(
+        incomplete.runtime_error.as_ref().map(|e| e.code.clone()),
+        Some(ErrorCode::ParseError)
+    );
+    assert!(incomplete.stdout.retained.is_empty());
+    assert!(incomplete.stderr.retained.is_empty());
 }
 
 #[tokio::test]
