@@ -844,6 +844,206 @@ async fn granted_external_process_runs_with_ordered_evidence() {
 }
 
 #[tokio::test]
+async fn c19_external_process_observes_shell_environment_and_cwd() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let child_cwd = workspace.path().join("Child Cwd");
+    std::fs::create_dir_all(&child_cwd).unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            resolution: CapabilityResolution::Granted(CapabilityGrant {
+                command: "tool".into(),
+                executable: executable.clone(),
+                sha256: file_sha256(&executable),
+                environment: BTreeMap::from([
+                    ("FLINT_C19_PROBE".into(), "1".into()),
+                    ("FLINT_C19_OVERRIDE".into(), "capability".into()),
+                    ("FLINT_C19_GRANT_ONLY".into(), "grant".into()),
+                    ("PATH".into(), "capability-path".into()),
+                ]),
+            }),
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let mut execution = request(
+        "FLINT_C19_PREFIX=command tool external_process_probe_child --exact --nocapture",
+        &child_cwd,
+        state.path(),
+    );
+    execution.environment = BTreeMap::from([
+        ("FLINT_C19_BASE".into(), "request".into()),
+        ("FLINT_C19_EMPTY".into(), String::new()),
+        ("FLINT_C19_OVERRIDE".into(), "request".into()),
+        ("PATH".into(), "hostile-request-path".into()),
+    ]);
+
+    let result = runtime.execute(execution).await.unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{:?}", result.runtime_error);
+    let output = String::from_utf8_lossy(&result.stdout.retained);
+    let report = c19_report(&output);
+    assert_eq!(
+        Path::new(report["cwd"].as_str().unwrap()).canonicalize().unwrap(),
+        child_cwd.canonicalize().unwrap()
+    );
+    assert_eq!(
+        Path::new(report["cwd"].as_str().unwrap()).file_name().unwrap(),
+        "Child Cwd"
+    );
+    assert_eq!(
+        report["argv"],
+        serde_json::json!(["external_process_probe_child", "--exact", "--nocapture"])
+    );
+    assert_eq!(report["env"]["FLINT_C19_BASE"], "request");
+    assert_eq!(report["env"]["FLINT_C19_EMPTY"], "");
+    assert!(report["env"]["FLINT_C19_MISSING"].is_null());
+    assert_eq!(report["env"]["FLINT_C19_PREFIX"], "command");
+    assert_eq!(report["env"]["FLINT_C19_OVERRIDE"], "capability");
+    assert_eq!(report["env"]["FLINT_C19_GRANT_ONLY"], "grant");
+    assert_eq!(report["env"]["PATH"], "capability-path");
+}
+
+#[tokio::test]
+async fn c19_shell_environment_reaches_pipeline_substitution_and_xargs_children() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            resolution: CapabilityResolution::Granted(CapabilityGrant {
+                command: "tool".into(),
+                executable: executable.clone(),
+                sha256: file_sha256(&executable),
+                environment: BTreeMap::from([
+                    ("FLINT_C19_PROBE".into(), "1".into()),
+                    ("PATH".into(), "capability-path".into()),
+                ]),
+            }),
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+
+    for (script, expected) in [
+        (
+            "FLINT_C19_PREFIX=pipeline tool external_process_probe_child --exact --nocapture | cat",
+            "pipeline",
+        ),
+        (
+            "echo \"$(FLINT_C19_PREFIX=substitution tool external_process_probe_child --exact --nocapture)\"",
+            "substitution",
+        ),
+        (
+            "printf 'external_process_probe_child --exact --nocapture' | FLINT_C19_PREFIX=xargs xargs tool",
+            "xargs",
+        ),
+    ] {
+        let result = runtime
+            .execute(request(script, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{script}: {:?}", result.runtime_error);
+        let output = String::from_utf8_lossy(&result.stdout.retained);
+        let report = c19_report(&output);
+        assert_eq!(report["env"]["FLINT_C19_PREFIX"], expected, "{script}");
+        assert_eq!(
+            Path::new(report["cwd"].as_str().unwrap()).canonicalize().unwrap(),
+            workspace.path().canonicalize().unwrap(),
+            "{script}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn c19_export_and_unset_handoffs_reach_external_processes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let runtime = build_runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        MultiGrantResolver {
+            requests,
+            granted: BTreeSet::from(["tool".to_string()]),
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let mut execution = request(
+        "export FLINT_C19_EXPORTED=exported; unset FLINT_C19_REMOVE; tool external_process_probe_child --exact --nocapture",
+        workspace.path(),
+        state.path(),
+    );
+    execution.environment = BTreeMap::from([
+        ("FLINT_C19_PROBE".into(), "1".into()),
+        ("FLINT_C19_REMOVE".into(), "remove-me".into()),
+    ]);
+
+    let result = runtime.execute(execution).await.unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{:?}", result.runtime_error);
+    let output = String::from_utf8_lossy(&result.stdout.retained);
+    let report = c19_report(&output);
+    assert_eq!(report["env"]["FLINT_C19_EXPORTED"], "exported", "report: {report}");
+    assert!(report["env"]["FLINT_C19_REMOVE"].is_null());
+}
+
+#[tokio::test]
+async fn c19_request_path_does_not_execute_an_ungranted_program() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let path_dir = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let hostile_name = if cfg!(windows) { "ambient-tool.exe" } else { "ambient-tool" };
+    let hostile_executable = path_dir.path().join(hostile_name);
+    std::fs::copy(&executable, &hostile_executable).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hostile_executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: requests.clone(),
+            resolution: CapabilityResolution::Unknown,
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let mut execution = request(
+        &format!("{hostile_name} external_process_probe_child --exact --nocapture"),
+        workspace.path(),
+        state.path(),
+    );
+    execution.environment = BTreeMap::from([
+        ("FLINT_C19_PROBE".into(), "1".into()),
+        ("PATH".into(), path_dir.path().to_string_lossy().into_owned()),
+    ]);
+
+    let result = runtime.execute(execution).await.unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Denied);
+    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::CapabilityUnknown);
+    assert!(!String::from_utf8_lossy(&result.stdout.retained).contains("FLINT_C19_REPORT="));
+    assert_eq!(requests.lock().unwrap()[0].command, hostile_name);
+}
+
+#[tokio::test]
 async fn capability_digest_drift_fails_before_spawn() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
@@ -1021,6 +1221,39 @@ fn external_process_probe_child() {
     if std::env::var_os("FLINT_EXTERNAL_PROBE").is_some() {
         println!("FLINT_EXTERNAL_PROCESS_OK");
     }
+    if std::env::var_os("FLINT_C19_PROBE").is_some() {
+        let keys = [
+            "FLINT_C19_BASE",
+            "FLINT_C19_EMPTY",
+            "FLINT_C19_MISSING",
+            "FLINT_C19_PREFIX",
+            "FLINT_C19_EXPORTED",
+            "FLINT_C19_REMOVE",
+            "FLINT_C19_OVERRIDE",
+            "FLINT_C19_GRANT_ONLY",
+            "PATH",
+        ];
+        let env = keys
+            .into_iter()
+            .map(|key| (key, std::env::var(key).ok()))
+            .collect::<BTreeMap<_, _>>();
+        println!(
+            "FLINT_C19_REPORT={}",
+            serde_json::json!({
+                "argv": std::env::args().skip(1).collect::<Vec<_>>(),
+                "cwd": std::env::current_dir().unwrap().to_string_lossy(),
+                "env": env,
+            })
+        );
+    }
+}
+
+fn c19_report(output: &str) -> serde_json::Value {
+    let report = output
+        .lines()
+        .find_map(|line| line.split_once("FLINT_C19_REPORT=").map(|(_, report)| report))
+        .expect("controlled external process report");
+    serde_json::from_str(report).unwrap()
 }
 
 #[test]

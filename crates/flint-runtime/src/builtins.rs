@@ -9,6 +9,8 @@ pub const FOUNDATION_BUILTINS: &[&str] = &[
     "echo",
     "pwd",
     "cd",
+    "export",
+    "unset",
     "cat",
     "ls",
     "mkdir",

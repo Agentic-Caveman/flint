@@ -903,17 +903,7 @@ async fn execute_request(
                             evidence,
                         ).into());
                     }
-                    let mut environment: BTreeMap<OsString, OsString> = request
-                        .environment
-                        .iter()
-                        .map(|(key, value)| (key.into(), value.into()))
-                        .collect();
-                    environment.extend(
-                        grant
-                            .environment
-                            .iter()
-                            .map(|(key, value)| (key.into(), value.into())),
-                    );
+                    let environment = external_process_environment(&command_variables, &grant.environment);
                     // Debit the REQUEST-wide budget: nested substitutions
                     // draw on the same allowance as flat commands.
                     if budget.processes.load(Ordering::Relaxed) >= request.limits.process_count {
@@ -1329,6 +1319,7 @@ async fn execute_request(
                                     &plan.command,
                                     &invocation,
                                     &pipeline_cwd,
+                                    &command_variables,
                                     &request,
                                     &services,
                                     &events,
@@ -1353,6 +1344,25 @@ async fn execute_request(
                                 if result.code != 0 { break; }
                             }
                             combined
+                        }
+                    } else if name == "export" || name == "unset" {
+                        if name == "export" {
+                            for arg in &args {
+                                if let Some((key, value)) = arg.split_once('=') {
+                                    command_variables.insert(key.to_string(), value.to_string());
+                                }
+                            }
+                        } else {
+                            for key in &args {
+                                command_variables.remove(key);
+                            }
+                        }
+                        BuiltinOutput {
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            code: 0,
+                            cwd: pipeline_cwd.clone(),
+                            mutations: Vec::new(),
                         }
                     } else { match run_builtin_with_effects(&name, &args, &command_input, &pipeline_cwd, &filesystem, &effects) {
                         Ok(result) => result,
@@ -2957,6 +2967,7 @@ async fn run_xargs_capability(
     command: &str,
     args: &[String],
     cwd: &std::path::Path,
+    shell_environment: &BTreeMap<String, String>,
     request: &ExecutionRequest,
     services: &RuntimeServices,
     events: &broadcast::Sender<RuntimeEvent>,
@@ -3081,12 +3092,7 @@ async fn run_xargs_capability(
         .construct("process_count"));
     }
     budget.processes.fetch_add(1, Ordering::Relaxed);
-    let mut environment: BTreeMap<OsString, OsString> = request
-        .environment
-        .iter()
-        .map(|(key, value)| (key.into(), value.into()))
-        .collect();
-    environment.extend(grant.environment.iter().map(|(key, value)| (key.into(), value.into())));
+    let environment = external_process_environment(shell_environment, &grant.environment);
     let process = crate::process::run(
         crate::process::ProcessSpec {
             executable: grant.executable,
@@ -3116,6 +3122,22 @@ async fn run_xargs_capability(
         cwd: cwd.to_path_buf(),
         mutations: Vec::new(),
     })
+}
+
+fn external_process_environment(
+    shell_environment: &BTreeMap<String, String>,
+    capability_environment: &BTreeMap<String, String>,
+) -> BTreeMap<OsString, OsString> {
+    let mut environment: BTreeMap<OsString, OsString> = shell_environment
+        .iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+    environment.extend(
+        capability_environment
+            .iter()
+            .map(|(key, value)| (key.into(), value.into())),
+    );
+    environment
 }
 
 #[derive(Clone)]
