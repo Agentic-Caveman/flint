@@ -5,25 +5,77 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) fn create_zip(mut files: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<u8>, FlintError> {
-    sort_files(&mut files);
+pub(crate) fn create_zip(entries: Vec<ArchiveEntry>) -> Result<Vec<u8>, FlintError> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    for (name, bytes) in files { writer.start_file(path_text(&name)?, options).map_err(archive_error)?; writer.write_all(&bytes).map_err(archive_error)?; }
+    for entry in entries {
+        match entry {
+            ArchiveEntry::Directory(name) => {
+                let options = zip::write::SimpleFileOptions::default()
+                    .last_modified_time(zip::DateTime::default())
+                    .unix_permissions(0o755);
+                writer
+                    .add_directory(path_text(&name)?, options)
+                    .map_err(archive_error)?;
+            }
+            ArchiveEntry::File(name, bytes) => {
+                let options = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .last_modified_time(zip::DateTime::default())
+                    .unix_permissions(0o644);
+                writer
+                    .start_file(path_text(&name)?, options)
+                    .map_err(archive_error)?;
+                writer.write_all(&bytes).map_err(archive_error)?;
+            }
+        }
+    }
     Ok(writer.finish().map_err(archive_error)?.into_inner())
 }
 
-pub(crate) fn create_tar(mut files: Vec<(PathBuf, Vec<u8>)>, gzip: bool) -> Result<Vec<u8>, FlintError> {
-    sort_files(&mut files);
+pub(crate) fn create_tar(entries: Vec<ArchiveEntry>, gzip: bool) -> Result<Vec<u8>, FlintError> {
     let mut builder = tar::Builder::new(Vec::new());
-    for (name, bytes) in files {
-        let mut header = tar::Header::new_gnu(); header.set_size(bytes.len() as u64); header.set_mode(0o644); header.set_cksum();
-        builder.append_data(&mut header, name, bytes.as_slice()).map_err(archive_error)?;
+    builder.mode(tar::HeaderMode::Deterministic);
+    for entry in entries {
+        match entry {
+            ArchiveEntry::Directory(name) => {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_size(0);
+                header.set_mode(0o755);
+                header.set_mtime(0);
+                header.set_cksum();
+                let mut name = path_text(&name)?;
+                if !name.ends_with('/') {
+                    name.push('/');
+                }
+                builder
+                    .append_data(&mut header, name, std::io::empty())
+                    .map_err(archive_error)?;
+            }
+            ArchiveEntry::File(name, bytes) => {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                header.set_mtime(0);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path_text(&name)?, bytes.as_slice())
+                    .map_err(archive_error)?;
+            }
+        }
     }
     builder.finish().map_err(archive_error)?;
-    let tar = builder.into_inner().map_err(archive_error)?;
-    if !gzip { return Ok(tar); }
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default()); encoder.write_all(&tar).map_err(archive_error)?; encoder.finish().map_err(archive_error)
+    let mut tar = builder.into_inner().map_err(archive_error)?;
+    const RECORD_SIZE: usize = 512 * 20;
+    if tar.len() % RECORD_SIZE != 0 {
+        tar.resize(tar.len().div_ceil(RECORD_SIZE) * RECORD_SIZE, 0);
+    }
+    if !gzip {
+        return Ok(tar);
+    }
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&tar).map_err(archive_error)?;
+    encoder.finish().map_err(archive_error)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,10 +162,6 @@ fn finish_plan(entries: BTreeMap<PathBuf, PlannedEntry>) -> Result<Vec<ArchiveEn
         PlannedEntry::Directory => ArchiveEntry::Directory(path),
         PlannedEntry::File(bytes) => ArchiveEntry::File(path, bytes),
     }).collect())
-}
-
-fn sort_files(files: &mut [(PathBuf, Vec<u8>)]) {
-    files.sort_by(|a, b| a.0.to_string_lossy().as_bytes().cmp(b.0.to_string_lossy().as_bytes()));
 }
 
 fn safe_path(raw: &str) -> Result<PathBuf, FlintError> {

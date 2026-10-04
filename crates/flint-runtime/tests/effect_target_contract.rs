@@ -7,10 +7,13 @@ use flint_runtime::{
     HostError, PolicyDecision, PolicyEngine, RuntimeEvent, WorkspaceMutationEvent,
     WorkspaceMutationSink,
 };
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
 
 fn request(script: &str, cwd: &Path, state_root: &Path) -> ExecutionRequest {
     ExecutionRequest {
@@ -354,6 +357,232 @@ async fn archive_creation_preserves_nested_members_for_zip_and_tar() {
             std::fs::read(workspace.path().join(member)).unwrap(),
             b"nested payload",
             "archive member: {member}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn archive_creation_matches_p05_layout_metadata_and_bytes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let tree = workspace.path().join("tree");
+    std::fs::create_dir_all(tree.join("nested")).unwrap();
+    std::fs::create_dir(tree.join("empty")).unwrap();
+    std::fs::write(tree.join("alpha.txt"), b"alpha\n").unwrap();
+    std::fs::write(tree.join("nested/beta.bin"), [0x42, 0x00, 0xff, 0x0a]).unwrap();
+    std::fs::write(tree.join("nested/gamma.txt"), b"gamma\n").unwrap();
+
+    for path in [
+        tree.join("alpha.txt"),
+        tree.join("nested/beta.bin"),
+        tree.join("nested/gamma.txt"),
+    ] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(981_173_106)),
+            )
+            .unwrap();
+    }
+
+    let commands = |stamp: &str| {
+        format!(
+            "zip tree-{stamp}.zip tree; tar -cf tree-{stamp}.tar tree; tar -czf tree-{stamp}.tgz tree; \
+             zip empty-{stamp}.zip tree/empty; tar -cf empty-{stamp}.tar tree/empty; tar -czf empty-{stamp}.tgz tree/empty; \
+             zip multiple-{stamp}.zip tree/nested/gamma.txt tree/alpha.txt; \
+             tar -cf multiple-{stamp}.tar tree/nested/gamma.txt tree/alpha.txt; \
+             tar -czf multiple-{stamp}.tgz tree/nested/gamma.txt tree/alpha.txt"
+        )
+    };
+    let result = runtime("never-denied.txt", Arc::new(Mutex::new(Vec::new())))
+        .execute(request(&commands("a"), workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.outcome,
+        ExecutionOutcome::Completed,
+        "{:?}",
+        result.runtime_error
+    );
+
+    // Code Dweller's P05 hashes pin the shared Flint serialization profile.
+    let expected_hashes = [
+        (
+            "tree-a.zip",
+            "222009bf0351f9faf955ff2c499fb01ffdbaffb53d5db7c25bb1c2170b4613aa",
+        ),
+        (
+            "empty-a.zip",
+            "9732a07d0063593ed482f3492fa1cc42b50819f6dd99ec46a6f49c2bca2aa1c4",
+        ),
+        (
+            "multiple-a.zip",
+            "abcc35ec51bf7174b992402563811165c085e45dd4420b7cf13440f2e4628214",
+        ),
+        (
+            "tree-a.tar",
+            "92b93914e465ea2b1619f7cd6141eb8bf6546a1e59203af9eb9d65ea12772a64",
+        ),
+        (
+            "empty-a.tar",
+            "65c8955d74f5025bd8b4a50d9f150ab9db49c2f92d28aff11cefc24e1f36cd44",
+        ),
+        (
+            "multiple-a.tar",
+            "b3e57cd75cddec92654bbb4d21d691d165fdb36f042ce1eec57a78760bd21250",
+        ),
+        (
+            "tree-a.tgz",
+            "ae8eb26523d444e3ca06b219c70dadcefa47d0888521ea6e9b23f5b78e21cb84",
+        ),
+        (
+            "empty-a.tgz",
+            "fba05767b47a93c55eba9d87a0e17b7f1d12c5c996b8e59d40fe74029c78ef05",
+        ),
+        (
+            "multiple-a.tgz",
+            "f2c54c6ee4c59ad1d27f35ea58f696a9b61c1ea0d52d2a5b6aaaf010031caf97",
+        ),
+    ];
+    for (name, expected) in expected_hashes {
+        let bytes = std::fs::read(workspace.path().join(name)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected, "{name}");
+    }
+
+    let expected_tree = [
+        "tree/",
+        "tree/alpha.txt",
+        "tree/empty/",
+        "tree/nested/",
+        "tree/nested/beta.bin",
+        "tree/nested/gamma.txt",
+    ];
+    let zip_bytes = std::fs::read(workspace.path().join("tree-a.zip")).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&zip_bytes)).unwrap();
+    let zip_names = (0..zip.len())
+        .map(|index| zip.by_index(index).unwrap().name().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(zip_names, expected_tree);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&zip_bytes)).unwrap();
+    for index in 0..zip.len() {
+        let entry = zip.by_index(index).unwrap();
+        let (mode, compression) = if entry.is_dir() {
+            (0o40755, zip::CompressionMethod::Stored)
+        } else {
+            (0o100644, zip::CompressionMethod::Deflated)
+        };
+        assert_eq!(entry.unix_mode(), Some(mode), "{}", entry.name());
+        assert_eq!(
+            entry.last_modified(),
+            Some(zip::DateTime::default()),
+            "{}",
+            entry.name()
+        );
+        assert_eq!(entry.compression(), compression, "{}", entry.name());
+    }
+
+    let tar_bytes = std::fs::read(workspace.path().join("tree-a.tar")).unwrap();
+    assert_eq!(tar_entry_names(&tar_bytes), expected_tree);
+    assert_tar_metadata_and_padding(&tar_bytes);
+    assert_eq!(
+        zip_entry_names(&std::fs::read(workspace.path().join("empty-a.zip")).unwrap()),
+        ["tree/empty/"]
+    );
+    assert_eq!(
+        tar_entry_names(&std::fs::read(workspace.path().join("empty-a.tar")).unwrap()),
+        ["tree/empty/"]
+    );
+    let expected_multiple = ["tree/nested/gamma.txt", "tree/alpha.txt"];
+    assert_eq!(
+        zip_entry_names(&std::fs::read(workspace.path().join("multiple-a.zip")).unwrap()),
+        expected_multiple
+    );
+    assert_eq!(
+        tar_entry_names(&std::fs::read(workspace.path().join("multiple-a.tar")).unwrap()),
+        expected_multiple
+    );
+
+    let gzip_bytes = std::fs::read(workspace.path().join("tree-a.tgz")).unwrap();
+    assert_eq!(
+        &gzip_bytes[..10],
+        &[0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff]
+    );
+    let mut decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(gzip_bytes));
+    let mut decompressed = Vec::new();
+    decoder.read_to_end(&mut decompressed).unwrap();
+    assert_eq!(decompressed, tar_bytes);
+
+    for path in [
+        tree.join("alpha.txt"),
+        tree.join("nested/beta.bin"),
+        tree.join("nested/gamma.txt"),
+    ] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(1_720_429_811)),
+            )
+            .unwrap();
+    }
+    let result = runtime("never-denied.txt", Arc::new(Mutex::new(Vec::new())))
+        .execute(request(&commands("b"), workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.outcome,
+        ExecutionOutcome::Completed,
+        "{:?}",
+        result.runtime_error
+    );
+    for (name, _) in expected_hashes {
+        let changed_name = name.replace("-a.", "-b.");
+        assert_eq!(
+            std::fs::read(workspace.path().join(name)).unwrap(),
+            std::fs::read(workspace.path().join(changed_name)).unwrap(),
+            "archive bytes must not change with source timestamps: {name}"
+        );
+    }
+}
+
+fn zip_entry_names(bytes: &[u8]) -> Vec<String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    (0..archive.len())
+        .map(|index| archive.by_index(index).unwrap().name().to_owned())
+        .collect()
+}
+
+fn tar_entry_names(bytes: &[u8]) -> Vec<String> {
+    tar::Archive::new(std::io::Cursor::new(bytes))
+        .entries()
+        .unwrap()
+        .map(|entry| String::from_utf8(entry.unwrap().path_bytes().into_owned()).unwrap())
+        .collect()
+}
+
+fn assert_tar_metadata_and_padding(bytes: &[u8]) {
+    assert_eq!(bytes.len() % 10_240, 0);
+    assert!(bytes[bytes.len() - 1_024..].iter().all(|byte| *byte == 0));
+    for entry in tar::Archive::new(std::io::Cursor::new(bytes))
+        .entries()
+        .unwrap()
+    {
+        let entry = entry.unwrap();
+        let header = entry.header();
+        assert!(header.as_bytes()[108..124].iter().all(|byte| *byte == 0));
+        assert_eq!(header.mtime().unwrap(), 0);
+        assert_eq!(
+            header.mode().unwrap(),
+            if header.entry_type().is_dir() {
+                0o755
+            } else {
+                0o644
+            }
         );
     }
 }

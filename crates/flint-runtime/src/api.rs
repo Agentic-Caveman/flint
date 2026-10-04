@@ -2106,8 +2106,13 @@ enum ArchivePlan {
 
 #[derive(Default)]
 struct AuthorizedArchiveCollection {
-    members: Vec<(PathBuf, PathBuf)>,
+    entries: Vec<AuthorizedArchiveEntry>,
     directories: BTreeMap<PathBuf, Vec<PathBuf>>,
+}
+
+enum AuthorizedArchiveEntry {
+    Directory(PathBuf),
+    File { source: PathBuf, name: PathBuf },
 }
 
 impl ArchivePlan {
@@ -2400,12 +2405,12 @@ async fn collect_authorized_archive_entries(
 
     let mut collection = AuthorizedArchiveCollection::default();
     let mut pending = Vec::new();
-    for raw in sources {
+    for raw in sources.iter().rev() {
         let source = filesystem.resolve_existing(cwd, Path::new(raw))?;
-        let name = Path::new(raw)
-            .file_name()
-            .map(PathBuf::from)
-            .ok_or_else(|| crate::archive::unsafe_entry(raw))?;
+        let name = PathBuf::from(raw.trim_end_matches(['/', '\\']));
+        if name.file_name().is_none() {
+            return Err(crate::archive::unsafe_entry(raw));
+        }
         pending.push((source, name, true));
     }
 
@@ -2432,6 +2437,9 @@ async fn collect_authorized_archive_entries(
         if metadata.is_dir() {
             let children = filesystem.read_dir(cwd, &source)?;
             collection
+                .entries
+                .push(AuthorizedArchiveEntry::Directory(name.clone()));
+            collection
                 .directories
                 .insert(source.clone(), children.clone());
             for child in children.into_iter().rev() {
@@ -2442,7 +2450,11 @@ async fn collect_authorized_archive_entries(
                 pending.push((child, name.join(child_name), false));
             }
         } else if metadata.is_file() {
-            collection.members.push((source, name));
+            collection
+                .entries
+                .push(AuthorizedArchiveEntry::File { source, name });
+        } else {
+            return Err(crate::archive::unsafe_entry(&source.to_string_lossy()));
         }
     }
     Ok(collection)
@@ -2586,15 +2598,22 @@ async fn collect_authorized_du_traversal(
     Ok(snapshot)
 }
 
-fn read_authorized_archive_files(
+fn read_authorized_archive_entries(
     collection: &AuthorizedArchiveCollection,
     cwd: &Path,
     filesystem: &crate::filesystem::FileSystem,
-) -> Result<Vec<(PathBuf, Vec<u8>)>, FlintError> {
+) -> Result<Vec<crate::archive::ArchiveEntry>, FlintError> {
     collection
-        .members
+        .entries
         .iter()
-        .map(|(source, name)| Ok((name.clone(), filesystem.read(cwd, source)?)))
+        .map(|entry| match entry {
+            AuthorizedArchiveEntry::Directory(name) => {
+                Ok(crate::archive::ArchiveEntry::Directory(name.clone()))
+            }
+            AuthorizedArchiveEntry::File { source, name } => Ok(
+                crate::archive::ArchiveEntry::File(name.clone(), filesystem.read(cwd, source)?),
+            ),
+        })
         .collect()
 }
 
@@ -2742,8 +2761,8 @@ fn run_archive_builtin(
             let authorized_sources = authorized_sources.ok_or_else(|| {
                 FlintError::new(ErrorCode::InternalError, "archive inputs were not authorized")
             })?;
-            let files = read_authorized_archive_files(authorized_sources, cwd, filesystem)?;
-            let bytes = crate::archive::create_zip(files)?;
+            let entries = read_authorized_archive_entries(authorized_sources, cwd, filesystem)?;
+            let bytes = crate::archive::create_zip(entries)?;
             validate_archive_entry_set(authorized_sources, cwd, filesystem)?;
             result.mutations.push(filesystem.write(cwd, std::path::Path::new(archive), &bytes, false)?);
         }
@@ -2755,8 +2774,8 @@ fn run_archive_builtin(
             let authorized_sources = authorized_sources.ok_or_else(|| {
                 FlintError::new(ErrorCode::InternalError, "archive inputs were not authorized")
             })?;
-            let files = read_authorized_archive_files(authorized_sources, cwd, filesystem)?;
-            let bytes = crate::archive::create_tar(files, *gzip)?;
+            let entries = read_authorized_archive_entries(authorized_sources, cwd, filesystem)?;
+            let bytes = crate::archive::create_tar(entries, *gzip)?;
             validate_archive_entry_set(authorized_sources, cwd, filesystem)?;
             result.mutations.push(filesystem.write(cwd, std::path::Path::new(archive), &bytes, false)?);
         }
@@ -3112,8 +3131,8 @@ impl PolicyEngine for () {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_archive_plan, run_archive_builtin, AuthorizedArchiveCollection, BuiltinEffects,
-        ExecutionLimits,
+        parse_archive_plan, run_archive_builtin, AuthorizedArchiveCollection,
+        AuthorizedArchiveEntry, BuiltinEffects, ExecutionLimits,
     };
     use crate::filesystem::FileSystem;
 
@@ -3146,10 +3165,10 @@ mod tests {
         authorized[1] = "denied.txt".into();
         assert_eq!(authorized, vec!["other.tar", "denied.txt"]);
         let authorized_sources = AuthorizedArchiveCollection {
-            members: vec![(
-                workspace.path().join("allowed.txt"),
-                std::path::PathBuf::from("allowed.txt"),
-            )],
+            entries: vec![AuthorizedArchiveEntry::File {
+                source: workspace.path().join("allowed.txt"),
+                name: std::path::PathBuf::from("allowed.txt"),
+            }],
             directories: Default::default(),
         };
         let result = run_archive_builtin(
