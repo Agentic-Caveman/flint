@@ -20,6 +20,318 @@ async fn serve_once(response: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) 
     (format!("http://{address}/body"), server)
 }
 
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut request = Vec::new();
+    loop {
+        let mut chunk = [0; 1024];
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "request ended before its body");
+        request.extend_from_slice(&chunk[..read]);
+        if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+            let header_end = end + 4;
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+            let length = headers.lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap_or("0").trim().parse::<usize>().unwrap();
+            if request.len() >= header_end + length { return request; }
+        }
+    }
+}
+
+#[tokio::test]
+async fn c52_fetch_sends_method_header_and_body() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/body", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_http_request(&mut stream).await;
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK").await.unwrap();
+        request
+    });
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+    }).await.unwrap();
+
+    let result = host.runtime().execute(request(
+        format!("fetch -X PATCH -H 'X-Probe: yes' -d payload {url}"),
+        workspace.path(), state.path(),
+    )).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert_eq!(result.stdout.retained, b"OK");
+    let wire = String::from_utf8(server.await.unwrap()).unwrap();
+    assert!(wire.starts_with("PATCH /body HTTP/1.1\r\n"), "{wire}");
+    assert!(wire.to_ascii_lowercase().contains("\r\nx-probe: yes\r\n"), "{wire}");
+    assert!(wire.to_ascii_lowercase().contains("\r\ncontent-type: application/x-www-form-urlencoded\r\n"), "{wire}");
+    assert!(wire.ends_with("\r\n\r\npayload"), "{wire}");
+    let evidence = result.evidence.iter().find(|event| event.kind == "fetch_response").unwrap();
+    assert_eq!(evidence.fields["method"], serde_json::json!("PATCH"));
+}
+
+#[tokio::test]
+async fn c52_explicit_content_type_wins_in_either_argument_order() {
+    for flags in [
+        "-d payload -H 'Content-Type: text/plain'",
+        "-H 'Content-Type: text/plain' -d payload",
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/body", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            request
+        });
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let host = LocalHost::open(LocalHostOptions {
+            workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+        }).await.unwrap();
+
+        let result = host.runtime().execute(request(
+            format!("fetch {flags} {url}"), workspace.path(), state.path(),
+        )).await.unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{flags}: {result:?}");
+        let wire = String::from_utf8(server.await.unwrap()).unwrap().to_ascii_lowercase();
+        assert!(wire.starts_with("post /body http/1.1\r\n"), "{wire}");
+        assert_eq!(wire.matches("\r\ncontent-type:").count(), 1, "{wire}");
+        assert!(wire.contains("\r\ncontent-type: text/plain\r\n"), "{wire}");
+        assert!(wire.ends_with("\r\n\r\npayload"), "{wire}");
+    }
+}
+
+#[tokio::test]
+async fn c52_redirects_preserve_or_rewrite_method_and_body_by_status() {
+    for (redirect, final_method, final_body) in [
+        ("302 Found", "GET", ""),
+        ("307 Temporary Redirect", "PATCH", "payload"),
+        ("308 Permanent Redirect", "PATCH", "payload"),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let start = format!("http://{}/start", listener.local_addr().unwrap());
+        let status = redirect.to_string();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let initial = read_http_request(&mut first).await;
+            first.write_all(format!(
+                "HTTP/1.1 {status}\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ).as_bytes()).await.unwrap();
+            drop(first);
+            let (mut second, _) = listener.accept().await.unwrap();
+            let final_request = read_http_request(&mut second).await;
+            second.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone").await.unwrap();
+            (initial, final_request)
+        });
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let host = LocalHost::open(LocalHostOptions {
+            workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+        }).await.unwrap();
+        let result = host.runtime().execute(request(
+            format!("fetch -X PATCH -d payload {start}"), workspace.path(), state.path(),
+        )).await.unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{redirect}: {result:?}");
+        assert_eq!(result.stdout.retained, b"done", "{redirect}");
+        let (initial, final_request) = server.await.unwrap();
+        let initial = String::from_utf8(initial).unwrap();
+        let final_request = String::from_utf8(final_request).unwrap();
+        assert!(initial.starts_with("PATCH /start HTTP/1.1\r\n"), "{redirect}: {initial}");
+        assert!(initial.ends_with("\r\n\r\npayload"), "{redirect}: {initial}");
+        assert!(final_request.starts_with(&format!("{final_method} /final HTTP/1.1\r\n")), "{redirect}: {final_request}");
+        assert!(final_request.ends_with(&format!("\r\n\r\n{final_body}")), "{redirect}: {final_request}");
+    }
+}
+
+#[tokio::test]
+async fn c52_redirect_to_another_origin_drops_cookie_header() {
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let start = format!("http://{}/start", first.local_addr().unwrap());
+    let target = format!("http://{}/final", second.local_addr().unwrap());
+    let target_for_server = target.clone();
+    let server = tokio::spawn(async move {
+        let (mut initial_stream, _) = first.accept().await.unwrap();
+        let initial = read_http_request(&mut initial_stream).await;
+        initial_stream.write_all(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target_for_server}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ).as_bytes()).await.unwrap();
+        drop(initial_stream);
+        let (mut final_stream, _) = second.accept().await.unwrap();
+        let final_request = read_http_request(&mut final_stream).await;
+        final_stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK").await.unwrap();
+        (initial, final_request)
+    });
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+    }).await.unwrap();
+
+    let result = host.runtime().execute(request(
+        format!("fetch -L -H 'Cookie: session=private' {start}"), workspace.path(), state.path(),
+    )).await.unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.stdout.retained, b"OK");
+    let (initial, final_request) = server.await.unwrap();
+    let initial = String::from_utf8(initial).unwrap().to_ascii_lowercase();
+    let final_request = String::from_utf8(final_request).unwrap().to_ascii_lowercase();
+    assert!(initial.contains("\r\ncookie: session=private\r\n"), "{initial}");
+    assert!(!final_request.contains("\r\ncookie:"), "{final_request}");
+    let evidence = result.evidence.iter().find(|event| event.kind == "fetch_response").unwrap();
+    assert_eq!(evidence.fields["hops"], serde_json::json!([start, target]));
+}
+
+#[tokio::test]
+async fn c52_request_timeout_is_a_shell_failure_without_output_mutation() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/stalled", listener.local_addr().unwrap());
+    let (keep_open, wait) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_http_request(&mut stream).await;
+        let _ = wait.await;
+    });
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+    }).await.unwrap();
+    std::fs::write(workspace.path().join("body.txt"), b"old").unwrap();
+
+    let result = host.runtime().execute(request(
+        format!("fetch -m 0.2 -o body.txt {url}"), workspace.path(), state.path(),
+    )).await.unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.shell_exit_code, Some(7));
+    assert!(String::from_utf8_lossy(&result.stderr.retained).to_ascii_lowercase().contains("timed out"), "{result:?}");
+    assert_eq!(std::fs::read(workspace.path().join("body.txt")).unwrap(), b"old");
+    server.abort();
+    drop(keep_open);
+}
+
+#[tokio::test]
+async fn c52_invalid_timeout_and_credential_headers_refuse_before_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/refused", listener.local_addr().unwrap());
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+    }).await.unwrap();
+
+    for (script, code, outcome) in [
+        (format!("fetch -m NaN {url}"), flint_core::ErrorCode::ExecutionFailed, ExecutionOutcome::Failed),
+        (format!("fetch -H invalid {url}"), flint_core::ErrorCode::ExecutionFailed, ExecutionOutcome::Failed),
+        (format!("fetch -H 'Bad Name: value' {url}"), flint_core::ErrorCode::ExecutionFailed, ExecutionOutcome::Failed),
+        (format!("fetch -X 'BAD METHOD' {url}"), flint_core::ErrorCode::ExecutionFailed, ExecutionOutcome::Failed),
+        ("fetch -m".into(), flint_core::ErrorCode::ExecutionFailed, ExecutionOutcome::Failed),
+        ("fetch -o".into(), flint_core::ErrorCode::ExecutionFailed, ExecutionOutcome::Failed),
+        (format!("fetch -H 'Authorization: Bearer secret' {url}"), flint_core::ErrorCode::PolicyDenied, ExecutionOutcome::Denied),
+        (format!("fetch -H 'Proxy-Authorization: secret' {url}"), flint_core::ErrorCode::PolicyDenied, ExecutionOutcome::Denied),
+        (format!("fetch -m 0.05 -H 'X-Api-Key: {{{{secret:ref-0123abcd}}}}' {url}"), flint_core::ErrorCode::PolicyDenied, ExecutionOutcome::Denied),
+        (format!("fetch -m 0.05 -d '{{{{secret:ref-0123abcd}}}}' {url}"), flint_core::ErrorCode::PolicyDenied, ExecutionOutcome::Denied),
+        (format!("fetch -m 0.05 {url}/{{{{secret:ref-0123abcd}}}}"), flint_core::ErrorCode::PolicyDenied, ExecutionOutcome::Denied),
+    ] {
+        let result = host.runtime().execute(request(script.clone(), workspace.path(), state.path())).await.unwrap();
+        assert_eq!(result.outcome, outcome, "{script}: {result:?}");
+        assert_eq!(result.runtime_error.unwrap().code, code);
+    }
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+}
+
+#[tokio::test]
+async fn c52_missing_url_is_an_ordinary_shell_failure() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+    }).await.unwrap();
+
+    let result = host.runtime().execute(request(
+        "fetch".into(), workspace.path(), state.path(),
+    )).await.unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.shell_exit_code, Some(1));
+    assert_eq!(result.stderr.retained, b"fetch: missing URL\n");
+    assert!(result.runtime_error.is_none());
+}
+
+#[tokio::test]
+async fn c52_head_sends_head_and_emits_headers_without_body() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/head", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1024];
+        let read = stream.read(&mut request).await.unwrap();
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Probe: yes\r\nConnection: close\r\n\r\nBODY").await.unwrap();
+        String::from_utf8_lossy(&request[..read]).into_owned()
+    });
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+    }).await.unwrap();
+
+    let result = host.runtime().execute(request(
+        format!("fetch -I {url}"), workspace.path(), state.path(),
+    )).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert!(result.stdout.retained.is_empty());
+    let headers = String::from_utf8(result.stderr.retained.clone()).unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200\r\n"), "{headers}");
+    assert!(headers.contains("\r\nx-probe: yes\r\n"), "{headers}");
+    assert!(server.await.unwrap().starts_with("HEAD /head HTTP/1.1\r\n"));
+    let evidence = result.evidence.iter().find(|event| event.kind == "fetch_response").unwrap();
+    assert_eq!(evidence.fields["method"], serde_json::json!("HEAD"));
+    assert_eq!(evidence.fields["responseBytes"], serde_json::json!(0));
+}
+
+#[tokio::test]
+async fn c52_include_and_fail_modes_route_headers_and_output() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+    }).await.unwrap();
+    let (ok_url, ok_server) = serve_once(response(
+        "200 OK", &["Content-Length: 5", "X-Case: yes", "Connection: close"], b"hello",
+    )).await;
+    let included = host.runtime().execute(request(
+        format!("fetch -i {ok_url}"), workspace.path(), state.path(),
+    )).await.unwrap();
+    ok_server.await.unwrap();
+    assert_eq!(included.outcome, ExecutionOutcome::Completed, "{included:?}");
+    assert_eq!(included.shell_exit_code, Some(0));
+    assert_eq!(included.stdout.retained, b"hello");
+    let header_text = String::from_utf8(included.stderr.retained).unwrap();
+    assert!(header_text.starts_with("HTTP/1.1 200\r\n"), "{header_text}");
+    assert!(header_text.contains("\r\nx-case: yes\r\n"), "{header_text}");
+
+    std::fs::write(workspace.path().join("body.txt"), b"old").unwrap();
+    let (error_url, error_server) = serve_once(response(
+        "404 Not Found", &["Content-Length: 7", "Connection: close"], b"missing",
+    )).await;
+    let failed = host.runtime().execute(request(
+        format!("fetch -f -o body.txt {error_url}"), workspace.path(), state.path(),
+    )).await.unwrap();
+    error_server.await.unwrap();
+    assert_eq!(failed.outcome, ExecutionOutcome::Completed, "{failed:?}");
+    assert_eq!(failed.shell_exit_code, Some(22));
+    assert!(failed.stdout.retained.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr.retained).contains("404"));
+    assert_eq!(std::fs::read(workspace.path().join("body.txt")).unwrap(), b"old");
+    let evidence = failed.evidence.iter().find(|event| event.kind == "fetch_response").unwrap();
+    assert_eq!(evidence.fields["status"], serde_json::json!(404));
+    assert_eq!(evidence.fields["responseBytes"], serde_json::json!(7));
+}
+
 async fn serve_routes(
     routes: Vec<(&'static str, Vec<u8>)>,
 ) -> (String, tokio::task::JoinHandle<Vec<String>>) {

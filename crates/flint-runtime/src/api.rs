@@ -997,9 +997,14 @@ async fn execute_request(
                         match parse_fetch_args(&args) {
                             Ok(plan) => Some(plan),
                             Err(error) => {
+                                let outcome = if matches!(error.code, ErrorCode::NetworkDenied | ErrorCode::PolicyDenied) {
+                                    ExecutionOutcome::Denied
+                                } else {
+                                    ExecutionOutcome::Failed
+                                };
                                 return Ok(failed_result_with_evidence(
                                     id,
-                                    ExecutionOutcome::Failed,
+                                    outcome,
                                     error,
                                     &request.limits,
                                     evidence,
@@ -1138,7 +1143,15 @@ async fn execute_request(
                             }
                         }
                     }
-                    let result = if name == "fetch" {
+                    let result = if name == "fetch" && fetch_plan.as_ref().is_some_and(|plan| plan.url.is_none()) {
+                        BuiltinOutput {
+                            stdout: Vec::new(),
+                            stderr: b"fetch: missing URL\n".to_vec(),
+                            code: 1,
+                            cwd: pipeline_cwd.clone(),
+                            mutations: Vec::new(),
+                        }
+                    } else if name == "fetch" {
                         let fetch = run_fetch_builtin(
                             &id,
                             fetch_plan.as_ref().expect("fetch plan"),
@@ -1192,7 +1205,7 @@ async fn execute_request(
                                         kind: "fetch_response".into(),
                                         fields: BTreeMap::from([
                                             ("command".into(), serde_json::json!("fetch")),
-                                            ("method".into(), serde_json::json!("GET")),
+                                            ("method".into(), serde_json::json!(response.method)),
                                             ("host".into(), serde_json::json!(response.host)),
                                             ("status".into(), serde_json::json!(response.status)),
                                             ("headers".into(), serde_json::json!(response.headers)),
@@ -2641,24 +2654,94 @@ fn validate_archive_entry_set(
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct FetchPlan {
     url: Option<String>,
     output_path: Option<String>,
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+    timeout: Duration,
+    head_only: bool,
+    include_headers: bool,
+    fail_on_http_error: bool,
+}
+
+impl Default for FetchPlan {
+    fn default() -> Self {
+        Self {
+            url: None,
+            output_path: None,
+            method: "GET".into(),
+            headers: Vec::new(),
+            body: None,
+            timeout: Duration::from_secs(30),
+            head_only: false,
+            include_headers: false,
+            fail_on_http_error: false,
+        }
+    }
+}
+
+fn fetch_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, FlintError> {
+    *index += 1;
+    args.get(*index).cloned().ok_or_else(|| FlintError::new(ErrorCode::ExecutionFailed, format!("fetch {flag} requires a value")))
+}
+
+fn reject_unspendable_fetch_handle(value: &str) -> Result<(), FlintError> {
+    if value.contains("{{secret:") {
+        Err(FlintError::new(ErrorCode::PolicyDenied, "standalone fetch cannot spend secret handles in headers, bodies, or URLs"))
+    } else {
+        Ok(())
+    }
 }
 
 fn parse_fetch_args(args: &[String]) -> Result<FetchPlan, FlintError> {
     let mut plan = FetchPlan::default();
     let mut index = 0;
+    let mut explicit_method = false;
     while index < args.len() {
         match args[index].as_str() {
-            "-o" => {
-                index += 1;
-                plan.output_path = Some(
-                    args.get(index)
-                        .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "fetch -o requires a path"))?
-                        .clone(),
-                );
+            "-o" | "--output" => plan.output_path = Some(fetch_value(args, &mut index, "-o")?),
+            "-L" | "--location" => {}
+            "-i" | "--include" => plan.include_headers = true,
+            "-I" | "--head" => { plan.head_only = true; plan.include_headers = true; }
+            "-f" | "--fail" => plan.fail_on_http_error = true,
+            "-X" | "--request" => {
+                plan.method = fetch_value(args, &mut index, "-X")?.to_ascii_uppercase();
+                reqwest::Method::from_bytes(plan.method.as_bytes()).map_err(|error|
+                    FlintError::new(ErrorCode::ExecutionFailed, format!("invalid HTTP method: {error}"))
+                )?;
+                explicit_method = true;
+            }
+            "-H" | "--header" => {
+                let raw = fetch_value(args, &mut index, "-H")?;
+                let (name, value) = raw.split_once(':').ok_or_else(|| FlintError::new(ErrorCode::ExecutionFailed, "fetch -H requires Name: value"))?;
+                let name = name.trim();
+                let value = value.trim();
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|error|
+                    FlintError::new(ErrorCode::ExecutionFailed, format!("invalid header name: {error}"))
+                )?;
+                reqwest::header::HeaderValue::from_str(value).map_err(|error|
+                    FlintError::new(ErrorCode::ExecutionFailed, format!("invalid header value: {error}"))
+                )?;
+                reject_unspendable_fetch_handle(value)?;
+                if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("proxy-authorization") {
+                    return Err(FlintError::new(ErrorCode::PolicyDenied, "standalone fetch cannot spend credential headers"));
+                }
+                plan.headers.push((name.to_string(), value.to_string()));
+            }
+            "-d" | "--data" | "--data-raw" => {
+                let raw = fetch_value(args, &mut index, "-d")?;
+                reject_unspendable_fetch_handle(&raw)?;
+                plan.body = Some(raw.into_bytes());
+                if !explicit_method { plan.method = "POST".into(); }
+            }
+            "-m" | "--max-time" => {
+                let raw = fetch_value(args, &mut index, "-m")?;
+                let seconds: f64 = raw.parse().map_err(|_| FlintError::new(ErrorCode::ExecutionFailed, format!("invalid fetch timeout: {raw}")))?;
+                if !seconds.is_finite() { return Err(FlintError::new(ErrorCode::ExecutionFailed, format!("invalid fetch timeout: {raw}"))); }
+                plan.timeout = Duration::from_secs_f64(seconds.clamp(0.05, 300.0));
             }
             value if value.starts_with('-') => {
                 return Err(FlintError::new(
@@ -2666,10 +2749,16 @@ fn parse_fetch_args(args: &[String]) -> Result<FetchPlan, FlintError> {
                     format!("unsupported option: {value}"),
                 ));
             }
-            value if plan.url.is_none() => plan.url = Some(value.to_string()),
+            value if plan.url.is_none() => {
+                reject_unspendable_fetch_handle(value)?;
+                plan.url = Some(value.to_string());
+            }
             _ => return Err(FlintError::new(ErrorCode::ParseError, "fetch accepts one URL")),
         }
         index += 1;
+    }
+    if plan.body.is_some() && !plan.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
+        plan.headers.push(("Content-Type".into(), "application/x-www-form-urlencoded".into()));
     }
     Ok(plan)
 }
@@ -2682,27 +2771,41 @@ async fn run_fetch_builtin(
     services: &RuntimeServices,
     filesystem: &crate::filesystem::FileSystem,
 ) -> Result<(BuiltinOutput, crate::fetch::FetchResponse), FlintError> {
-    let response = crate::fetch::get(
-        execution_id,
-        plan.url.as_deref().ok_or_else(|| FlintError::new(ErrorCode::ParseError, "fetch requires a URL"))?,
+    let request = crate::fetch::FetchRequest {
+        url: plan.url.clone().ok_or_else(|| FlintError::new(ErrorCode::ParseError, "fetch requires a URL"))?,
+        method: plan.method.clone(),
+        headers: plan.headers.clone(),
+        body: plan.body.clone(),
+        timeout: plan.timeout,
+        head_only: plan.head_only,
+    };
+    let response = crate::fetch::send(
+        execution_id, &request,
         limits.network_response_bytes.min(crate::fetch::RESPONSE_LIMIT_BYTES),
         services.policy.as_ref(),
-    )
-    .await?;
-    let mut bytes = response.bytes.clone();
-    if response.truncated {
-        bytes.extend_from_slice(crate::fetch::TRUNCATION_MARKER.as_bytes());
-    }
+    ).await?;
+    let failed_http = plan.fail_on_http_error && response.status >= 400;
     let mut result = BuiltinOutput {
-        stdout: bytes.clone(),
-        stderr: Vec::new(),
-        code: 0,
-        cwd: cwd.to_path_buf(),
-        mutations: Vec::new(),
+        stdout: Vec::new(), stderr: Vec::new(), code: if failed_http { 22 } else { 0 },
+        cwd: cwd.to_path_buf(), mutations: Vec::new(),
     };
-    if let Some(path) = &plan.output_path {
-        result.mutations.push(filesystem.write(cwd, std::path::Path::new(path), &bytes, false)?);
-        result.stdout.clear();
+    if plan.include_headers {
+        result.stderr.extend_from_slice(format!("HTTP/1.1 {}\r\n", response.status).as_bytes());
+        for (name, value) in &response.headers {
+            result.stderr.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
+        result.stderr.extend_from_slice(b"\r\n");
+    }
+    if failed_http {
+        result.stderr.extend_from_slice(format!("fetch: the requested URL returned error: {}\n", response.status).as_bytes());
+    } else {
+        let mut bytes = response.bytes.clone();
+        if response.truncated { bytes.extend_from_slice(crate::fetch::TRUNCATION_MARKER.as_bytes()); }
+        if let Some(path) = &plan.output_path {
+            result.mutations.push(filesystem.write(cwd, std::path::Path::new(path), &bytes, false)?);
+        } else {
+            result.stdout = bytes;
+        }
     }
     Ok((result, response))
 }
