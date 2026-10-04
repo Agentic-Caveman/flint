@@ -2,7 +2,7 @@ use crate::builtins::{
     interpret_builtin_effects, plan_xargs, run_builtin_with_effects, BuiltinEffects, BuiltinOutput,
     DuEntrySnapshot, DuPlan, DuTargetSnapshot, DuTraversalSnapshot, FOUNDATION_BUILTINS,
 };
-use crate::evidence::EvidenceEvent;
+use crate::evidence::{EvidenceEvent, OperationIdentity};
 use crate::host::{
     AuthorizationRequest, CapabilityProbe, CapabilityRequest, CapabilityResolution,
     CapabilityResolver, EventSink, EvidenceSink, HostError, PolicyDecision, PolicyEngine,
@@ -235,7 +235,6 @@ impl FlintRuntime {
     }
 
     pub async fn start(&self, request: ExecutionRequest) -> Result<ExecutionHandle, FlintError> {
-        let _ = check(&request.script)?;
         let id = execution_id(&request);
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (result_tx, result_rx) = oneshot::channel();
@@ -245,74 +244,157 @@ impl FlintRuntime {
         let task_id = id.clone();
         tokio::spawn(async move {
             let host_events = services.events.clone();
+            let limits = request.limits.clone();
+            let budget = ExecutionBudget::default();
             let started = RuntimeEvent::Started {
                 execution_id: task_id.clone(),
             };
             let _ = public_events.send(started.clone());
-            if let Err(error) = host_events.emit(started).await {
-                let _ = result_tx.send(Err(host_error(error)));
-                return;
-            }
-            let limits = request.limits.clone();
-            let timeout = limits.timeout;
-            let cancel_reason = Arc::new(AtomicU8::new(0));
-            let coordinator_reason = cancel_reason.clone();
-            let (execution_cancel_tx, execution_cancel_rx) = oneshot::channel();
-            let coordinator = tokio::spawn(async move {
-                let deadline = tokio::time::sleep(timeout);
-                tokio::pin!(deadline);
-                tokio::select! {
-                    cancellation = cancel_rx => {
-                        if cancellation.is_ok() {
-                            coordinator_reason.store(1, Ordering::Release);
-                        } else {
-                            deadline.await;
-                            coordinator_reason.store(2, Ordering::Release);
+            let startup_error = host_events.emit(started).await.err().map(host_error);
+            let mut result = if let Some(error) = startup_error {
+                failed_result(
+                    task_id.clone(),
+                    ExecutionOutcome::Failed,
+                    error.cleanup(true),
+                    &limits,
+                )
+            } else if let Err(error) = check(&request.script) {
+                failed_result(
+                    task_id.clone(),
+                    ExecutionOutcome::Failed,
+                    error.cleanup(true),
+                    &limits,
+                )
+            } else {
+                let timeout = limits.timeout;
+                let cancel_reason = Arc::new(AtomicU8::new(0));
+                let coordinator_reason = cancel_reason.clone();
+                let (execution_cancel_tx, execution_cancel_rx) = oneshot::channel();
+                let coordinator = tokio::spawn(async move {
+                    let deadline = tokio::time::sleep(timeout);
+                    tokio::pin!(deadline);
+                    tokio::select! {
+                        cancellation = cancel_rx => {
+                            if cancellation.is_ok() {
+                                coordinator_reason.store(1, Ordering::Release);
+                            } else {
+                                deadline.await;
+                                coordinator_reason.store(2, Ordering::Release);
+                            }
                         }
+                        _ = &mut deadline => coordinator_reason.store(2, Ordering::Release),
                     }
-                    _ = &mut deadline => coordinator_reason.store(2, Ordering::Release),
-                }
-                let _ = execution_cancel_tx.send(());
-            });
-            let result = execute_request(
-                request,
-                task_id.clone(),
-                services,
-                execution_cancel_rx,
-                cancel_reason,
-                public_events.clone(),
-                &ExecutionBudget::default(),
-                0,
-            )
-            .await;
-            coordinator.abort();
-            let final_result = match result {
-                Ok(outcome) => Ok(outcome.result),
-                Err(error) => {
-                    let outcome = match error.code {
-                        ErrorCode::PolicyDenied
-                        | ErrorCode::ApprovalRequired
-                        | ErrorCode::CapabilityRequired
-                        | ErrorCode::CapabilityUnknown
-                        | ErrorCode::NetworkDenied
-                        | ErrorCode::SecretEgressDenied => ExecutionOutcome::Denied,
-                        ErrorCode::TimedOut => ExecutionOutcome::TimedOut,
-                        ErrorCode::Cancelled => ExecutionOutcome::Cancelled,
-                        _ => ExecutionOutcome::Failed,
-                    };
-                    Ok(failed_result(task_id.clone(), outcome, error, &limits))
+                    let _ = execution_cancel_tx.send(());
+                });
+                let execution = execute_request(
+                    request,
+                    task_id.clone(),
+                    services.clone(),
+                    execution_cancel_rx,
+                    cancel_reason,
+                    public_events.clone(),
+                    &budget,
+                    "root".into(),
+                    None,
+                    true,
+                    0,
+                )
+                .await;
+                coordinator.abort();
+                match execution {
+                    Ok(outcome) => outcome.result,
+                    Err(error) => {
+                        let execution_outcome = match error.code {
+                            ErrorCode::PolicyDenied
+                            | ErrorCode::ApprovalRequired
+                            | ErrorCode::CapabilityRequired
+                            | ErrorCode::CapabilityUnknown
+                            | ErrorCode::NetworkDenied
+                            | ErrorCode::SecretEgressDenied => ExecutionOutcome::Denied,
+                            ErrorCode::TimedOut => ExecutionOutcome::TimedOut,
+                            ErrorCode::Cancelled => ExecutionOutcome::Cancelled,
+                            _ => ExecutionOutcome::Failed,
+                        };
+                        let (stdout, stderr) = budget.output_snapshot();
+                        failed_result_with_output_evidence(
+                            task_id.clone(),
+                            execution_outcome,
+                            error.cleanup(true),
+                            &limits,
+                            stdout,
+                            stderr,
+                            budget.evidence_snapshot(),
+                        )
+                    }
                 }
             };
-            if let Ok(ref value) = final_result {
+
+            result.evidence = budget.evidence_snapshot();
+            if result.outcome != ExecutionOutcome::Completed {
+                let (partial_stdout, partial_stderr) = budget.output_snapshot();
+                if result.stdout.observed_bytes == 0 && !partial_stdout.is_empty() {
+                    result.stdout = OutputDescriptor::from_bytes(
+                        &partial_stdout,
+                        limits.stdout_retained_bytes,
+                    );
+                }
+                if result.stderr.observed_bytes == 0 && !partial_stderr.is_empty() {
+                    result.stderr = OutputDescriptor::from_bytes(
+                        &partial_stderr,
+                        limits.stderr_retained_bytes,
+                    );
+                }
+                if let Some(error) = result.runtime_error.take() {
+                    result.runtime_error = Some(error.cleanup(true));
+                }
+                let terminal = EvidenceEvent {
+                    execution_id: task_id.clone(),
+                    sequence: 0,
+                    kind: if matches!(result.outcome, ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut) {
+                        "execution_cancelled"
+                    } else if result.outcome == ExecutionOutcome::Denied {
+                        "execution_denied"
+                    } else {
+                        "execution_failed"
+                    }
+                    .into(),
+                    fields: BTreeMap::from([
+                        ("outcome".into(), serde_json::to_value(&result.outcome).unwrap_or_default()),
+                        ("errorCode".into(), serde_json::to_value(result.runtime_error.as_ref().map(|error| &error.code)).unwrap_or_default()),
+                        ("cleanupComplete".into(), serde_json::Value::Bool(true)),
+                        ("stdout".into(), serde_json::to_value(&result.stdout).unwrap_or_default()),
+                        ("stderr".into(), serde_json::to_value(&result.stderr).unwrap_or_default()),
+                    ]),
+                };
+                let terminal_operation = budget
+                    .active_operation()
+                    .unwrap_or_else(|| OperationIdentity::new("request", None));
+                if let Err(error) = record_evidence(
+                    &services,
+                    &public_events,
+                    &mut result.evidence,
+                    &budget,
+                    &terminal_operation,
+                    terminal,
+                )
+                .await
+                {
+                    result.outcome = ExecutionOutcome::Failed;
+                    result.shell_exit_code = None;
+                    result.runtime_error = Some(error.cleanup(true));
+                }
+            }
+
+            {
                 let finished = RuntimeEvent::Finished {
-                    execution_id: value.execution_id.clone(),
-                    outcome: value.outcome.clone(),
+                    execution_id: result.execution_id.clone(),
+                    outcome: result.outcome.clone(),
                 };
                 let _ = public_events.send(finished.clone());
                 // A terminal host-event failure cannot change an already-complete execution result.
                 let _ = host_events.emit(finished).await;
             }
-            let _ = result_tx.send(final_result);
+            let _ = result_tx.send(Ok(result));
         });
         Ok(ExecutionHandle {
             id,
@@ -380,6 +462,15 @@ struct ExecutionBudget {
     /// time — before anything is persisted or emitted — so nested executions
     /// publish the same globally monotonic sequence they return.
     evidence: AtomicU64,
+    /// The durable prefix shared by nested executions, retained if a later
+    /// fatal error unwinds their local result vectors.
+    evidence_events: Mutex<Vec<EvidenceEvent>>,
+    /// Top-level semantic output completed before a fatal boundary. This is
+    /// independent of the per-stream presentation retention limits.
+    partial_output: Mutex<(Vec<u8>, Vec<u8>)>,
+    /// The last structural operation entered by the request, used to bind a
+    /// terminal failure when dispatch exits before a completion event exists.
+    active_operation: Mutex<Option<OperationIdentity>>,
 }
 
 impl Default for ExecutionBudget {
@@ -389,7 +480,51 @@ impl Default for ExecutionBudget {
             observed_bytes: AtomicU64::new(0),
             mutations: AtomicU64::new(0),
             evidence: AtomicU64::new(0),
+            evidence_events: Mutex::new(Vec::new()),
+            partial_output: Mutex::new((Vec::new(), Vec::new())),
+            active_operation: Mutex::new(None),
         }
+    }
+}
+
+impl ExecutionBudget {
+    fn evidence_snapshot(&self) -> Vec<EvidenceEvent> {
+        self.evidence_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn output_snapshot(&self) -> (Vec<u8>, Vec<u8>) {
+        self.partial_output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn update_partial_output(&self, stdout: &[u8], stderr: &[u8]) {
+        let mut output = self
+            .partial_output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        output.0.clear();
+        output.0.extend_from_slice(stdout);
+        output.1.clear();
+        output.1.extend_from_slice(stderr);
+    }
+
+    fn set_active_operation(&self, operation: OperationIdentity) {
+        *self
+            .active_operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(operation);
+    }
+
+    fn active_operation(&self) -> Option<OperationIdentity> {
+        self.active_operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -427,6 +562,9 @@ async fn execute_request(
     cancel_reason: Arc<AtomicU8>,
     events: broadcast::Sender<RuntimeEvent>,
     budget: &ExecutionBudget,
+    operation_prefix: String,
+    parent_operation_id: Option<String>,
+    capture_partial: bool,
     // The status `$?` starts from. A top-level request starts fresh at 0; a
     // nested command substitution inherits the enclosing shell's last
     // completed pipeline status, exactly as embedded's sub_state clone does.
@@ -443,7 +581,7 @@ async fn execute_request(
     let mut last_code = initial_status;
     let mut evidence = Vec::new();
 
-    for list in ast.lists {
+    for (list_position, list) in ast.lists.iter().enumerate() {
         for (index, pipeline) in std::iter::once(&list.first)
             .chain(list.rest.iter().map(|(_, p)| p))
             .enumerate()
@@ -470,7 +608,12 @@ async fn execute_request(
             let mut pipeline_input = Vec::new();
             let pipeline_cwd = cwd.clone();
             let mut pipeline_code = 0;
-            for command in &pipeline.commands {
+            for (command_index, command) in pipeline.commands.iter().enumerate() {
+                let operation = OperationIdentity::new(
+                    format!("{operation_prefix}/list:{list_position}/pipeline:{index}/stage:{command_index}"),
+                    parent_operation_id.clone(),
+                );
+                budget.set_active_operation(operation.clone());
                 let mut command_variables = variables.clone();
                 // One status per COMMAND, shared by every word it expands: a
                 // substitution in word one is visible to `$?` in word two
@@ -479,8 +622,10 @@ async fn execute_request(
                     last_substitution: None,
                 };
                 let mut substitution_stderr = Vec::new();
+                let mut substitution_operation_ids = Vec::new();
+                let mut forwarded_stderr_operation_ids = Vec::new();
                 let mut words: Vec<String> = Vec::new();
-                for word in &command.words {
+                for (word_index, word) in command.words.iter().enumerate() {
                     let mut nested_state = NestedShellState {
                         variables: command_variables.clone(),
                         cwd: pipeline_cwd.clone(),
@@ -495,9 +640,12 @@ async fn execute_request(
                         &id,
                         &request,
                         &services,
+                        &events,
                         &cancel_reason,
                         &mut evidence,
                         budget,
+                        &operation,
+                        word_index,
                         &mut nested_state,
                     )
                     .await
@@ -507,16 +655,23 @@ async fn execute_request(
                             // command's stderr, exactly as bash forwards it.
                             for output in &outputs {
                                 substitution_stderr.extend_from_slice(&output.stderr);
+                                substitution_operation_ids.push(output.operation_id.clone());
+                                if !output.stderr.is_empty() {
+                                    forwarded_stderr_operation_ids.push(output.operation_id.clone());
+                                }
                             }
                             outputs
                         }
-                        Err(SubstitutionFailure::Execution { error, outcome }) => {
+                        Err(SubstitutionFailure::Execution { error, outcome, stderr: nested_stderr }) => {
+                            stderr.extend(nested_stderr);
                             return Ok(InternalExecutionOutcome {
-                                result: failed_result_with_evidence(
+                                result: failed_result_with_output_evidence(
                                     id,
                                     outcome,
-                                    error,
+                                    error.cleanup(true),
                                     &request.limits,
+                                    stdout,
+                                    stderr,
                                     evidence,
                                 ),
                                 environment: variables,
@@ -524,14 +679,15 @@ async fn execute_request(
                                 status: last_code,
                             });
                         }
-                        Err(SubstitutionFailure::Cancelled) => {
+                        Err(SubstitutionFailure::Cancelled { stderr: nested_stderr }) => {
+                            stderr.extend(nested_stderr);
                             return Ok(InternalExecutionOutcome {
                                 result: cancellation_result(
                                     id,
                                     &request.limits,
                                     &cancel_reason,
-                                    Vec::new(),
-                                    Vec::new(),
+                                    stdout,
+                                    stderr,
                                     evidence,
                                 ),
                                 environment: variables,
@@ -596,7 +752,7 @@ async fn execute_request(
                                 })
                                 .await
                                 .map_err(host_error)?;
-                                    record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
+                            record_evidence(&services, &events, &mut evidence, budget, &operation, EvidenceEvent {
                                 execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
                                 fields: BTreeMap::from([("command".into(), serde_json::Value::String(words[0].clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into())), ("effect".into(), serde_json::Value::String("glob".into()))]),
                             }).await?;
@@ -678,7 +834,8 @@ async fn execute_request(
                         &services,
                         &events,
                         &mut evidence,
-                        &budget.evidence,
+                        budget,
+                        &operation,
                         EvidenceEvent {
                             execution_id: id.clone(),
                             sequence: 0,
@@ -789,7 +946,7 @@ async fn execute_request(
                 )?;
                 for authorization in redirection_authorizations(&id, &redirections) {
                     let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
-                    record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
+                    record_evidence(&services, &events, &mut evidence, budget, &operation, EvidenceEvent {
                         execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
                         fields: BTreeMap::from([("command".into(), serde_json::Value::String(name.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
                     }).await?;
@@ -816,7 +973,8 @@ async fn execute_request(
                         &services,
                         &events,
                         &mut evidence,
-                        &budget.evidence,
+                        budget,
+                        &operation,
                         EvidenceEvent {
                             execution_id: id.clone(),
                             sequence: 0,
@@ -856,7 +1014,8 @@ async fn execute_request(
                         &services,
                         &events,
                         &mut evidence,
-                        &budget.evidence,
+                        budget,
+                        &operation,
                         EvidenceEvent {
                             execution_id: id.clone(),
                             sequence: 0,
@@ -1052,7 +1211,7 @@ async fn execute_request(
                     }
                     for authorization in builtin_authorizations(&id, &name, &effects, &pipeline_cwd, &filesystem)? {
                         let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
-                            record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
+                        record_evidence(&services, &events, &mut evidence, budget, &operation, EvidenceEvent {
                             execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
                             fields: BTreeMap::from([("command".into(), serde_json::Value::String(name.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
                         }).await?;
@@ -1077,7 +1236,8 @@ async fn execute_request(
                             &services,
                             &events,
                             &mut evidence,
-                            &budget.evidence,
+                            budget,
+                            &operation,
                         )
                         .await
                         {
@@ -1111,7 +1271,8 @@ async fn execute_request(
                             &services,
                             &events,
                             &mut evidence,
-                            &budget.evidence,
+                            budget,
+                            &operation,
                         )
                         .await
                         {
@@ -1171,7 +1332,8 @@ async fn execute_request(
                                         &services,
                                         &events,
                                         &mut evidence,
-                                        &budget.evidence,
+                                        budget,
+                                        &operation,
                                         EvidenceEvent {
                                             execution_id: id.clone(),
                                             sequence: 0,
@@ -1189,7 +1351,8 @@ async fn execute_request(
                                     &services,
                                     &events,
                                     &mut evidence,
-                                    &budget.evidence,
+                                    budget,
+                                    &operation,
                                     EvidenceEvent {
                                         execution_id: id.clone(),
                                         sequence: 0,
@@ -1237,7 +1400,8 @@ async fn execute_request(
                         };
                         if FOUNDATION_BUILTINS.contains(&plan.command.as_str()) {
                             let mut combined = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
-                            for invocation in plan.invocations {
+                            for (batch_index, invocation) in plan.invocations.into_iter().enumerate() {
+                                let invocation_operation = operation.child(format!("xargs:{batch_index}"));
                                 let mut invocation_effects = match interpret_builtin_effects(&plan.command, &invocation) {
                                     Ok(effects) => effects,
                                     Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence).into()),
@@ -1258,7 +1422,7 @@ async fn execute_request(
                                 }
                                 for authorization in builtin_authorizations(&id, &plan.command, &invocation_effects, &pipeline_cwd, &filesystem)? {
                                     let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
-                                                    record_evidence(&services, &events, &mut evidence, &budget.evidence, EvidenceEvent {
+                                    record_evidence(&services, &events, &mut evidence, budget, &invocation_operation, EvidenceEvent {
                                         execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
                                         fields: BTreeMap::from([("command".into(), serde_json::Value::String(plan.command.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
                                     }).await?;
@@ -1278,7 +1442,8 @@ async fn execute_request(
                                         &services,
                                         &events,
                                         &mut evidence,
-                                        &budget.evidence,
+                                        budget,
+                                        &invocation_operation,
                                     )
                                     .await
                                     {
@@ -1313,7 +1478,8 @@ async fn execute_request(
                             combined
                         } else {
                             let mut combined = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
-                            for invocation in plan.invocations {
+                            for (batch_index, invocation) in plan.invocations.into_iter().enumerate() {
+                                let invocation_operation = operation.child(format!("xargs:{batch_index}"));
                                 let result = match run_xargs_capability(
                                     &id,
                                     &plan.command,
@@ -1327,6 +1493,7 @@ async fn execute_request(
                                     &mut cancel,
                                     &cancel_reason,
                                     budget,
+                                    &invocation_operation,
                                 ).await {
                                     Ok(result) => result,
                                     Err(error) => {
@@ -1390,7 +1557,8 @@ async fn execute_request(
                     &services,
                     &events,
                     &mut evidence,
-                    &budget.evidence,
+                    budget,
+                    &operation,
                     EvidenceEvent {
                         execution_id: id.clone(),
                         sequence: 0,
@@ -1409,6 +1577,12 @@ async fn execute_request(
                                 serde_json::Value::String(command_kind.into()),
                             ),
                             ("exitCode".into(), serde_json::Value::from(result.code)),
+                            ("stdoutBytes".into(), serde_json::Value::from(result.stdout.len())),
+                            ("stdoutSha256".into(), serde_json::Value::String(format!("{:x}", Sha256::digest(&result.stdout)))),
+                            ("stderrBytes".into(), serde_json::Value::from(result.stderr.len())),
+                            ("stderrSha256".into(), serde_json::Value::String(format!("{:x}", Sha256::digest(&result.stderr)))),
+                            ("consumedSubstitutionOperationIds".into(), serde_json::json!(substitution_operation_ids)),
+                            ("forwardedStderrOperationIds".into(), serde_json::json!(forwarded_stderr_operation_ids)),
                         ]),
                     },
                 )
@@ -1421,7 +1595,7 @@ async fn execute_request(
                     let epoch = budget.mutations.fetch_add(1, Ordering::Relaxed) + 1;
                     services.mutations.append(crate::host::WorkspaceMutationEvent {
                         project_root: filesystem.root().to_path_buf(), epoch,
-                        operation_id: format!("{id}:{epoch}"), paths: result.mutations.clone(), complete: true,
+                        operation_id: format!("{id}:{}:mutation:{epoch}", operation.id), paths: result.mutations.clone(), complete: true,
                     }).await.map_err(host_error)?;
                 }
                 pipeline_input = result.stdout;
@@ -1438,6 +1612,9 @@ async fn execute_request(
             } else {
                 pipeline_code
             };
+            if capture_partial {
+                budget.update_partial_output(&stdout, &stderr);
+            }
         }
     }
     let observed = stdout.len() as u64 + stderr.len() as u64;
@@ -1509,6 +1686,7 @@ async fn execute_request(
 struct SubstitutionOutput {
     result: SubstitutionResult,
     stderr: Vec<u8>,
+    operation_id: String,
 }
 
 /// Whether an EXPANDED word is an assignment prefix (`NAME=value`): non-empty
@@ -1529,8 +1707,8 @@ fn is_assignment(value: &str) -> bool {
 /// for the equivalent failure — a denial inside a substitution denies the
 /// whole command, exactly as if it had been written flat.
 enum SubstitutionFailure {
-    Execution { error: FlintError, outcome: ExecutionOutcome },
-    Cancelled,
+    Execution { error: FlintError, outcome: ExecutionOutcome, stderr: Vec<u8> },
+    Cancelled { stderr: Vec<u8> },
 }
 
 /// Execute every `$(...)` in a raw word, left to right, and return the
@@ -1544,16 +1722,24 @@ async fn run_command_substitutions(
     id: &str,
     request: &ExecutionRequest,
     services: &RuntimeServices,
+    events: &broadcast::Sender<RuntimeEvent>,
     cancel_reason: &Arc<AtomicU8>,
     evidence: &mut Vec<EvidenceEvent>,
     budget: &ExecutionBudget,
+    operation: &OperationIdentity,
+    word_index: usize,
     state: &mut NestedShellState,
 ) -> Result<Vec<SubstitutionOutput>, SubstitutionFailure> {
     let mut outputs = Vec::new();
-    for body in command_substitutions(raw).map_err(|error| SubstitutionFailure::Execution {
-        outcome: ExecutionOutcome::Failed,
-        error,
-    })? {
+    for (body_index, body) in command_substitutions(raw)
+        .map_err(|error| SubstitutionFailure::Execution {
+            outcome: ExecutionOutcome::Failed,
+            error,
+            stderr: Vec::new(),
+        })?
+        .into_iter()
+        .enumerate()
+    {
         // Nested output is CONSUMED semantically — spliced into command text
         // and forwarded as stderr — never merely presented. Its retention
         // therefore floors at the semantic observed limit, so a presentation
@@ -1598,6 +1784,10 @@ async fn run_command_substitutions(
         // substitution's stdout is captured, not streamed.
         // Boxed to break the recursion cycle: a substitution body can itself
         // contain substitutions, so the future graph is genuinely recursive.
+        let nested_operation_prefix = format!(
+            "{}/substitution:{word_index}:body:{body_index}",
+            operation.id
+        );
         let nested = Box::pin(execute_request(
             nested_request,
             id.to_string(),
@@ -1606,6 +1796,9 @@ async fn run_command_substitutions(
             cancel_reason.clone(),
             broadcast::channel(64).0,
             budget,
+            nested_operation_prefix.clone(),
+            Some(nested_operation_prefix.clone()),
+            false,
             state.status,
         ))
         .await;
@@ -1614,6 +1807,7 @@ async fn run_command_substitutions(
         let outcome = nested.map_err(|error| SubstitutionFailure::Execution {
             outcome: ExecutionOutcome::Failed,
             error,
+            stderr: Vec::new(),
         })?;
         // Nested evidence joins the outer result in assignment order: every
         // sequence was already assigned globally at record time, so the merge
@@ -1627,26 +1821,129 @@ async fn run_command_substitutions(
                 state.variables = outcome.environment;
                 state.cwd = outcome.cwd;
                 state.status = outcome.status;
+                let substitution_identity = OperationIdentity::new(
+                    nested_operation_prefix.clone(),
+                    Some(operation.id.clone()),
+                );
+                record_evidence(
+                    services,
+                    events,
+                    evidence,
+                    budget,
+                    &substitution_identity,
+                    EvidenceEvent {
+                        execution_id: id.to_string(),
+                        sequence: 0,
+                        kind: "substitution_completed".into(),
+                        fields: BTreeMap::from([
+                            ("shellExitCode".into(), serde_json::json!(status)),
+                            ("cleanupComplete".into(), serde_json::Value::Bool(true)),
+                            ("stdout".into(), serde_json::to_value(&outcome.result.stdout).unwrap_or_default()),
+                            ("stderr".into(), serde_json::to_value(&outcome.result.stderr).unwrap_or_default()),
+                        ]),
+                    },
+                )
+                .await
+                .map_err(|error| SubstitutionFailure::Execution {
+                    outcome: ExecutionOutcome::Failed,
+                    error,
+                    stderr: outcome.result.stderr.retained.clone(),
+                })?;
                 outputs.push(SubstitutionOutput {
                     result: SubstitutionResult {
                         stdout: String::from_utf8_lossy(&outcome.result.stdout.retained).into_owned(),
                         status,
                     },
                     stderr: outcome.result.stderr.retained,
+                    operation_id: nested_operation_prefix,
                 });
             }
             ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut => {
-                return Err(SubstitutionFailure::Cancelled);
+                let mut partial_stderr: Vec<u8> = outputs
+                    .iter()
+                    .flat_map(|output| output.stderr.iter().copied())
+                    .collect();
+                partial_stderr.extend_from_slice(&outcome.result.stderr.retained);
+                let error = outcome.result.runtime_error.clone().unwrap_or_else(|| {
+                    FlintError::new(ErrorCode::Cancelled, "nested execution cancelled")
+                });
+                let terminal = OperationIdentity::new(
+                    nested_operation_prefix,
+                    Some(operation.id.clone()),
+                );
+                record_evidence(
+                    services,
+                    events,
+                    evidence,
+                    budget,
+                    &terminal,
+                    EvidenceEvent {
+                        execution_id: id.to_string(),
+                        sequence: 0,
+                        kind: "execution_cancelled".into(),
+                        fields: BTreeMap::from([
+                            ("errorCode".into(), serde_json::to_value(&error.code).unwrap_or_default()),
+                            ("cleanupComplete".into(), serde_json::Value::Bool(true)),
+                            ("stdout".into(), serde_json::to_value(&outcome.result.stdout).unwrap_or_default()),
+                            ("stderr".into(), serde_json::to_value(&outcome.result.stderr).unwrap_or_default()),
+                        ]),
+                    },
+                )
+                .await
+                .map_err(|error| SubstitutionFailure::Execution {
+                    outcome: ExecutionOutcome::Failed,
+                    error,
+                    stderr: partial_stderr.clone(),
+                })?;
+                return Err(SubstitutionFailure::Cancelled {
+                    stderr: partial_stderr,
+                });
             }
             res_outcome => {
-                return Err(SubstitutionFailure::Execution {
-                    error: outcome.result.runtime_error.unwrap_or_else(|| {
+                let mut partial_stderr: Vec<u8> = outputs
+                    .iter()
+                    .flat_map(|output| output.stderr.iter().copied())
+                    .collect();
+                partial_stderr.extend_from_slice(&outcome.result.stderr.retained);
+                let error = outcome.result.runtime_error.clone().unwrap_or_else(|| {
                         FlintError::new(
                             ErrorCode::InternalError,
                             "nested command substitution failed",
                         )
-                    }),
+                    });
+                let terminal = OperationIdentity::new(
+                    nested_operation_prefix,
+                    Some(operation.id.clone()),
+                );
+                record_evidence(
+                    services,
+                    events,
+                    evidence,
+                    budget,
+                    &terminal,
+                    EvidenceEvent {
+                        execution_id: id.to_string(),
+                        sequence: 0,
+                        kind: "execution_failed".into(),
+                        fields: BTreeMap::from([
+                            ("outcome".into(), serde_json::to_value(&res_outcome).unwrap_or_default()),
+                            ("errorCode".into(), serde_json::to_value(&error.code).unwrap_or_default()),
+                            ("cleanupComplete".into(), serde_json::Value::Bool(true)),
+                            ("stdout".into(), serde_json::to_value(&outcome.result.stdout).unwrap_or_default()),
+                            ("stderr".into(), serde_json::to_value(&outcome.result.stderr).unwrap_or_default()),
+                        ]),
+                    },
+                )
+                .await
+                .map_err(|error| SubstitutionFailure::Execution {
+                    outcome: ExecutionOutcome::Failed,
+                    error,
+                    stderr: partial_stderr.clone(),
+                })?;
+                return Err(SubstitutionFailure::Execution {
+                    error,
                     outcome: res_outcome,
+                    stderr: partial_stderr,
                 });
             }
         }
@@ -1727,19 +2024,27 @@ async fn record_evidence(
     services: &RuntimeServices,
     events: &broadcast::Sender<RuntimeEvent>,
     evidence: &mut Vec<EvidenceEvent>,
-    sequence: &AtomicU64,
+    budget: &ExecutionBudget,
+    operation: &OperationIdentity,
     mut event: EvidenceEvent,
 ) -> Result<(), FlintError> {
     // The sequence is assigned HERE, once, from the request-wide counter —
     // before persistence, emission, and the returned copy. Nested executions
     // therefore publish exactly the sequence they were assigned; there is no
     // post-hoc renumbering and no duplicate or restarted number anywhere.
-    event.sequence = sequence.fetch_add(1, Ordering::Relaxed) + 1;
+    operation.attach(&mut event);
+    event.sequence = budget.evidence.fetch_add(1, Ordering::Relaxed) + 1;
     services
         .evidence
         .append(event.clone())
         .await
         .map_err(host_error)?;
+    budget
+        .evidence_events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(event.clone());
+    evidence.push(event.clone());
     let runtime_event = RuntimeEvent::Evidence(event.clone());
     let _ = events.send(runtime_event.clone());
     services
@@ -1747,7 +2052,6 @@ async fn record_evidence(
         .emit(runtime_event)
         .await
         .map_err(host_error)?;
-    evidence.push(event);
     Ok(())
 }
 
@@ -2366,7 +2670,8 @@ async fn authorize_descendant_read(
     services: &RuntimeServices,
     events: &broadcast::Sender<RuntimeEvent>,
     evidence: &mut Vec<EvidenceEvent>,
-    sequence: &AtomicU64,
+    budget: &ExecutionBudget,
+    operation: &OperationIdentity,
 ) -> Result<(), FlintError> {
     let decision = services
         .policy
@@ -2380,7 +2685,8 @@ async fn authorize_descendant_read(
         services,
         events,
         evidence,
-        sequence,
+        budget,
+        operation,
         EvidenceEvent {
             execution_id: execution_id.to_string(),
             sequence: 0,
@@ -2418,7 +2724,8 @@ async fn collect_authorized_archive_entries(
     services: &RuntimeServices,
     events: &broadcast::Sender<RuntimeEvent>,
     evidence: &mut Vec<EvidenceEvent>,
-    sequence: &AtomicU64,
+    budget: &ExecutionBudget,
+    operation: &OperationIdentity,
 ) -> Result<AuthorizedArchiveCollection, FlintError> {
     if sources.is_empty() {
         return Err(FlintError::new(
@@ -2449,7 +2756,8 @@ async fn collect_authorized_archive_entries(
                 services,
                 events,
                 evidence,
-                sequence,
+                budget,
+                operation,
             )
             .await?;
         }
@@ -2500,7 +2808,8 @@ async fn collect_authorized_du_traversal(
     services: &RuntimeServices,
     events: &broadcast::Sender<RuntimeEvent>,
     evidence: &mut Vec<EvidenceEvent>,
-    sequence: &AtomicU64,
+    budget: &ExecutionBudget,
+    operation: &OperationIdentity,
 ) -> Result<DuTraversalSnapshot, FlintError> {
     struct Frame {
         source: PathBuf,
@@ -2544,7 +2853,8 @@ async fn collect_authorized_du_traversal(
                         services,
                         events,
                         evidence,
-                        sequence,
+                        budget,
+                        operation,
                     )
                     .await?;
                 }
@@ -2975,6 +3285,7 @@ async fn run_xargs_capability(
     cancel: &mut oneshot::Receiver<()>,
     cancel_reason: &AtomicU8,
     budget: &ExecutionBudget,
+    operation: &OperationIdentity,
 ) -> Result<BuiltinOutput, FlintError> {
     if let Some(error) = unsupported_command_error(command) {
         return Err(error);
@@ -2991,7 +3302,8 @@ async fn run_xargs_capability(
         services,
         events,
         evidence,
-        &budget.evidence,
+        budget,
+        operation,
         EvidenceEvent {
             execution_id: execution_id.to_string(),
             sequence: 0,
@@ -3060,7 +3372,8 @@ async fn run_xargs_capability(
         services,
         events,
         evidence,
-        &budget.evidence,
+        budget,
+        operation,
         EvidenceEvent {
             execution_id: execution_id.to_string(),
             sequence: 0,

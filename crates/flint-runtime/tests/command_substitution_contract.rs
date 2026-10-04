@@ -190,15 +190,19 @@ async fn single_quotes_and_escapes_suppress_substitution() {
 
 #[tokio::test]
 async fn unclosed_substitution_refuses_the_execution() {
-    // An unclosed `$(" is a LEX error: the runtime refuses the whole request
-    // with a structured parse error before anything can run.
+    // An unclosed substitution is a LEX error represented by a structured
+    // terminal result before anything can run.
     let (host, workspace, state) = host().await;
-    let error = host
+    let result = host
         .runtime()
         .execute(request(r"echo $(printf x", workspace.path(), state.path()))
         .await
-        .expect_err("unclosed substitution refuses");
-    assert_eq!(error.code, ErrorCode::ParseError);
+        .expect("pre-dispatch parse refusal is returned in the execution envelope");
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(result.runtime_error.as_ref().unwrap().code, ErrorCode::ParseError);
+    assert_eq!(result.evidence.len(), 1);
+    assert_eq!(result.evidence[0].kind, "execution_failed");
+    assert!(!result.evidence[0].fields["operationId"].is_null());
 }
 
 #[tokio::test]
@@ -249,6 +253,233 @@ async fn inner_commands_leave_evidence_in_the_outer_run() {
     assert_eq!(sequences, sorted, "evidence sequence stays monotonic");
     assert!(result.evidence.iter().all(|event| event.execution_id
         == result.execution_id));
+}
+
+#[tokio::test]
+async fn c18_operation_identity_and_tiny_retention_preserve_nested_pipeline_semantics() {
+    let (host, workspace, state) = host().await;
+    let mut execution = request(
+        r#"touch marker && printf '%s' "$(printf inner)" | cat"#,
+        workspace.path(),
+        state.path(),
+    );
+    execution.limits.stdout_retained_bytes = 2;
+    execution.limits.stderr_retained_bytes = 1;
+    // The nested printf and the top-level pipeline each own five semantic
+    // bytes. A two-byte display cap does not change either value or the budget.
+    execution.limits.combined_observed_bytes = 10;
+
+    let result = host.runtime().execute(execution).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert!(workspace.path().join("marker").exists());
+    assert_eq!(result.stdout.retained, b"in");
+    assert_eq!(result.stdout.observed_bytes, 5);
+    assert_eq!(result.stdout.sha256, format!("{:x}", Sha256::digest(b"inner")));
+    assert!(result.stdout.truncated);
+
+    let commands: Vec<_> = result
+        .evidence
+        .iter()
+        .filter(|event| event.kind == "command_finished")
+        .collect();
+    let command_names: Vec<_> = commands
+        .iter()
+        .filter_map(|event| event.fields.get("command").and_then(|value| value.as_str()))
+        .collect();
+    assert_eq!(command_names, ["touch", "printf", "printf", "cat"]);
+
+    assert!(result.evidence.iter().all(|event| event.execution_id == result.execution_id));
+    assert!(result.evidence.iter().all(|event| {
+        event.fields["operationId"]
+            .as_str()
+            .is_some_and(|operation_id| !operation_id.is_empty())
+    }));
+    let substitution = result
+        .evidence
+        .iter()
+        .find(|event| event.kind == "substitution_completed")
+        .expect("the captured substitution has an explicit completion record");
+    assert_eq!(commands[1].fields["parentOperationId"], substitution.fields["operationId"]);
+    assert_eq!(substitution.fields["parentOperationId"], commands[2].fields["operationId"]);
+    assert_eq!(
+        commands[2].fields["consumedSubstitutionOperationIds"],
+        serde_json::json!([substitution.fields["operationId"]])
+    );
+    assert_eq!(commands[2].fields["forwardedStderrOperationIds"], serde_json::json!([]));
+    assert_eq!(commands[2].fields["stdoutSha256"], result.stdout.sha256);
+    assert_eq!(commands[3].fields["stdoutSha256"], result.stdout.sha256);
+    assert_ne!(commands[0].fields["operationId"], commands[1].fields["operationId"]);
+    assert_ne!(commands[2].fields["operationId"], commands[3].fields["operationId"]);
+}
+
+#[tokio::test]
+async fn c18_fatal_nested_expansion_keeps_partial_output_and_prior_effect_evidence() {
+    let (host, workspace, state) = host().await;
+    let mut execution = request(
+        r#"touch marker && echo before && echo "$(printf ok)" && echo "$(printf '%s' $((1 / 0)))""#,
+        workspace.path(),
+        state.path(),
+    );
+    execution.limits.stdout_retained_bytes = 2;
+    execution.limits.stderr_retained_bytes = 2;
+
+    let result = host.runtime().execute(execution).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(result.shell_exit_code, None);
+    assert_eq!(result.runtime_error.as_ref().unwrap().code, ErrorCode::ArithmeticError);
+    assert!(workspace.path().join("marker").exists());
+    assert_eq!(result.stdout.retained, b"be");
+    assert_eq!(result.stdout.observed_bytes, 10);
+    assert_eq!(result.stdout.sha256, format!("{:x}", Sha256::digest(b"before\nok\n")));
+
+    let completed: Vec<_> = result
+        .evidence
+        .iter()
+        .filter(|event| event.kind == "command_finished")
+        .filter_map(|event| event.fields.get("command").and_then(|value| value.as_str()))
+        .collect();
+    assert_eq!(completed, ["touch", "echo", "printf", "echo"]);
+    assert_eq!(result.evidence.last().unwrap().kind, "execution_failed");
+    assert!(result.evidence.iter().all(|event| !event.fields["operationId"].is_null()));
+    assert_eq!(result.runtime_error.as_ref().unwrap().cleanup_complete, Some(true));
+}
+
+#[tokio::test]
+async fn c18_pre_dispatch_refusal_returns_an_identified_terminal_result() {
+    let (host, workspace, state) = host().await;
+    let result = host
+        .runtime()
+        .execute(request("if true; then echo no; fi", workspace.path(), state.path()))
+        .await
+        .expect("pre-dispatch refusal is represented by the authoritative result");
+
+    assert!(!result.execution_id.is_empty());
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(result.runtime_error.as_ref().unwrap().code, ErrorCode::UnsupportedConstruct);
+    assert_eq!(result.stdout.observed_bytes, 0);
+    assert_eq!(result.stderr.observed_bytes, 0);
+    assert_eq!(result.evidence.len(), 1);
+    assert_eq!(result.evidence[0].kind, "execution_failed");
+    assert!(!result.evidence[0].fields["operationId"].is_null());
+}
+
+#[tokio::test]
+async fn c18_pipeline_refusal_keeps_prior_output_and_resolution_identity() {
+    let (host, workspace, state) = host().await;
+    let mut execution = request(
+        "touch marker && echo before && printf x | frobnicate-3000 && echo unreachable",
+        workspace.path(),
+        state.path(),
+    );
+    execution.limits.stdout_retained_bytes = 3;
+
+    let result = host.runtime().execute(execution).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Denied);
+    assert_eq!(result.runtime_error.as_ref().unwrap().code, ErrorCode::CapabilityUnknown);
+    assert_eq!(result.runtime_error.as_ref().unwrap().cleanup_complete, Some(true));
+    assert!(workspace.path().join("marker").exists());
+    assert_eq!(result.stdout.retained, b"bef");
+    assert_eq!(result.stdout.observed_bytes, 7);
+    assert_eq!(result.stdout.sha256, format!("{:x}", Sha256::digest(b"before\n")));
+
+    let resolution = result
+        .evidence
+        .iter()
+        .find(|event| event.kind == "capability_resolution")
+        .expect("the denied pipeline stage has an explicit resolution record");
+    assert_eq!(resolution.fields["command"], "frobnicate-3000");
+    assert!(resolution.fields["operationId"].as_str().is_some());
+    let completed: Vec<_> = result
+        .evidence
+        .iter()
+        .filter(|event| event.kind == "command_finished")
+        .filter_map(|event| event.fields.get("command").and_then(|value| value.as_str()))
+        .collect();
+    assert_eq!(completed, ["touch", "echo", "printf"]);
+    assert!(!completed.contains(&"frobnicate-3000"));
+    assert!(result.evidence.iter().any(|event| event.kind == "execution_denied"));
+}
+
+#[tokio::test]
+async fn c18_evidence_sink_failure_returns_only_persisted_records() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let persisted: Arc<Mutex<Vec<EvidenceEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
+    struct Allow;
+    #[async_trait]
+    impl PolicyEngine for Allow {
+        async fn evaluate(
+            &self,
+            _request: AuthorizationRequest,
+        ) -> Result<PolicyDecision, HostError> {
+            Ok(PolicyDecision::Allow)
+        }
+    }
+    struct NeverAsked;
+    #[async_trait]
+    impl CapabilityResolver for NeverAsked {
+        async fn resolve(
+            &self,
+            _request: CapabilityRequest,
+        ) -> Result<CapabilityResolution, HostError> {
+            Ok(CapabilityResolution::Unknown)
+        }
+    }
+    struct FailSecondAppend(Arc<Mutex<Vec<EvidenceEvent>>>);
+    #[async_trait]
+    impl flint_runtime::EvidenceSink for FailSecondAppend {
+        async fn append(&self, event: EvidenceEvent) -> Result<(), HostError> {
+            if event.sequence == 2 {
+                return Err(HostError {
+                    code: "storage_failure".into(),
+                    message: "evidence persistence unavailable".into(),
+                });
+            }
+            self.0.lock().unwrap().push(event);
+            Ok(())
+        }
+    }
+    struct NoopEvents;
+    #[async_trait]
+    impl flint_runtime::EventSink for NoopEvents {
+        async fn emit(&self, _event: RuntimeEvent) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+    struct NoopMutations;
+    #[async_trait]
+    impl WorkspaceMutationSink for NoopMutations {
+        async fn append(&self, _event: WorkspaceMutationEvent) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    let runtime = FlintRuntime::builder()
+        .policy_engine(Arc::new(Allow))
+        .capability_resolver(Arc::new(NeverAsked))
+        .evidence_sink(Arc::new(FailSecondAppend(persisted.clone())))
+        .event_sink(Arc::new(NoopEvents))
+        .mutation_sink(Arc::new(NoopMutations))
+        .build()
+        .unwrap();
+    let result = runtime
+        .execute(request(
+            "echo prior && touch must-not-run",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert!(result.runtime_error.as_ref().unwrap().message.contains("evidence persistence unavailable"));
+    assert_eq!(result.stdout.retained, b"prior\n");
+    assert!(!workspace.path().join("must-not-run").exists());
+    let persisted = persisted.lock().unwrap().clone();
+    assert_eq!(result.evidence, persisted);
+    assert!(result.evidence.iter().all(|event| event.sequence != 2));
 }
 
 // --- Request-wide accounting and semantic/presentation separation. ---
@@ -496,7 +727,7 @@ async fn evidence_sequences_agree_across_result_sink_and_events() {
         .unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
 
-    let expected: Vec<u64> = (1..=6).collect();
+    let expected: Vec<u64> = (1..=8).collect();
     let returned: Vec<u64> = result.evidence.iter().map(|event| event.sequence).collect();
     let sink: Vec<u64> = persisted.lock().unwrap().iter().map(|event| event.sequence).collect();
     let events: Vec<u64> = emitted.lock().unwrap().iter().map(|event| event.sequence).collect();

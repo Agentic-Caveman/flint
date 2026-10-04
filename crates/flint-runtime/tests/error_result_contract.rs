@@ -56,10 +56,14 @@ fn stderr(result: &flint_runtime::ExecutionResult) -> String {
 }
 
 #[tokio::test]
-async fn c09_structural_refusals_have_no_execution_result_or_effect() {
+async fn c09_structural_refusals_have_identified_terminal_results_without_effects() {
     let (workspace, _state, result) =
         run("printf before > marker.txt; echo 'unterminated").await;
-    let error = result.expect_err("an unterminated quote is a parse refusal");
+    let result = result.expect("pre-dispatch parse refusal has a structured result");
+    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(result.evidence.len(), 1);
+    assert_eq!(result.evidence[0].kind, "execution_failed");
+    let error = result.runtime_error.as_ref().expect("parse refusal is retained");
     assert_eq!(error.code, ErrorCode::ParseError);
     assert_eq!(error.message, "unterminated quote");
     assert!(error.span.is_some());
@@ -67,16 +71,22 @@ async fn c09_structural_refusals_have_no_execution_result_or_effect() {
 
     let (workspace, _state, result) =
         run("printf before > marker.txt; for x in y; do echo x; done").await;
-    let error = result.expect_err("unsupported control flow is a structural refusal");
+    let result = result.expect("pre-dispatch refusal has a structured result");
+    let error = result.runtime_error.as_ref().expect("unsupported flow is retained");
     assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
     assert_eq!(error.construct.as_deref(), Some("for/select control flow"));
+    assert_eq!(result.evidence.len(), 1);
+    assert_eq!(result.evidence[0].kind, "execution_failed");
     assert!(!workspace.path().join("marker.txt").exists());
 
     let (workspace, _state, result) =
         run("printf before > marker.txt; select item in choice").await;
-    let error = result.expect_err("select is an unsupported structural construct");
+    let result = result.expect("pre-dispatch refusal has a structured result");
+    let error = result.runtime_error.as_ref().expect("select refusal is retained");
     assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
     assert_eq!(error.construct.as_deref(), Some("for/select control flow"));
+    assert_eq!(result.evidence.len(), 1);
+    assert_eq!(result.evidence[0].kind, "execution_failed");
     assert!(!workspace.path().join("marker.txt").exists());
 }
 
