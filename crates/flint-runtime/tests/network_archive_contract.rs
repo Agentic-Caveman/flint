@@ -262,6 +262,173 @@ async fn c52_missing_url_is_an_ordinary_shell_failure() {
 }
 
 #[tokio::test]
+async fn c53_curl_and_wget_aliases_use_first_party_fetch_authority() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+    }).await.unwrap();
+    for (command, path) in [("curl", "curl.txt"), ("wget", "wget.txt")] {
+        let (url, server) = serve_once(response(
+            "200 OK", &["Content-Length: 5", "Connection: close"], b"Flint",
+        )).await;
+        let output_flag = if command == "curl" { "-o" } else { "-O" };
+        let result = host.runtime().execute(request(
+            format!("{command} {output_flag} {path} {url}"), workspace.path(), state.path(),
+        )).await.unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{command}: {result:?}");
+        assert_eq!(result.shell_exit_code, Some(0), "{command}");
+        assert!(result.stdout.retained.is_empty(), "{command}");
+        assert_eq!(std::fs::read(workspace.path().join(path)).unwrap(), b"Flint", "{command}");
+        assert!(!result.evidence.iter().any(|event| event.kind == "capability_resolution"), "{command}");
+        let response = result.evidence.iter().find(|event| event.kind == "fetch_response").unwrap();
+        assert_eq!(response.fields["command"], serde_json::json!(command));
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn c53_alias_output_selection_and_http_fail_mode_match_fetch() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+    }).await.unwrap();
+    let (base, server) = serve_once(response(
+        "200 OK", &["Content-Length: 4", "Connection: close"], b"DATA",
+    )).await;
+    let url = base.replace("/body", "/download.bin?version=1");
+    let remote = host.runtime().execute(request(
+        format!("curl -O '{url}'"), workspace.path(), state.path(),
+    )).await.unwrap();
+    assert_eq!(remote.outcome, ExecutionOutcome::Completed, "{remote:?}");
+    assert_eq!(remote.shell_exit_code, Some(0));
+    assert!(remote.stdout.retained.is_empty());
+    assert_eq!(std::fs::read(workspace.path().join("download.bin")).unwrap(), b"DATA");
+    server.await.unwrap();
+
+    std::fs::write(workspace.path().join("keep.txt"), b"old").unwrap();
+    let (error_url, error_server) = serve_once(response(
+        "404 Not Found", &["Content-Length: 7", "Connection: close"], b"missing",
+    )).await;
+    let failed = host.runtime().execute(request(
+        format!("curl -f -o keep.txt {error_url}"), workspace.path(), state.path(),
+    )).await.unwrap();
+    assert_eq!(failed.outcome, ExecutionOutcome::Completed, "{failed:?}");
+    assert_eq!(failed.shell_exit_code, Some(22));
+    assert!(failed.stdout.retained.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr.retained).contains("curl:"));
+    assert_eq!(std::fs::read(workspace.path().join("keep.txt")).unwrap(), b"old");
+    assert_eq!(failed.evidence.iter().find(|event| event.kind == "fetch_response").unwrap().fields["command"],
+        serde_json::json!("curl"));
+    error_server.await.unwrap();
+
+    let (wget_url, wget_server) = serve_once(response(
+        "200 OK", &["Content-Length: 3", "Connection: close"], b"hey",
+    )).await;
+    let quiet = host.runtime().execute(request(
+        format!("wget -q {wget_url}"), workspace.path(), state.path(),
+    )).await.unwrap();
+    assert_eq!(quiet.outcome, ExecutionOutcome::Completed, "{quiet:?}");
+    assert_eq!(quiet.shell_exit_code, Some(0));
+    assert_eq!(quiet.stdout.retained, b"hey");
+    wget_server.await.unwrap();
+}
+
+#[tokio::test]
+async fn c53_alias_flags_refuse_before_network_or_output_mutation() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/refused", listener.local_addr().unwrap());
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+    }).await.unwrap();
+    for command in ["curl", "wget"] {
+        let result = host.runtime().execute(request(
+            format!("{command} --compressed -o body.txt {url}"), workspace.path(), state.path(),
+        )).await.unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Failed, "{command}: {result:?}");
+        let error = result.runtime_error.unwrap();
+        assert_eq!(error.code, flint_core::ErrorCode::UnsupportedConstruct, "{command}");
+        assert_eq!(error.steer.unwrap().kind, "flag_subset", "{command}");
+    }
+    let credentials = host.runtime().execute(request(
+        format!("curl -u user:pass {url}"), workspace.path(), state.path(),
+    )).await.unwrap();
+    assert_eq!(credentials.outcome, ExecutionOutcome::Denied, "{credentials:?}");
+    assert_eq!(credentials.runtime_error.unwrap().code, flint_core::ErrorCode::PolicyDenied);
+    assert!(!workspace.path().join("body.txt").exists());
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+}
+
+#[tokio::test]
+async fn c53_aliases_keep_owned_case_and_exe_spellings() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+    }).await.unwrap();
+    for (command, flag, output) in [
+        ("curl.exe", "-o", "curl-one.txt"),
+        ("CURL.EXE", "-o", "curl-two.txt"),
+        ("wget.exe", "-O", "wget-one.txt"),
+        ("WGET.EXE", "-O", "wget-two.txt"),
+    ] {
+        let (url, server) = serve_once(response(
+            "200 OK", &["Content-Length: 2", "Connection: close"], b"OK",
+        )).await;
+        let result = host.runtime().execute(request(
+            format!("{command} {flag} {output} {url}"), workspace.path(), state.path(),
+        )).await.unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{command}: {result:?}");
+        assert_eq!(std::fs::read(workspace.path().join(output)).unwrap(), b"OK");
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn c53_xargs_alias_refuses_without_external_or_unguarded_network_dispatch() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+    }).await.unwrap();
+
+    let result = host.runtime().execute(request(
+        "printf x | xargs curl http://127.0.0.1:1/".into(), workspace.path(), state.path(),
+    )).await.unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Failed, "{result:?}");
+    assert_eq!(result.runtime_error.unwrap().code, flint_core::ErrorCode::UnsupportedConstruct);
+    assert!(!result.evidence.iter().any(|event| event.kind == "capability_resolution"));
+}
+
+#[tokio::test]
+async fn c53_aliases_keep_first_party_dispatch_in_nested_positions() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true,
+    }).await.unwrap();
+    for script in [
+        "curl {url} | cat",
+        "printf '%s' \"$(curl {url})\"",
+        "name=curl; $name {url}",
+    ] {
+        let (url, server) = serve_once(response(
+            "200 OK", &["Content-Length: 1", "Connection: close"], b"X",
+        )).await;
+        let command = script.replace("{url}", &url);
+        let result = host.runtime().execute(request(command.clone(), workspace.path(), state.path())).await.unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{command}: {result:?}");
+        assert_eq!(result.stdout.retained, b"X", "{command}");
+        assert!(!result.evidence.iter().any(|event| event.kind == "capability_resolution"), "{command}");
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn c52_head_sends_head_and_emits_headers_without_body() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/head", listener.local_addr().unwrap());

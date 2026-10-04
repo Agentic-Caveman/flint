@@ -29,6 +29,8 @@ pub const FOUNDATION_BUILTINS: &[&str] = &[
     "test",
     "sha256sum",
     "fetch",
+    "curl",
+    "wget",
     "tar",
     "zip",
     "unzip",
@@ -1949,7 +1951,14 @@ pub(crate) fn run_builtin_with_effects(
             }
             Ok(combined)
         }
-        "fetch" | "tar" | "zip" | "unzip" => Err(FlintError::new(
+        // ponytail: xargs network children need C32's governed async dispatch;
+        // refuse until they can share the parent authority, budget, and evidence.
+        "fetch" | "curl" | "wget" => Err(FlintError::new(
+            ErrorCode::UnsupportedConstruct,
+            format!("{name} inside xargs requires governed fetch dispatch"),
+        )
+        .construct("xargs_fetch")),
+        "tar" | "zip" | "unzip" => Err(FlintError::new(
             ErrorCode::InternalError,
             format!("{name} requires broker dispatch through FlintRuntime"),
         )

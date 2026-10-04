@@ -1287,14 +1287,11 @@ async fn c15_flint_owned_aliases_teach_a_real_destination_without_acquisition() 
     // The HTTP destination must be a real builtin here, not just a string.
     assert!(
         flint_runtime::builtins::FOUNDATION_BUILTINS.contains(&"fetch"),
-        "the curl/wget redirect destination must be a real builtin"
+        "the remaining HTTP redirect destination must be a real builtin"
     );
 
     for (script, use_instead, runnable) in [
-        // HTTP: the first-party `fetch` builtin is the supported surface on
-        // both sides.
-        ("curl http://127.0.0.1:1/page.html", "fetch", true),
-        ("wget http://127.0.0.1:1/page.html", "fetch", true),
+        // C53 owns curl/wget directly; http/httpie remain teaching redirects.
         ("http GET http://127.0.0.1:1/", "fetch", true),
         ("httpie GET http://127.0.0.1:1/", "fetch", true),
         // Shell-host wrappers: this runtime is already the shell.
@@ -1369,11 +1366,11 @@ async fn c15_alias_classification_precedes_acquisition_in_every_position() {
     // wrappers exist — not a difference in how an alias is classified once
     // reached — and adding those builtins to force parity is out of C15 scope.
     for script in [
-        "echo ok && curl http://127.0.0.1:1/",
-        "printf x | xargs curl http://127.0.0.1:1/",
-        "echo $(curl http://127.0.0.1:1/)",
-        "name=curl; $name http://127.0.0.1:1/",
-        "curl http://127.0.0.1:1/ > out.txt",
+        "echo ok && httpie GET http://127.0.0.1:1/",
+        "printf x | xargs httpie GET http://127.0.0.1:1/",
+        "echo $(httpie GET http://127.0.0.1:1/)",
+        "name=httpie; $name GET http://127.0.0.1:1/",
+        "httpie GET http://127.0.0.1:1/ > out.txt",
     ] {
         let result = runtime
             .execute(request(script, workspace.path(), state.path()))
@@ -1626,25 +1623,18 @@ async fn c15_a_grant_outranks_an_alias_but_not_a_preference() {
         "a grant alone must not redefine project preference"
     );
 
-    // Half two: the alias family keeps Standalone's PRE-EXISTING contract, which
-    // the reviewer explicitly permits to differ: an explicit grant outranks an
-    // unconditional `builtin_alias` here, so a granted `curl` runs. (Code
-    // Dweller's own pre-existing contract is the opposite — alias wins — and
-    // that difference predates C15 and is not part of the preference family.)
+    // C53 promotes curl to a first-party builtin. A stale external grant
+    // cannot bypass its credential policy.
     let result = build(&["curl"], PreferenceContext::none())
         .execute(request(
-            "curl external_process_probe_child --exact --nocapture",
+            "curl -u user:pass http://127.0.0.1:9/",
             workspace.path(),
             state.path(),
         ))
         .await
         .unwrap();
-    assert_eq!(
-        result.outcome,
-        ExecutionOutcome::Completed,
-        "an explicit grant outranks the alias family in Standalone: {:?}",
-        result.runtime_error
-    );
+    assert_eq!(result.outcome, ExecutionOutcome::Denied);
+    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::PolicyDenied);
 
     // Half three: with explicit user intent for npm, the grant is honoured and
     // npm really runs.
@@ -1775,7 +1765,7 @@ async fn c15_alias_family_preserves_the_grant_and_execution_paths() {
 
     // Half two: the same resolver, asked about an alias name, produces the
     // redirect — proving neither outcome fabricates the other.
-    for script in ["curl http://127.0.0.1:1/", "bash -lc 'echo ok'"] {
+    for script in ["httpie GET http://127.0.0.1:1/", "bash -lc 'echo ok'"] {
         let result = runtime
             .execute(request(script, workspace.path(), state.path()))
             .await
@@ -1789,8 +1779,8 @@ async fn c15_alias_family_preserves_the_grant_and_execution_paths() {
     assert!(policy_requests.lock().unwrap().is_empty());
     assert_eq!(resolver_requests.lock().unwrap().len(), 4);
 
-    // Half three: an explicit grant outranks the alias table, so a user who
-    // deliberately granted a real `curl` still gets it executed.
+    // C53 curl is a builtin even when an old external grant exists. The
+    // first-party credential refusal must win before any executable launch.
     let granted_workspace = tempfile::tempdir().unwrap();
     let granted_state = tempfile::tempdir().unwrap();
     let executable = std::env::current_exe().unwrap();
@@ -1820,22 +1810,15 @@ async fn c15_alias_family_preserves_the_grant_and_execution_paths() {
     let result = host
         .runtime()
         .execute(request(
-            "curl external_process_probe_child --exact --nocapture",
+            "curl -u user:pass http://127.0.0.1:9/",
             granted_workspace.path(),
             granted_state.path(),
         ))
         .await
         .unwrap();
-    assert_eq!(
-        result.outcome,
-        ExecutionOutcome::Completed,
-        "an explicit grant must outrank the alias table: {:?}",
-        result.runtime_error
-    );
-    assert!(
-        String::from_utf8_lossy(&result.stdout.retained).contains("FLINT_EXTERNAL_PROCESS_OK"),
-        "a granted alias destination must really execute"
-    );
+    assert_eq!(result.outcome, ExecutionOutcome::Denied, "{result:?}");
+    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::PolicyDenied);
+    assert!(result.stdout.retained.is_empty());
 }
 
 /// K02 (G-02): the standalone `CapabilityRegistry` was removed as dead

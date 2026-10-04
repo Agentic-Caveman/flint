@@ -625,7 +625,7 @@ async fn execute_request(
                     let (key, value) = assignment.split_once('=').unwrap();
                     command_variables.insert(key.to_string(), value.to_string());
                 }
-                let name = words.first().cloned().unwrap_or_default();
+                let name = canonical_fetch_head(words.first().map(String::as_str).unwrap_or_default()).to_string();
                 let args = words.into_iter().skip(1).collect::<Vec<_>>();
                 let external_grant = if !name.is_empty()
                     && !FOUNDATION_BUILTINS.contains(&name.as_str())
@@ -993,8 +993,8 @@ async fn execute_request(
                         "external",
                     )
                 } else {
-                    let fetch_plan = if name == "fetch" {
-                        match parse_fetch_args(&args) {
+                    let fetch_plan = if is_fetch_command(&name) {
+                        match parse_fetch_args(&name, &args) {
                             Ok(plan) => Some(plan),
                             Err(error) => {
                                 let outcome = if matches!(error.code, ErrorCode::NetworkDenied | ErrorCode::PolicyDenied) {
@@ -1143,16 +1143,17 @@ async fn execute_request(
                             }
                         }
                     }
-                    let result = if name == "fetch" && fetch_plan.as_ref().is_some_and(|plan| plan.url.is_none()) {
+                    let result = if is_fetch_command(&name) && fetch_plan.as_ref().is_some_and(|plan| plan.url.is_none()) {
                         BuiltinOutput {
                             stdout: Vec::new(),
-                            stderr: b"fetch: missing URL\n".to_vec(),
+                            stderr: format!("{name}: missing URL\n").into_bytes(),
                             code: 1,
                             cwd: pipeline_cwd.clone(),
                             mutations: Vec::new(),
                         }
-                    } else if name == "fetch" {
+                    } else if is_fetch_command(&name) {
                         let fetch = run_fetch_builtin(
+                            &name,
                             &id,
                             fetch_plan.as_ref().expect("fetch plan"),
                             &pipeline_cwd,
@@ -1186,7 +1187,7 @@ async fn execute_request(
                                             sequence: 0,
                                             kind: "authorization_decision".into(),
                                             fields: BTreeMap::from([
-                                                ("command".into(), serde_json::Value::String("fetch".into())),
+                                                ("command".into(), serde_json::Value::String(name.clone())),
                                                 ("decision".into(), serde_json::Value::String("allow".into())),
                                                 ("url".into(), serde_json::Value::String(url.clone())),
                                             ]),
@@ -1204,7 +1205,7 @@ async fn execute_request(
                                         sequence: 0,
                                         kind: "fetch_response".into(),
                                         fields: BTreeMap::from([
-                                            ("command".into(), serde_json::json!("fetch")),
+                                            ("command".into(), serde_json::json!(name.clone())),
                                             ("method".into(), serde_json::json!(response.method)),
                                             ("host".into(), serde_json::json!(response.host)),
                                             ("status".into(), serde_json::json!(response.status)),
@@ -1888,7 +1889,7 @@ struct AliasSteer {
 /// — never removed, and never described as unreachable.
 const ALIAS_STEERS: &[AliasSteer] = &[
     AliasSteer {
-        commands: &["curl", "wget", "httpie", "http"],
+        commands: &["httpie", "http"],
         use_instead: "fetch",
         example: "fetch http://127.0.0.1:8000/page.html",
         runnable: true,
@@ -2654,10 +2655,34 @@ fn validate_archive_entry_set(
     Ok(())
 }
 
+fn is_fetch_command(name: &str) -> bool {
+    matches!(name, "fetch" | "curl" | "wget")
+}
+
+fn canonical_fetch_head(name: &str) -> &str {
+    if name.eq_ignore_ascii_case("curl") || name.eq_ignore_ascii_case("curl.exe") {
+        "curl"
+    } else if name.eq_ignore_ascii_case("wget") || name.eq_ignore_ascii_case("wget.exe") {
+        "wget"
+    } else {
+        name
+    }
+}
+
+fn fetch_remote_name(url: &str) -> Result<String, FlintError> {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let name = without_query.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    if name.is_empty() || name.contains(':') || matches!(name, "." | "..") {
+        return Err(FlintError::new(ErrorCode::ExecutionFailed, format!("curl -O cannot derive a filename from {url}; use -o <file>")));
+    }
+    Ok(name.to_string())
+}
+
 #[derive(Debug, Clone)]
 struct FetchPlan {
     url: Option<String>,
     output_path: Option<String>,
+    remote_name_output: bool,
     method: String,
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
@@ -2672,6 +2697,7 @@ impl Default for FetchPlan {
         Self {
             url: None,
             output_path: None,
+            remote_name_output: false,
             method: "GET".into(),
             headers: Vec::new(),
             body: None,
@@ -2683,9 +2709,9 @@ impl Default for FetchPlan {
     }
 }
 
-fn fetch_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, FlintError> {
+fn fetch_value(args: &[String], index: &mut usize, flag: &str, name: &str) -> Result<String, FlintError> {
     *index += 1;
-    args.get(*index).cloned().ok_or_else(|| FlintError::new(ErrorCode::ExecutionFailed, format!("fetch {flag} requires a value")))
+    args.get(*index).cloned().ok_or_else(|| FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: {flag} requires a value")))
 }
 
 fn reject_unspendable_fetch_handle(value: &str) -> Result<(), FlintError> {
@@ -2696,74 +2722,102 @@ fn reject_unspendable_fetch_handle(value: &str) -> Result<(), FlintError> {
     }
 }
 
-fn parse_fetch_args(args: &[String]) -> Result<FetchPlan, FlintError> {
+fn unsupported_fetch_flag(name: &str, flag: &str) -> FlintError {
+    if name == "fetch" {
+        return FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {flag}"));
+    }
+    let supported = if name == "curl" {
+        "-s -S -f -L -o <file> -O -H <header> -X <method> -d <data> -m <secs> -I -i"
+    } else {
+        "-q -O <file> -H <header> -X <method> -d <data> -m <secs> -i -I -f -L"
+    };
+    FlintError::new(ErrorCode::UnsupportedConstruct, format!("{name} does not support {flag} in Flint"))
+        .construct("option")
+        .with_steer(Steer::new("flag_subset").detail("use", format!("the supported {name} subset: {supported}")))
+}
+
+fn parse_fetch_args(name: &str, args: &[String]) -> Result<FetchPlan, FlintError> {
     let mut plan = FetchPlan::default();
     let mut index = 0;
     let mut explicit_method = false;
     while index < args.len() {
         match args[index].as_str() {
-            "-o" | "--output" => plan.output_path = Some(fetch_value(args, &mut index, "-o")?),
+            "-o" | "--output" => plan.output_path = Some(fetch_value(args, &mut index, "-o", name)?),
+            "-O" if name == "curl" => plan.remote_name_output = true,
+            "-O" if name == "wget" => plan.output_path = Some(fetch_value(args, &mut index, "-O", name)?),
+            "-s" | "-S" | "--silent" | "--show-error" if name == "curl" => {}
+            "-q" if name == "wget" => {}
             "-L" | "--location" => {}
             "-i" | "--include" => plan.include_headers = true,
             "-I" | "--head" => { plan.head_only = true; plan.include_headers = true; }
             "-f" | "--fail" => plan.fail_on_http_error = true,
             "-X" | "--request" => {
-                plan.method = fetch_value(args, &mut index, "-X")?.to_ascii_uppercase();
+                plan.method = fetch_value(args, &mut index, "-X", name)?.to_ascii_uppercase();
                 reqwest::Method::from_bytes(plan.method.as_bytes()).map_err(|error|
                     FlintError::new(ErrorCode::ExecutionFailed, format!("invalid HTTP method: {error}"))
                 )?;
                 explicit_method = true;
             }
             "-H" | "--header" => {
-                let raw = fetch_value(args, &mut index, "-H")?;
-                let (name, value) = raw.split_once(':').ok_or_else(|| FlintError::new(ErrorCode::ExecutionFailed, "fetch -H requires Name: value"))?;
-                let name = name.trim();
+                let raw = fetch_value(args, &mut index, "-H", name)?;
+                let (header_name, value) = raw.split_once(':').ok_or_else(|| FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: -H requires Name: value")))?;
+                let header_name = header_name.trim();
                 let value = value.trim();
-                reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|error|
-                    FlintError::new(ErrorCode::ExecutionFailed, format!("invalid header name: {error}"))
+                reqwest::header::HeaderName::from_bytes(header_name.as_bytes()).map_err(|error|
+                    FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: invalid header name: {error}"))
                 )?;
                 reqwest::header::HeaderValue::from_str(value).map_err(|error|
-                    FlintError::new(ErrorCode::ExecutionFailed, format!("invalid header value: {error}"))
+                    FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: invalid header value: {error}"))
                 )?;
                 reject_unspendable_fetch_handle(value)?;
-                if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("proxy-authorization") {
+                if header_name.eq_ignore_ascii_case("authorization") || header_name.eq_ignore_ascii_case("proxy-authorization") {
                     return Err(FlintError::new(ErrorCode::PolicyDenied, "standalone fetch cannot spend credential headers"));
                 }
-                plan.headers.push((name.to_string(), value.to_string()));
+                plan.headers.push((header_name.to_string(), value.to_string()));
             }
             "-d" | "--data" | "--data-raw" => {
-                let raw = fetch_value(args, &mut index, "-d")?;
+                let raw = fetch_value(args, &mut index, "-d", name)?;
                 reject_unspendable_fetch_handle(&raw)?;
                 plan.body = Some(raw.into_bytes());
                 if !explicit_method { plan.method = "POST".into(); }
             }
-            "-m" | "--max-time" => {
-                let raw = fetch_value(args, &mut index, "-m")?;
-                let seconds: f64 = raw.parse().map_err(|_| FlintError::new(ErrorCode::ExecutionFailed, format!("invalid fetch timeout: {raw}")))?;
-                if !seconds.is_finite() { return Err(FlintError::new(ErrorCode::ExecutionFailed, format!("invalid fetch timeout: {raw}"))); }
+            "-m" | "--max-time" | "--timeout" => {
+                let raw = fetch_value(args, &mut index, "-m", name)?;
+                let seconds: f64 = raw.parse().map_err(|_| FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: invalid timeout value: {raw}")))?;
+                if !seconds.is_finite() { return Err(FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: invalid timeout value: {raw}"))); }
                 plan.timeout = Duration::from_secs_f64(seconds.clamp(0.05, 300.0));
             }
+            "-u" | "--user" if name == "curl" => {
+                let _ = fetch_value(args, &mut index, "-u", name)?;
+                return Err(FlintError::new(ErrorCode::PolicyDenied, "standalone curl cannot spend vaulted or plaintext credentials"));
+            }
+            "-u" | "--user" if name == "wget" => {
+                return Err(FlintError::new(ErrorCode::PolicyDenied, "wget does not accept -u; use a governed request header"));
+            }
             value if value.starts_with('-') => {
-                return Err(FlintError::new(
-                    ErrorCode::UnsupportedOption,
-                    format!("unsupported option: {value}"),
-                ));
+                return Err(unsupported_fetch_flag(name, value));
             }
             value if plan.url.is_none() => {
                 reject_unspendable_fetch_handle(value)?;
                 plan.url = Some(value.to_string());
             }
-            _ => return Err(FlintError::new(ErrorCode::ParseError, "fetch accepts one URL")),
+            _ => return Err(FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: only one URL per invocation is supported"))),
         }
         index += 1;
     }
     if plan.body.is_some() && !plan.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
         plan.headers.push(("Content-Type".into(), "application/x-www-form-urlencoded".into()));
     }
+    if plan.remote_name_output && plan.output_path.is_none() {
+        if let Some(url) = &plan.url {
+            plan.output_path = Some(fetch_remote_name(url)?);
+        }
+    }
     Ok(plan)
 }
 
 async fn run_fetch_builtin(
+    command: &str,
     execution_id: &str,
     plan: &FetchPlan,
     cwd: &std::path::Path,
@@ -2797,7 +2851,7 @@ async fn run_fetch_builtin(
         result.stderr.extend_from_slice(b"\r\n");
     }
     if failed_http {
-        result.stderr.extend_from_slice(format!("fetch: the requested URL returned error: {}\n", response.status).as_bytes());
+        result.stderr.extend_from_slice(format!("{command}: the requested URL returned error: {}\n", response.status).as_bytes());
     } else {
         let mut bytes = response.bytes.clone();
         if response.truncated { bytes.extend_from_slice(crate::fetch::TRUNCATION_MARKER.as_bytes()); }

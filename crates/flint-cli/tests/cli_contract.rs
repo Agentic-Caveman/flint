@@ -487,11 +487,9 @@ fn c15_cli_reports_the_alias_redirect_matrix() {
         value
     };
 
-    // HTTP: the destination `fetch` is a real builtin here, and it is set both
-    // as the steer command and as the taught alternative.
+    // C53 owns curl/wget as builtins. The remaining HTTP compatibility forms
+    // still teach the first-party fetch destination.
     for script in [
-        "curl http://127.0.0.1:1/page.html",
-        "wget http://127.0.0.1:1/page.html",
         "http GET http://127.0.0.1:1/",
         "httpie GET http://127.0.0.1:1/",
     ] {
