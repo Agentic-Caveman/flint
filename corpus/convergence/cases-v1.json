@@ -530,8 +530,7 @@
         },
         "files": [],
         "evidenceOrder": []
-      },
-      "developmentState": "expected-incomplete:C18"
+      }
     },
     {
       "id": "t01-p04-case-glob",
