@@ -105,6 +105,17 @@ async fn execute(cli: Cli) -> Result<i32, (i32, String)> {
                     return Err((runtime_exit_code(Some(&error)), error.message));
                 }
             };
+            // A script the parser or the language profile refuses never
+            // dispatched, so it is a structural refusal of the request even
+            // though the runtime reports it inside an authoritative result
+            // envelope (that is what lets evidence describe it). Policy
+            // denials stay successful envelopes with `outcome: denied`.
+            if let Some(error) = result.runtime_error.as_ref() {
+                if is_structural_refusal(error) {
+                    emit_error(cli.json, error);
+                    return Err((runtime_exit_code(Some(error)), error.message.clone()));
+                }
+            }
             if cli.json {
                 println!("{}", json!({"ok": true, "result": result}));
             } else {
@@ -131,6 +142,14 @@ fn emit_error(json_mode: bool, error: &FlintError) {
     if json_mode {
         println!("{}", json!({"ok": false, "error": error}));
     }
+}
+/// Whether a failure is a refusal of the script itself rather than an
+/// outcome of running it. An unparseable script never dispatched a command,
+/// so the CLI reports it as a request-level error instead of an execution
+/// result. Construct refusals raised while running (`curl` redirects, DOS
+/// aliases) are ordinary outcomes and stay successful envelopes.
+fn is_structural_refusal(error: &FlintError) -> bool {
+    matches!(error.code, ErrorCode::ParseError)
 }
 fn runtime_exit_code(error: Option<&FlintError>) -> i32 {
     match error.map(|e| &e.code) {
