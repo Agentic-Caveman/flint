@@ -322,6 +322,56 @@ async fn archive_creation_authorizes_descendants_before_reading_them() {
 }
 
 #[tokio::test]
+async fn c50_archive_listing_authorizes_reads_without_destination_writes() {
+    for (create, list, archive) in [
+        (
+            "zip bundle.zip source.txt",
+            "unzip -lq bundle.zip -d c50-list-destination",
+            "bundle.zip",
+        ),
+        (
+            "tar -cf bundle.tar source.txt",
+            "tar -tvf bundle.tar",
+            "bundle.tar",
+        ),
+        (
+            "zip bundle.zip source.txt",
+            "unzip -vq bundle.zip -d c50-list-destination",
+            "bundle.zip",
+        ),
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("source.txt"), b"payload").unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+
+        let created = runtime("c50-list-destination", requests.clone())
+            .execute(request(create, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(created.outcome, ExecutionOutcome::Completed, "{create}: {created:?}");
+        requests.lock().unwrap().clear();
+
+        let listed = runtime("c50-list-destination", requests.clone())
+            .execute(request(list, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(listed.outcome, ExecutionOutcome::Completed, "{list}: {listed:?}");
+        let requests = requests.lock().unwrap();
+        assert!(requests.iter().any(|request| matches!(
+            request,
+            AuthorizationRequest::FileRead { path, .. }
+                if path.file_name().and_then(|name| name.to_str()) == Some(archive)
+        )), "listing must authorize its archive read: {list}");
+        assert!(!requests.iter().any(|request| matches!(
+            request,
+            AuthorizationRequest::FileWrite { .. }
+        )), "listing must not ask for any destination write authority: {list}");
+        assert!(!workspace.path().join("c50-list-destination").exists());
+    }
+}
+
+#[tokio::test]
 async fn archive_creation_preserves_nested_members_for_zip_and_tar() {
     let workspace = tempfile::tempdir().unwrap();
     let sources = workspace.path().join("sources/nested/deeper");

@@ -2419,10 +2419,15 @@ enum ArchivePlan {
     Unzip {
         source: String,
         destination: String,
+        list: bool,
     },
     TarCreate {
         archive: String,
         sources: Vec<String>,
+        gzip: bool,
+    },
+    TarList {
+        source: String,
         gzip: bool,
     },
     TarExtract {
@@ -2450,13 +2455,12 @@ impl ArchivePlan {
                 effects.writes.push(archive.clone());
                 effects.reads.extend(sources.iter().cloned());
             }
-            Self::Unzip {
-                source,
-                destination,
-            } => {
+            Self::Unzip { source, destination, list } => {
                 effects.reads.push(source.clone());
-                effects.writes.push(destination.clone());
-                effects.archive_expand = Some((source.clone(), destination.clone()));
+                if !list {
+                    effects.writes.push(destination.clone());
+                    effects.archive_expand = Some((source.clone(), destination.clone()));
+                }
             }
             Self::TarCreate {
                 archive, sources, ..
@@ -2473,6 +2477,7 @@ impl ArchivePlan {
                 effects.writes.push(destination.clone());
                 effects.archive_expand = Some((source.clone(), destination.clone()));
             }
+            Self::TarList { source, .. } => effects.reads.push(source.clone()),
         }
     }
 }
@@ -2480,80 +2485,158 @@ impl ArchivePlan {
 fn parse_archive_plan(name: &str, args: &[String]) -> Result<Option<ArchivePlan>, FlintError> {
     match name {
         "zip" => {
-            if args.len() < 2 {
+            let mut operands = Vec::new();
+            let mut options = true;
+            for arg in args {
+                if options && arg == "--" {
+                    options = false;
+                    continue;
+                }
+                if options && arg.starts_with('-') && arg != "-" {
+                    let cluster = arg.strip_prefix('-').unwrap_or_default();
+                    if !cluster.is_empty()
+                        && cluster.chars().all(|flag| matches!(flag, 'q' | 'r'))
+                    {
+                        continue;
+                    }
+                    return Err(FlintError::new(
+                        ErrorCode::UnsupportedOption,
+                        format!("unsupported option: {arg}"),
+                    ));
+                }
+                operands.push(arg.clone());
+            }
+            if operands.len() < 2 {
                 return Err(FlintError::new(
                     ErrorCode::ParseError,
                     "zip requires an archive and paths",
                 ));
             }
-            if args[0].starts_with('-') {
-                return Err(FlintError::new(
-                    ErrorCode::UnsupportedOption,
-                    format!("unsupported option: {}", args[0]),
-                ));
-            }
-            if let Some(option) = args[1..].iter().find(|value| value.starts_with('-')) {
-                return Err(FlintError::new(
-                    ErrorCode::UnsupportedOption,
-                    format!("unsupported option: {option}"),
-                ));
+            if operands.iter().any(String::is_empty) {
+                return Err(FlintError::new(ErrorCode::ParseError, "zip operands must not be empty"));
             }
             Ok(Some(ArchivePlan::ZipCreate {
-                archive: args[0].clone(),
-                sources: args[1..].to_vec(),
+                archive: operands[0].clone(),
+                sources: operands[1..].to_vec(),
             }))
         }
         "unzip" => {
-            let (source, destination) = parse_unzip_args(args)?;
+            let (source, destination, list) = parse_unzip_args(args)?;
             Ok(Some(ArchivePlan::Unzip {
                 source: source.to_string(),
                 destination: destination.to_string(),
+                list,
             }))
         }
         "tar" => {
-            if args.len() < 2 {
-                return Err(FlintError::new(
-                    ErrorCode::ParseError,
-                    "tar requires a mode and archive",
-                ));
-            }
-            match args[0].as_str() {
-                "-cf" | "-czf" => {
-                    if args.len() < 3 {
-                        return Err(FlintError::new(
-                            ErrorCode::ParseError,
-                            "tar creation requires paths",
-                        ));
+            let mut create = false;
+            let mut extract = false;
+            let mut list = false;
+            let mut gzip = false;
+            let mut file = None;
+            let mut directory = None;
+            let mut members = Vec::new();
+            let mut expect_file = false;
+            let mut expect_directory = false;
+            let mut options = true;
+            let mut index = 0;
+            while index < args.len() {
+                let arg = &args[index];
+                if expect_file {
+                    if arg.is_empty() || (arg.starts_with('-') && arg != "-") {
+                        return Err(FlintError::new(ErrorCode::ParseError, "tar -f requires an archive name"));
                     }
-                    Ok(Some(ArchivePlan::TarCreate {
-                        archive: args[1].clone(),
-                        sources: args[2..].to_vec(),
-                        gzip: args[0] == "-czf",
-                    }))
+                    file = Some(arg.clone());
+                    expect_file = false;
+                    index += 1;
+                    continue;
                 }
-                "-xf" | "-xzf" => {
-                    let destination = match args.get(2).map(String::as_str) {
-                        None => ".",
-                        Some("-C") => args.get(3).ok_or_else(|| {
-                            FlintError::new(ErrorCode::ParseError, "tar -C requires a directory")
-                        })?,
-                        Some(option) => {
-                            return Err(FlintError::new(
-                                ErrorCode::UnsupportedOption,
-                                format!("unsupported option: {option}"),
-                            ));
+                if expect_directory {
+                    if arg.is_empty() || (arg.starts_with('-') && arg != "-") {
+                        return Err(FlintError::new(ErrorCode::ParseError, "tar -C requires a directory"));
+                    }
+                    if directory.replace(arg.clone()).is_some() {
+                        return Err(FlintError::new(ErrorCode::ParseError, "tar accepts one -C directory"));
+                    }
+                    expect_directory = false;
+                    index += 1;
+                    continue;
+                }
+                if options && arg == "--" {
+                    options = false;
+                    index += 1;
+                    continue;
+                }
+                if options && arg == "-C" {
+                    if directory.is_some() {
+                        return Err(FlintError::new(ErrorCode::ParseError, "tar accepts one -C directory"));
+                    }
+                    expect_directory = true;
+                    index += 1;
+                    continue;
+                }
+                let cluster = arg.strip_prefix('-').unwrap_or(arg);
+                if options && !cluster.is_empty() && cluster.chars().all(|flag| "cxtzfv".contains(flag)) {
+                    for flag in cluster.chars() {
+                        match flag {
+                            'c' => create = true,
+                            'x' => extract = true,
+                            't' => list = true,
+                            'z' => gzip = true,
+                            'v' => {}
+                            'f' => {
+                                if file.is_some() || expect_file {
+                                    return Err(FlintError::new(ErrorCode::ParseError, "tar accepts one -f archive"));
+                                }
+                                expect_file = true;
+                            }
+                            _ => unreachable!(),
                         }
-                    };
-                    Ok(Some(ArchivePlan::TarExtract {
-                        source: args[1].clone(),
-                        destination: destination.to_string(),
-                        gzip: args[0] == "-xzf",
-                    }))
+                    }
+                    index += 1;
+                    continue;
                 }
-                option => Err(FlintError::new(
-                    ErrorCode::UnsupportedOption,
-                    format!("unsupported option: {option}"),
-                )),
+                if options && arg.starts_with('-') && arg != "-" {
+                    return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {arg}")));
+                }
+                members.push(arg.clone());
+                index += 1;
+            }
+            if expect_file {
+                return Err(FlintError::new(ErrorCode::ParseError, "tar -f requires an archive name"));
+            }
+            if expect_directory {
+                return Err(FlintError::new(ErrorCode::ParseError, "tar -C requires a directory"));
+            }
+            if [create, extract, list].into_iter().filter(|mode| *mode).count() != 1 {
+                return Err(FlintError::new(ErrorCode::ParseError, "tar requires exactly one of -c, -x, -t"));
+            }
+            let archive = file.ok_or_else(|| FlintError::new(ErrorCode::ParseError, "tar requires -f and an archive"))?;
+            if archive.is_empty() || members.iter().any(String::is_empty) {
+                return Err(FlintError::new(ErrorCode::ParseError, "tar operands must not be empty"));
+            }
+            if create {
+                if members.is_empty() {
+                    return Err(FlintError::new(ErrorCode::ParseError, "tar creation requires paths"));
+                }
+                if directory.is_some() {
+                    return Err(FlintError::new(ErrorCode::UnsupportedOption, "tar -C is supported for extraction only"));
+                }
+                Ok(Some(ArchivePlan::TarCreate { archive, sources: members, gzip }))
+            } else if list {
+                if !members.is_empty() || directory.is_some() {
+                    return Err(FlintError::new(ErrorCode::ParseError, "tar listing accepts only an archive"));
+                }
+                Ok(Some(ArchivePlan::TarList { source: archive, gzip }))
+            } else {
+                if !members.is_empty() {
+                    return Err(FlintError::new(ErrorCode::ParseError, "tar extraction accepts no member operands"));
+                }
+                Ok(Some(ArchivePlan::TarExtract {
+                    source: archive,
+                    destination: directory.unwrap_or_else(|| ".".into()),
+                    gzip,
+                }))
             }
         }
         _ => Ok(None),
@@ -3184,48 +3267,53 @@ async fn run_fetch_builtin(
     Ok((result, response))
 }
 
-fn parse_unzip_args(args: &[String]) -> Result<(&str, &str), FlintError> {
-    let mut index = 0usize;
-    while matches!(args.get(index).map(String::as_str), Some("-o" | "-q")) {
+fn parse_unzip_args(args: &[String]) -> Result<(&str, &str, bool), FlintError> {
+    let mut operands = Vec::new();
+    let mut destination = ".";
+    let mut saw_destination = false;
+    let mut list = false;
+    let mut options = true;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if options && arg == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && arg == "-d" {
+            if saw_destination {
+                return Err(FlintError::new(ErrorCode::ParseError, "unzip accepts one -d directory"));
+            }
+            destination = args.get(index + 1).ok_or_else(|| {
+                FlintError::new(ErrorCode::ParseError, "unzip -d requires a directory")
+            })?;
+            if destination.is_empty() || (destination.starts_with('-') && destination != "-") {
+                return Err(FlintError::new(ErrorCode::ParseError, "unzip -d requires a directory"));
+            }
+            saw_destination = true;
+            index += 2;
+            continue;
+        }
+        if options && arg.starts_with('-') && arg != "-" {
+            let cluster = arg.strip_prefix('-').unwrap_or_default();
+            if cluster.is_empty() || !cluster.chars().all(|flag| matches!(flag, 'l' | 'v' | 'q' | 'o')) {
+                return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {arg}")));
+            }
+            list |= cluster.contains('l') || cluster.contains('v');
+            index += 1;
+            continue;
+        }
+        operands.push(arg.as_str());
         index += 1;
     }
-    let source = args
-        .get(index)
-        .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "unzip requires an archive"))?;
-    if source.starts_with('-') {
-        return Err(FlintError::new(
-            ErrorCode::UnsupportedOption,
-            format!("unsupported option: {source}"),
-        ));
+    if operands.len() != 1 {
+        return Err(FlintError::new(ErrorCode::ParseError, "unzip requires exactly one archive"));
     }
-    index += 1;
-    let destination = match args.get(index).map(String::as_str) {
-        None => ".",
-        Some("-d") => {
-            let destination = args
-                .get(index + 1)
-                .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "unzip -d requires a directory"))?;
-            if index + 2 != args.len() {
-                let extra = &args[index + 2];
-                if extra.starts_with('-') {
-                    return Err(FlintError::new(
-                        ErrorCode::UnsupportedOption,
-                        format!("unsupported option: {extra}"),
-                    ));
-                }
-                return Err(FlintError::new(ErrorCode::ParseError, "unzip accepts one archive"));
-            }
-            destination.as_str()
-        }
-        Some(option) if option.starts_with('-') => {
-            return Err(FlintError::new(
-                ErrorCode::UnsupportedOption,
-                format!("unsupported option: {option}"),
-            ))
-        }
-        Some(_) => return Err(FlintError::new(ErrorCode::ParseError, "unzip accepts one archive")),
-    };
-    Ok((source.as_str(), destination))
+    if operands[0].is_empty() {
+        return Err(FlintError::new(ErrorCode::ParseError, "unzip requires an archive"));
+    }
+    Ok((operands[0], destination, list))
 }
 
 fn run_archive_builtin(
@@ -3246,9 +3334,31 @@ fn run_archive_builtin(
             validate_archive_entry_set(authorized_sources, cwd, filesystem)?;
             result.mutations.push(filesystem.write(cwd, std::path::Path::new(archive), &bytes, false)?);
         }
-        ArchivePlan::Unzip { source, destination } => {
-            let entries = crate::archive::extract_zip(&filesystem.read(cwd, std::path::Path::new(source))?, limits.archive_entries, limits.archive_expanded_bytes)?;
+        ArchivePlan::Unzip { source, destination, list } => {
+            let bytes = filesystem.read(cwd, std::path::Path::new(source))?;
+            if *list {
+                result.stdout = crate::archive::list_zip(&bytes, limits.archive_entries)?
+                    .iter()
+                    .map(|entry| format!("{entry}\n"))
+                    .collect::<String>()
+                    .into_bytes();
+                return Ok(result);
+            }
+            let entries = crate::archive::extract_zip(&bytes, limits.archive_entries, limits.archive_expanded_bytes)?;
             result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?;
+        }
+        ArchivePlan::TarList { source, gzip } => {
+            let bytes = filesystem.read(cwd, std::path::Path::new(source))?;
+            let names = crate::archive::list_tar(
+                &bytes,
+                *gzip || (bytes.len() >= 2 && bytes[..2] == [0x1f, 0x8b]),
+                limits.archive_entries,
+            )?;
+            result.stdout = names
+                .iter()
+                .map(|entry| format!("{entry}\n"))
+                .collect::<String>()
+                .into_bytes();
         }
         ArchivePlan::TarCreate { archive, gzip, .. } => {
             let authorized_sources = authorized_sources.ok_or_else(|| {

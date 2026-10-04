@@ -135,6 +135,45 @@ pub(crate) fn extract_tar(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit
     finish_plan(entries)
 }
 
+pub(crate) fn list_zip(bytes: &[u8], entry_limit: u64) -> Result<Vec<String>, FlintError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(archive_error)?;
+    if archive.len() as u64 > entry_limit {
+        return Err(limit_error("archive entry limit exceeded"));
+    }
+    (0..archive.len())
+        .map(|index| {
+            archive
+                .by_index(index)
+                .map(|entry| entry.name().to_string())
+                .map_err(archive_error)
+        })
+        .collect()
+}
+
+pub(crate) fn list_tar(bytes: &[u8], gzip: bool, entry_limit: u64) -> Result<Vec<String>, FlintError> {
+    let reader: Box<dyn Read> = if gzip {
+        Box::new(flate2::read::GzDecoder::new(bytes))
+    } else {
+        Box::new(Cursor::new(bytes))
+    };
+    let mut archive = tar::Archive::new(reader);
+    let mut names = Vec::new();
+    for entry in archive.entries().map_err(archive_error)? {
+        if names.len() as u64 >= entry_limit {
+            return Err(limit_error("archive entry limit exceeded"));
+        }
+        names.push(
+            entry
+                .map_err(archive_error)?
+                .path()
+                .map_err(archive_error)?
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    Ok(names)
+}
+
 fn insert_entry(entries: &mut BTreeMap<PathBuf, PlannedEntry>, path: PathBuf, entry: PlannedEntry) -> Result<(), FlintError> {
     if let Some(existing) = entries.get(&path) {
         if !matches!((existing, &entry), (PlannedEntry::File(_), PlannedEntry::File(_)) | (PlannedEntry::Directory, PlannedEntry::Directory)) {
