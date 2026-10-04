@@ -603,7 +603,7 @@ async fn glob_case_and_bracket_matrix_matches_reference() {
     assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
     assert_eq!(
         result.stdout.retained,
-        b"case-exact:<Alpha.TXT>\ncase-mismatch:<al*.TXT>\nlower-extension:<a.txt>\nlower-extension:<b.txt>\nlower-extension:<c.txt>\nupper-extension:<Alpha.TXT>\nquestion:<a.txt>\nquestion:<b.txt>\nquestion:<c.txt>\nset:<a.txt>\nset:<c.txt>\n"
+        b"case-exact:<Alpha.TXT>\ncase-mismatch:<al*.TXT>\nlower-extension:<a.txt>\nlower-extension:<b.txt>\nlower-extension:<c.txt>\nupper-extension:<Alpha.TXT>\nquestion:<a.txt>\nquestion:<b.txt>\nquestion:<c.txt>\nset:<a.txt>\nset:<b.txt>\nset:<c.txt>\n"
     );
 
     std::fs::create_dir(workspace.path().join("sub")).unwrap();
@@ -652,6 +652,54 @@ async fn glob_with_missing_parent_preserves_pattern_and_continues() {
     assert!(result.stderr.retained.is_empty());
 }
 
+#[tokio::test]
+async fn c21_glob_walks_masked_parent_components_and_preserves_order_and_spelling() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    for path in [
+        "tree/C1/branch/Leaf.txt",
+        "tree/A2/branch/Leaf.txt",
+        "tree/B1/branch/Leaf.txt",
+        "tree/A1/branch/Leaf.txt",
+        "tree/Lit[x]/branch/Leaf.txt",
+        "tree/Litx/branch/Leaf.txt",
+        "tree/A1.txt",
+        "tree/B1.txt",
+        "tree/C1.txt",
+        "tree/A1/branch/Item[x].txt",
+        "tree/A1/branch/Itemx.txt",
+        "tree/Ω1/branch/é.txt",
+        "tree/A1/deeper/branch/Deep.txt",
+    ] {
+        let path = workspace.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "fixture").unwrap();
+    }
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "printf 'range:<%s>\\n' tree/[A-B][1-2]/branch/Leaf.txt; printf 'negation:<%s>\\n' tree/[!A]1/branch/Leaf.txt; printf 'protected-range-parent:<%s>\\n' tree/[A'-'C]1/branch/Leaf.txt; printf 'protected-negation-parent:<%s>\\n' tree/['!'A]1/branch/Leaf.txt; printf 'quoted-range-leaf:<%s>\\n' tree/[A'-'C]1.txt; printf 'quoted-negation-leaf:<%s>\\n' tree/['!'A]1.txt; printf 'nested:<%s>\\n' tree/**/branch/Leaf.txt; printf 'spelling:<%s>\\n' ./tree/[A-B]1/branch/Leaf.txt; printf 'protected-parent:<%s>\\n' tree/'Lit[x]'/branch/*.txt; printf 'protected-leaf:<%s>\\n' tree/A*/branch/'Item[x].txt'; printf 'missing:<%s>\\n' tree/Missing*/branch/Leaf.txt; printf 'unmatched:<%s>\\n' tree/A1/branch/no-match*.txt; printf 'unicode:<%s>\\n' tree/?1/branch/?.txt",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(
+        String::from_utf8(result.stdout.retained).unwrap(),
+        "range:<tree/A1/branch/Leaf.txt>\nrange:<tree/A2/branch/Leaf.txt>\nrange:<tree/B1/branch/Leaf.txt>\nnegation:<tree/B1/branch/Leaf.txt>\nnegation:<tree/C1/branch/Leaf.txt>\nprotected-range-parent:<tree/[A-C]1/branch/Leaf.txt>\nprotected-negation-parent:<tree/[!A]1/branch/Leaf.txt>\nquoted-range-leaf:<tree/A1.txt>\nquoted-range-leaf:<tree/C1.txt>\nquoted-negation-leaf:<tree/A1.txt>\nnested:<tree/A1/branch/Leaf.txt>\nnested:<tree/A2/branch/Leaf.txt>\nnested:<tree/B1/branch/Leaf.txt>\nnested:<tree/C1/branch/Leaf.txt>\nnested:<tree/Lit[x]/branch/Leaf.txt>\nnested:<tree/Litx/branch/Leaf.txt>\nspelling:<./tree/A1/branch/Leaf.txt>\nspelling:<./tree/B1/branch/Leaf.txt>\nprotected-parent:<tree/Lit[x]/branch/*.txt>\nprotected-leaf:<tree/A*/branch/Item[x].txt>\nmissing:<tree/Missing*/branch/Leaf.txt>\nunmatched:<tree/A1/branch/no-match*.txt>\nunicode:<tree/Ω1/branch/é.txt>\n"
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn glob_rejects_outside_junction_candidates_and_missing_tails() {
@@ -664,6 +712,8 @@ fn glob_rejects_outside_junction_candidates_and_missing_tails() {
     std::fs::create_dir_all(&outside).unwrap();
     let inside = workspace.join("inside");
     std::fs::create_dir_all(&inside).unwrap();
+    std::fs::write(inside.join("Secret.RS"), "safe").unwrap();
+    std::fs::write(outside.join("Secret.TXT"), "escape").unwrap();
     let safe_junction = workspace.join("Safe");
     let safe_junction_arg = safe_junction.to_string_lossy().into_owned();
     let inside_arg = inside.to_string_lossy().into_owned();
@@ -691,6 +741,33 @@ fn glob_rejects_outside_junction_candidates_and_missing_tails() {
 
     let filesystem = flint_runtime::filesystem::FileSystem::new(&workspace).unwrap();
     assert_eq!(filesystem.glob(&workspace, "S*").unwrap(), ["Safe"]);
+    assert_eq!(
+        filesystem.glob(&workspace, "S*/Secret.RS").unwrap(),
+        ["Safe/Secret.RS"]
+    );
+    let alias_a = workspace.join("AliasA");
+    let alias_a_arg = alias_a.to_string_lossy().into_owned();
+    let alias_b = workspace.join("AliasB");
+    let alias_b_arg = alias_b.to_string_lossy().into_owned();
+    for alias in [&alias_a_arg, &alias_b_arg] {
+        let output = Command::new("cmd")
+            .args(["/c", "mklink", "/J", alias, &inside_arg])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "could not create alias junction: {}", String::from_utf8_lossy(&output.stdout));
+    }
+    assert_eq!(
+        filesystem.glob(&workspace, "A*/*.RS").unwrap(),
+        ["AliasA/Secret.RS", "AliasB/Secret.RS"]
+    );
+    assert_eq!(
+        filesystem.glob(&workspace, "inside/*.RS").unwrap(),
+        ["inside/Secret.RS"]
+    );
+    let escaped = filesystem
+        .glob(&workspace, "E*/Secret.TXT")
+        .expect_err("an escaping wildcard-parent candidate must be denied before exposure");
+    assert_eq!(escaped.code, ErrorCode::PolicyDenied, "{escaped:?}");
     let error = filesystem
         .glob(&workspace, "Escape/MissingDir/*.RS")
         .unwrap_err();
@@ -701,6 +778,25 @@ fn glob_rejects_outside_junction_candidates_and_missing_tails() {
         .glob(&workspace, "E*")
         .expect_err("an escaping reparse candidate must be denied before it is rendered");
     assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
+
+    let cycle_a = workspace.join("CycleA");
+    let cycle_b = workspace.join("CycleB");
+    std::fs::create_dir_all(&cycle_a).unwrap();
+    std::fs::create_dir_all(&cycle_b).unwrap();
+    std::fs::write(cycle_a.join("marker.txt"), "a").unwrap();
+    for (link, target) in [(cycle_a.join("back"), &cycle_b), (cycle_b.join("back"), &cycle_a)] {
+        let link = link.to_string_lossy().into_owned();
+        let target = target.to_string_lossy().into_owned();
+        let output = Command::new("cmd")
+            .args(["/c", "mklink", "/J", &link, &target])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "could not create cycle junction: {}", String::from_utf8_lossy(&output.stdout));
+    }
+    assert_eq!(
+        filesystem.glob(&workspace, "CycleA/*/*/marker.txt").unwrap(),
+        ["CycleA/back/back/marker.txt"]
+    );
 }
 
 #[tokio::test]

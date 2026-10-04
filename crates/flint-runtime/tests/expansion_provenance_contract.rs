@@ -100,7 +100,7 @@ async fn c20_escaped_backslashes_stay_literal_across_runtime_globbing() {
         (r"CaseDir\\Alpha\\*.RS", "<CaseDir\\Alpha\\*.RS>\n"),
         (r"..\\outside\\*.RS", "<..\\outside\\*.RS>\n"),
         ("CaseDir/Alpha/*.RS", "<CaseDir/Alpha/Foo.RS>\n"),
-        ("CaseDir/*/Foo.RS", "<CaseDir/*/Foo.RS>\n"),
+        ("CaseDir/*/Foo.RS", "<CaseDir/Alpha/Foo.RS>\n<CaseDir/Beta/Foo.RS>\n"),
     ] {
         let result = host
             .runtime()

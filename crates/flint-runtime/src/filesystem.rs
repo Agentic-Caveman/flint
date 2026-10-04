@@ -396,47 +396,103 @@ impl FileSystem {
         if has_literal_windows_backslash(pattern, backslash_separator_mask) {
             return Ok(vec![pattern.to_string()]);
         }
-        let path = Path::new(pattern);
-        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-        #[cfg(windows)]
-        let prefix_end = pattern.rfind(['/', '\\']).map(|index| index + 1).unwrap_or(0);
-        #[cfg(not(windows))]
-        let prefix_end = pattern.rfind('/').map(|index| index + 1).unwrap_or(0);
-        let path_prefix = &pattern[..prefix_end];
-        let name_start = path_prefix.chars().count();
-        let name_mask = mask.get(name_start..).unwrap_or(&[]);
-        // Wildcard-parent traversal remains C21. Preserve the existing
-        // standalone behavior here rather than broadening this batch.
-        if parent.to_string_lossy().chars().any(|ch| matches!(ch, '*' | '?' | '[')) {
+        let components = glob_components(pattern, mask, backslash_separator_mask);
+        let Some(first_glob) = components
+            .iter()
+            .position(|component| has_active_glob(&component.text, &component.mask))
+        else {
+            return Ok(vec![pattern.to_string()]);
+        };
+        let has_wildcard_parent = components
+            .iter()
+            .take(components.len().saturating_sub(1))
+            .any(|component| component.text.chars().any(|ch| matches!(ch, '*' | '?' | '[')));
+        if has_wildcard_parent && has_protected_glob_syntax(pattern, mask) {
             return Ok(vec![pattern.to_string()]);
         }
-        let entries = match self.read_dir(cwd, parent) {
-            Ok(entries) => entries,
-            Err(error) if error.io_failure == Some(IoFailure::NotFound) => {
-                self.ensure_missing_path_is_confined(cwd, parent)?;
-                Vec::new()
+        let mut prefix = String::new();
+        for (index, component) in components.iter().enumerate().take(first_glob + 1) {
+            prefix.push_str(&component.separator_before);
+            if index < first_glob {
+                prefix.push_str(&component.text);
             }
-            Err(error) => return Err(error),
-        };
+        }
+
+        let mut paths = vec![prefix];
         let mut matches = Vec::new();
-        for entry in entries {
-            let Some(entry_name) = entry.file_name().and_then(|value| value.to_str()).map(str::to_owned) else {
-                continue;
-            };
-            if !glob_match_masked(name, name_mask, &entry_name) {
-                continue;
+        for (index, component) in components.iter().enumerate().skip(first_glob) {
+            let final_component = index + 1 == components.len();
+            let active = has_active_glob(&component.text, &component.mask);
+            let mut next_paths = Vec::new();
+            for current in paths {
+                let directory = if current.is_empty() { "." } else { &current };
+                let candidate_prefix = if index == first_glob {
+                    current.clone()
+                } else {
+                    format!("{current}{}", component.separator_before)
+                };
+                if active {
+                    for entry in self.glob_read_dir(cwd, Path::new(directory))? {
+                        let Some(entry_name) = entry.file_name().and_then(|value| value.to_str()) else {
+                            continue;
+                        };
+                        if !glob_match_masked(&component.text, &component.mask, entry_name) {
+                            continue;
+                        }
+                        let candidate = format!("{candidate_prefix}{entry_name}");
+                        if self.glob_candidate_exists(cwd, &candidate)? {
+                            if final_component {
+                                matches.push(shell_pathname(Path::new(&candidate)));
+                            } else {
+                                next_paths.push(candidate);
+                            }
+                        }
+                    }
+                } else {
+                    let candidate = format!("{candidate_prefix}{}", component.text);
+                    if self.glob_candidate_exists(cwd, &candidate)? {
+                        if final_component {
+                            matches.push(shell_pathname(Path::new(&candidate)));
+                        } else {
+                            next_paths.push(candidate);
+                        }
+                    }
+                }
             }
-            let path = format!("{path_prefix}{entry_name}");
-            match self.resolve_existing(cwd, Path::new(&path)) {
-                Ok(_) => matches.push(shell_pathname(Path::new(&path))),
-                Err(error) if error.io_failure == Some(IoFailure::NotFound) => {}
-                Err(error) => return Err(error),
+            paths = next_paths;
+            if paths.is_empty() && !final_component {
+                break;
             }
         }
         matches.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         if matches.is_empty() { matches.push(pattern.to_string()); }
         Ok(matches)
+    }
+
+    fn glob_read_dir(&self, cwd: &Path, path: &Path) -> Result<Vec<PathBuf>, FlintError> {
+        match self.read_dir(cwd, path) {
+            Ok(entries) => Ok(entries),
+            Err(error)
+                if matches!(error.io_failure, Some(IoFailure::NotFound | IoFailure::NotADirectory)) =>
+            {
+                self.ensure_missing_path_is_confined(cwd, path)?;
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn glob_candidate_exists(&self, cwd: &Path, path: &str) -> Result<bool, FlintError> {
+        match self.resolve_existing(cwd, Path::new(path)) {
+            Ok(_) => Ok(true),
+            Err(error)
+                if matches!(error.io_failure, Some(IoFailure::NotFound | IoFailure::NotADirectory)) =>
+            {
+                self.ensure_missing_path_is_confined(cwd, Path::new(path))?;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn ensure_within(&self, candidate: &Path) -> Result<(), FlintError> {
@@ -449,12 +505,23 @@ impl FileSystem {
         loop {
             match fs::canonicalize(ancestor) {
                 Ok(canonical) => return self.ensure_within(&canonical),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
                     match fs::symlink_metadata(ancestor) {
                         Ok(metadata) if is_reparse_point(&metadata) => return Err(denied(ancestor)),
-                        Ok(_) => return Err(io_error_for_path(ancestor, error)),
+                        Ok(_) if error.kind() == std::io::ErrorKind::NotFound => {
+                            return Err(io_error_for_path(ancestor, error))
+                        }
+                        Ok(_) => {}
                         Err(metadata_error)
-                            if metadata_error.kind() == std::io::ErrorKind::NotFound => {}
+                            if matches!(
+                                metadata_error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) => {}
                         Err(metadata_error) => {
                             return Err(io_error_for_path(ancestor, metadata_error))
                         }
@@ -612,11 +679,71 @@ fn is_directory_entry(metadata: &fs::Metadata) -> bool {
     }
 }
 
+struct GlobComponent {
+    text: String,
+    mask: Vec<bool>,
+    separator_before: String,
+}
+
+fn glob_components(pattern: &str, mask: &[bool], separator_mask: &[bool]) -> Vec<GlobComponent> {
+    let mut components = Vec::new();
+    let mut separator_before = String::new();
+    let mut text = String::new();
+    let mut component_mask = Vec::new();
+    for (index, ch) in pattern.chars().enumerate() {
+        let separator = ch == '/'
+            || (cfg!(windows)
+                && ch == '\\'
+                && separator_mask.get(index).copied().unwrap_or(false));
+        if separator {
+            if !text.is_empty() {
+                components.push(GlobComponent {
+                    text: std::mem::take(&mut text),
+                    mask: std::mem::take(&mut component_mask),
+                    separator_before: std::mem::take(&mut separator_before),
+                });
+            }
+            separator_before.push(ch);
+        } else {
+            text.push(ch);
+            component_mask.push(mask.get(index).copied().unwrap_or(false));
+        }
+    }
+    if !text.is_empty() {
+        components.push(GlobComponent {
+            text,
+            mask: component_mask,
+            separator_before,
+        });
+    }
+    components
+}
+
 enum GlobToken {
     AnyRun,
     AnyOne,
-    Set(Vec<char>),
+    Set(GlobSet),
     Literal(char),
+}
+
+enum GlobSetMember {
+    Character(char),
+    Range(char, char),
+}
+
+struct GlobSet {
+    negated: bool,
+    members: Vec<GlobSetMember>,
+}
+
+impl GlobSet {
+    fn matches(&self, ch: char) -> bool {
+        let matched = self.members.iter().any(|member| match member {
+            GlobSetMember::Character(character) => *character == ch,
+            GlobSetMember::Range(start, end) => (*start..=*end).contains(&ch),
+        });
+        matched != self.negated
+    }
 }
 
 fn has_active_glob(pattern: &str, mask: &[bool]) -> bool {
@@ -624,6 +751,23 @@ fn has_active_glob(pattern: &str, mask: &[bool]) -> bool {
         .chars()
         .enumerate()
         .any(|(index, ch)| mask.get(index).copied().unwrap_or(false) && matches!(ch, '*' | '?' | '['))
+}
+
+fn has_protected_glob_syntax(pattern: &str, mask: &[bool]) -> bool {
+    let mut in_class = false;
+    for (index, ch) in pattern.chars().enumerate() {
+        let active = mask.get(index).copied().unwrap_or(false);
+        match ch {
+            '[' if !active => return true,
+            '[' => in_class = true,
+            ']' if !active => return true,
+            ']' => in_class = false,
+            '*' | '?' if !active => return true,
+            '-' | '!' | '^' if in_class && !active => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -646,9 +790,7 @@ fn glob_match_masked(pattern: &str, mask: &[bool], value: &str) -> bool {
             table[row][column] = match &tokens[row - 1] {
                 GlobToken::AnyRun => table[row - 1][column] || table[row][column - 1],
                 GlobToken::AnyOne => table[row - 1][column - 1],
-                GlobToken::Set(set) => {
-                    set.contains(&value[column - 1]) && table[row - 1][column - 1]
-                }
+                GlobToken::Set(set) => set.matches(value[column - 1]) && table[row - 1][column - 1],
                 GlobToken::Literal(ch) => {
                     *ch == value[column - 1] && table[row - 1][column - 1]
                 }
@@ -673,19 +815,28 @@ fn glob_tokens_masked(pattern: &[char], mask: &[bool]) -> Vec<GlobToken> {
                 index += 1;
             }
             '[' if active => {
-                let close = pattern[index + 1..]
+                let mut scan = index + 1;
+                if matches!(pattern.get(scan), Some('!') | Some('^'))
+                    && mask.get(scan).copied().unwrap_or(false)
+                {
+                    scan += 1;
+                }
+                if pattern.get(scan) == Some(&']') && mask.get(scan).copied().unwrap_or(false) {
+                    scan += 1;
+                }
+                let close = pattern[scan..]
                     .iter()
                     .enumerate()
                     .find(|(offset, ch)| {
                         **ch == ']'
                             && mask
-                                .get(index + 1 + *offset)
+                                .get(scan + *offset)
                                 .copied()
                                 .unwrap_or(false)
                     })
-                    .map(|(offset, _)| index + 1 + offset);
+                    .map(|(offset, _)| scan + offset);
                 if let Some(close) = close {
-                    tokens.push(GlobToken::Set(pattern[index + 1..close].to_vec()));
+                    tokens.push(GlobToken::Set(glob_set(pattern, mask, index + 1, close)));
                     index = close + 1;
                 } else {
                     tokens.push(GlobToken::Literal('['));
@@ -699,6 +850,34 @@ fn glob_tokens_masked(pattern: &[char], mask: &[bool]) -> Vec<GlobToken> {
         }
     }
     tokens
+}
+
+fn glob_set(pattern: &[char], mask: &[bool], start: usize, end: usize) -> GlobSet {
+    let mut index = start;
+    let negated = matches!(pattern.get(index), Some('!') | Some('^'))
+        && mask.get(index).copied().unwrap_or(false);
+    if negated {
+        index += 1;
+    }
+    let mut members = Vec::new();
+    if index < end && pattern[index] == ']' && mask.get(index).copied().unwrap_or(false) {
+        members.push(GlobSetMember::Character(']'));
+        index += 1;
+    }
+    while index < end {
+        if index + 2 < end
+            && pattern[index + 1] == '-'
+            && mask.get(index + 1).copied().unwrap_or(false)
+            && pattern[index] <= pattern[index + 2]
+        {
+            members.push(GlobSetMember::Range(pattern[index], pattern[index + 2]));
+            index += 3;
+        } else {
+            members.push(GlobSetMember::Character(pattern[index]));
+            index += 1;
+        }
+    }
+    GlobSet { negated, members }
 }
 
 #[cfg(test)]

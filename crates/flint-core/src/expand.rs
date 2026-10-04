@@ -456,7 +456,7 @@ fn push_text_with_separator(
     out.extend(text.chars().map(|ch| MarkedChar {
         ch,
         split,
-        glob: glob && matches!(ch, '*' | '?' | '[' | ']'),
+        glob: glob && matches!(ch, '*' | '?' | '[' | ']' | '-' | '!' | '^'),
         backslash_separator: ch == '\\' && backslash_is_separator,
     }));
 }
