@@ -214,6 +214,12 @@ pub(crate) struct BuiltinEffects {
     pub(crate) du_snapshot: Option<DuTraversalSnapshot>,
     pub(crate) sha256_plan: Option<HashPlan>,
     pub(crate) test_plan: Option<TestPlan>,
+    /// C44 text utilities. These read operands but never write, so only their
+    /// reads are declared for authorization.
+    pub(crate) nl_plan: Option<NlPlan>,
+    pub(crate) comm_plan: Option<CommPlan>,
+    pub(crate) paste_plan: Option<PastePlan>,
+    pub(crate) rev_plan: Option<RevPlan>,
     pub(crate) cd_target: Option<String>,
 }
 
@@ -243,6 +249,424 @@ pub(crate) struct HeadTailPlan {
     pub(crate) count: usize,
     pub(crate) bytes_mode: bool,
     pub(crate) path: Option<String>,
+}
+
+/// The filesystem reads a list of C44 text inputs implies.
+///
+/// `Stdin` contributes nothing: it is the command's own input, so authorizing a
+/// path for it would authorize a read nothing performs.
+fn declared_text_reads(inputs: &[TextInput]) -> Vec<String> {
+    inputs
+        .iter()
+        .filter_map(|input| match input {
+            TextInput::Stdin => None,
+            TextInput::File(path) => Some(path.clone()),
+        })
+        .collect()
+}
+
+/// Expand a `paste -d` delimiter list into separator strings.
+///
+/// The four escapes verified against GNU coreutils 8.32 are supported. Any
+/// other backslash form -- an unknown letter, a digit starting an octal escape,
+/// or a trailing backslash -- is refused rather than silently reinterpreted. An
+/// empty list is meaningful: it yields empty separators, which is not the same
+/// as falling back to a tab.
+fn expand_delimiters(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut chars = raw.chars();
+    while let Some(value) = chars.next() {
+        if value != '\\' {
+            out.push(value.to_string());
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push("\t".to_string()),
+            Some('n') => out.push("\n".to_string()),
+            Some('r') => out.push("\r".to_string()),
+            Some('\\') => out.push("\\".to_string()),
+            Some(other) if other.is_ascii_digit() => {
+                return Err(format!("delimiter list contains an unsupported octal escape: \\{other}"))
+            }
+            Some(other) => {
+                return Err(format!("delimiter list contains an unsupported escape: \\{other}"))
+            }
+            None => return Err("delimiter list ends with an unescaped backslash".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+/// The separator for a given gap between fields.
+///
+/// The list cycles, so `-d ab` alternates gaps, and an empty list yields empty
+/// separators rather than silently reverting to a tab.
+fn separator_at(delimiters: &[String], position: usize) -> &str {
+    if delimiters.is_empty() {
+        return "";
+    }
+    delimiters[position % delimiters.len()].as_str()
+}
+
+fn parse_nl_plan(args: &[String]) -> NlPlan {
+    // Options are walked explicitly rather than stripped: stripping would
+    // silently swallow an unknown option and would also read `-ba` as a flag
+    // after `--`, where it is a filename.
+    let mut number_all = false;
+    let mut inputs = Vec::new();
+    let mut refusal = None;
+    let mut options = true;
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if options && arg == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && arg == "-ba" {
+            number_all = true;
+            index += 1;
+            continue;
+        }
+        if options && arg.len() > 1 && arg.starts_with('-') && arg != "-" {
+            refusal = Some(format!("nl: unrecognized option '{arg}'\n"));
+            break;
+        }
+        inputs.push(if arg == "-" { TextInput::Stdin } else { TextInput::File(arg.to_string()) });
+        index += 1;
+    }
+    NlPlan { number_all, inputs, refusal }
+}
+
+/// One `comm` input plus the two-deep line history GNU keeps for it.
+///
+/// The history is required because at end-of-file the last two lines are
+/// re-checked: an unpairable line may have been discovered since the previous
+/// refill, which is what activates the order check.
+struct CommInput {
+    lines: Vec<String>,
+    cursor: usize,
+    current: Option<String>,
+    previous: Option<String>,
+    before_previous: Option<String>,
+    warned: bool,
+}
+
+impl CommInput {
+    fn new(bytes: &[u8]) -> Self {
+        let lines: Vec<String> = String::from_utf8_lossy(bytes)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        // The opening read is not order-checked, so seed `current` directly.
+        let current = lines.first().cloned();
+        let cursor = usize::from(current.is_some());
+        Self { lines, cursor, current, previous: None, before_previous: None, warned: false }
+    }
+
+    /// Take the next line, rotating the history as GNU rotates its buffers.
+    fn advance(&mut self) {
+        self.before_previous = self.previous.take();
+        self.previous = self.current.take();
+        self.current = self.lines.get(self.cursor).cloned();
+        if self.current.is_some() {
+            self.cursor += 1;
+        }
+    }
+
+    /// The pair to order-check: the last two lines at EOF, else previous/current.
+    fn check_pair(&self) -> (Option<&str>, Option<&str>) {
+        if self.current.is_some() {
+            (self.previous.as_deref(), self.current.as_deref())
+        } else {
+            (self.before_previous.as_deref(), self.previous.as_deref())
+        }
+    }
+}
+
+fn order_disordered(mode: OrderCheck, seen_unpairable: bool, input: &CommInput) -> bool {
+    if mode == OrderCheck::Never || input.warned {
+        return false;
+    }
+    if mode == OrderCheck::Default && !seen_unpairable {
+        return false;
+    }
+    let (Some(previous), Some(current)) = input.check_pair() else { return false };
+    // Byte order, matching memcmp2 rather than locale collation.
+    previous.as_bytes() > current.as_bytes()
+}
+
+/// Merge two inputs into comm's three columns, applying GNU's order diagnostics.
+fn run_comm(
+    plan: &CommPlan,
+    filesystem: &FileSystem,
+    cwd: &Path,
+    stdin: &[u8],
+) -> Result<BuiltinOutput, FlintError> {
+    let mut inputs = [
+        CommInput::new(&read_text_input(filesystem, cwd, &plan.inputs[0], stdin)?),
+        CommInput::new(&read_text_input(filesystem, cwd, &plan.inputs[1], stdin)?),
+    ];
+    let column2_prefix = if plan.suppress1 { "" } else { "\t" };
+    let column3_prefix = match (plan.suppress1, plan.suppress2) {
+        (false, false) => "\t\t",
+        (true, true) => "",
+        _ => "\t",
+    };
+    let mut out = String::new();
+    let mut stderr = String::new();
+    // The gate is global: one unpairable line anywhere enables checking for both.
+    let mut seen_unpairable = false;
+
+    while inputs[0].current.is_some() || inputs[1].current.is_some() {
+        // An exhausted input is treated as holding an infinitely large line, so
+        // the surviving input's remaining lines all become unpairable.
+        let order = match (&inputs[0].current, &inputs[1].current) {
+            (None, _) => 1,
+            (_, None) => -1,
+            (Some(left), Some(right)) => match left.as_bytes().cmp(right.as_bytes()) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            },
+        };
+
+        let mut refill = [false; 2];
+        if order == 0 {
+            if !plan.suppress3 {
+                let line = inputs[0].current.clone().unwrap_or_default();
+                out.push_str(&format!("{column3_prefix}{line}\n"));
+            }
+            refill = [true, true];
+        } else {
+            seen_unpairable = true;
+            if order < 0 {
+                if !plan.suppress1 {
+                    let line = inputs[0].current.clone().unwrap_or_default();
+                    out.push_str(&format!("{line}\n"));
+                }
+                refill = [true, false];
+            } else {
+                if !plan.suppress2 {
+                    let line = inputs[1].current.clone().unwrap_or_default();
+                    out.push_str(&format!("{column2_prefix}{line}\n"));
+                }
+                refill = [false, true];
+            }
+        }
+
+        for (index, fill) in refill.iter().enumerate() {
+            if !fill {
+                continue;
+            }
+            inputs[index].advance();
+            if !order_disordered(plan.order_check, seen_unpairable, &inputs[index]) {
+                continue;
+            }
+            inputs[index].warned = true;
+            stderr.push_str(&format!("comm: file {} is not in sorted order\n", index + 1));
+            // --check-order makes the first disorder fatal, which is why the
+            // trailing "input is not in sorted order" never appears for it.
+            if plan.order_check == OrderCheck::Always {
+                return Ok(BuiltinOutput {
+                    stdout: out.into_bytes(),
+                    stderr: stderr.into_bytes(),
+                    code: 1,
+                    cwd: cwd.to_path_buf(),
+                    mutations: Vec::new(),
+                });
+            }
+        }
+    }
+
+    // Deferred to the end: the default mode reports each file as a warning and
+    // fails once, here. Diagnostics never change the columns produced.
+    let code = if inputs.iter().any(|input| input.warned) {
+        stderr.push_str("comm: input is not in sorted order\n");
+        1
+    } else {
+        0
+    };
+    Ok(BuiltinOutput {
+        stdout: out.into_bytes(),
+        stderr: stderr.into_bytes(),
+        code,
+        cwd: cwd.to_path_buf(),
+        mutations: Vec::new(),
+    })
+}
+
+/// Paste corresponding lines of each input, or serialize them under `-s`.
+fn run_paste(
+    plan: &PastePlan,
+    filesystem: &FileSystem,
+    cwd: &Path,
+    stdin: &[u8],
+) -> Result<BuiltinOutput, FlintError> {
+    let mut columns: Vec<Vec<String>> = Vec::new();
+    for spec in &plan.inputs {
+        let bytes = read_text_input(filesystem, cwd, spec, stdin)?;
+        columns.push(String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect());
+    }
+    let mut out = String::new();
+    // The delimiter list cycles by separator position, so `-d ab` alternates the
+    // gaps between columns rather than repeating one separator throughout, and
+    // an empty list yields empty separators.
+    if plan.serial {
+        // `-s` serializes: each input collapses to a single output line whose
+        // own lines are joined by the delimiter list, cycling within the input.
+        for column in &columns {
+            for (position, line) in column.iter().enumerate() {
+                if position > 0 {
+                    out.push_str(separator_at(&plan.delimiters, position - 1));
+                }
+                out.push_str(line);
+            }
+            out.push('\n');
+        }
+    } else {
+        // Without `-s` the longest input sets the row count and an input that
+        // has run out contributes an empty field. That is why an empty `-`
+        // still emits the later columns behind a leading tab.
+        let depth = columns.iter().map(Vec::len).max().unwrap_or(0);
+        for row in 0..depth {
+            for (index, column) in columns.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(separator_at(&plan.delimiters, index - 1));
+                }
+                out.push_str(column.get(row).map(String::as_str).unwrap_or(""));
+            }
+            out.push('\n');
+        }
+    }
+    Ok(output(out.into_bytes(), 0, cwd))
+}
+
+/// Reverse the characters within each line, preserving line order.
+///
+/// This is util-linux `rev` semantics (and Code Dweller's), which is *not* the
+/// same as emitting a file's lines back to front.
+fn run_rev(
+    plan: &RevPlan,
+    filesystem: &FileSystem,
+    cwd: &Path,
+    stdin: &[u8],
+) -> Result<BuiltinOutput, FlintError> {
+    let mut out = String::new();
+    for spec in &plan.inputs {
+        let bytes = read_text_input(filesystem, cwd, spec, stdin)?;
+        let text = String::from_utf8_lossy(&bytes);
+        // An unterminated final line stays unterminated, so the terminator is
+        // re-applied per line rather than by splitting on it.
+        let unterminated = !text.is_empty() && !text.ends_with('\n');
+        // `split` leaves a trailing empty piece after a final '\n'; that is the
+        // terminator, not a line, so it is dropped.
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        if !unterminated {
+            lines.pop();
+        }
+        let last = lines.len().saturating_sub(1);
+        for (position, line) in lines.into_iter().enumerate() {
+            out.extend(line.chars().rev());
+            // The final line of an unterminated input must stay unterminated.
+            if !unterminated || position != last {
+                out.push('\n');
+            }
+        }
+    }
+    Ok(output(out.into_bytes(), 0, cwd))
+}
+
+/// Read one C44 text input, treating `-` as the command's own stdin.
+fn read_text_input(
+    filesystem: &FileSystem,
+    cwd: &Path,
+    input: &TextInput,
+    stdin: &[u8],
+) -> Result<Vec<u8>, FlintError> {
+    match input {
+        TextInput::Stdin => Ok(stdin.to_vec()),
+        TextInput::File(path) => read_path(filesystem, path, cwd),
+    }
+}
+
+/// A refusal the caller should render as a shell failure.
+///
+/// Argument errors are reported as an ordinary failure result -- status 1 plus
+/// a stderr message -- rather than as a runtime error. Both shapes exist in this
+/// crate, and picking the error shape here would make the two implementations
+/// disagree on observable behavior for the same bad input.
+pub(crate) fn refusal(message: String, cwd: &Path) -> BuiltinOutput {
+    output_with_stderr(message.into_bytes(), 1, cwd)
+}
+
+/// One C44 text input operand, in the order the user wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TextInput {
+    /// `-`: the command's own stdin. Not a filesystem read, so it is modelled
+    /// here rather than in `reads`, keeping authorization honest.
+    Stdin,
+    /// An ordinary operand: a real filesystem read, authorized as one.
+    File(String),
+}
+
+/// When `comm` reports disordered input.
+///
+/// `Default` reproduces GNU's gate: checking activates only once the merge has
+/// produced an unpairable line, which is why two identical unsorted files --
+/// whose every line pairs -- pass silently. The gate is global across both
+/// inputs, and at end-of-file the last two lines are re-checked because an
+/// unpairable line may have been discovered since the previous refill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderCheck {
+    Default,
+    /// Always report, and treat the first report as fatal.
+    Always,
+    /// Never report.
+    Never,
+}
+
+impl Default for OrderCheck {
+    fn default() -> Self {
+        OrderCheck::Default
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NlPlan {
+    /// `-ba`: number blank lines too.
+    pub(crate) number_all: bool,
+    pub(crate) inputs: Vec<TextInput>,
+    /// Set when argv was rejected. Execution reports it as a shell failure
+    /// instead of a runtime error, matching the other implementation.
+    pub(crate) refusal: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommPlan {
+    pub(crate) order_check: OrderCheck,
+    pub(crate) suppress1: bool,
+    pub(crate) suppress2: bool,
+    pub(crate) suppress3: bool,
+    pub(crate) inputs: Vec<TextInput>,
+    pub(crate) refusal: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PastePlan {
+    pub(crate) serial: bool,
+    /// The `-d` list. Delimiters cycle by separator position, so a two-character
+    /// list alternates between the first and second columns' gaps.
+    pub(crate) delimiters: Vec<String>,
+    pub(crate) inputs: Vec<TextInput>,
+    pub(crate) refusal: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RevPlan {
+    pub(crate) inputs: Vec<TextInput>,
+    pub(crate) refusal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -453,6 +877,123 @@ pub(crate) fn interpret_builtin_effects(
                 effects.reads.push(path.clone());
             }
             effects.head_tail_plan = Some(plan);
+        }
+        "nl" => {
+            let plan = parse_nl_plan(args);
+            // A rejected argv declares no reads: execution refuses before any
+            // operand is opened.
+            if plan.refusal.is_none() {
+                effects.reads.extend(declared_text_reads(&plan.inputs));
+            }
+            effects.nl_plan = Some(plan);
+        }
+        "comm" | "paste" | "rev" => {
+            // These share one operand grammar: options are stripped, `-` means
+            // stdin, and everything else is a declared filesystem read.
+            let mut order_check = OrderCheck::Default;
+            let mut serial = false;
+            let mut delimiters: Vec<String> = vec!["\t".to_string()];
+            let mut refusal: Option<String> = None;
+            let mut suppress = (false, false, false);
+            let mut inputs = Vec::new();
+            let mut options = true;
+            // `-d` consumes the following operand, so the walk is indexed rather than a
+            // plain iterator. Every character of the list is kept: GNU cycles
+            // through them by separator position rather than using only the first.
+            let mut index = 0usize;
+            while index < args.len() {
+                let arg = args[index].as_str();
+                if options && arg == "--" {
+                    options = false;
+                    index += 1;
+                    continue;
+                }
+                if options && arg == "--check-order" && name == "comm" {
+                    order_check = OrderCheck::Always;
+                    index += 1;
+                    continue;
+                }
+                if options && arg == "--nocheck-order" && name == "comm" {
+                    order_check = OrderCheck::Never;
+                    index += 1;
+                    continue;
+                }
+                if options && arg == "-s" && name == "paste" {
+                    serial = true;
+                    index += 1;
+                    continue;
+                }
+                if options && arg == "-d" && name == "paste" {
+                    // `-d` consumes the following argument even when it is empty
+                    // or looks like a filename, which is what makes `-d ''` and
+                    // `-d file` behave as the reference does.
+                    let Some(raw) = args.get(index + 1) else {
+                        refusal = Some("paste: option requires an argument -- 'd'\n".to_string());
+                        break;
+                    };
+                    match expand_delimiters(raw) {
+                        Ok(expanded) => delimiters = expanded,
+                        Err(reason) => {
+                            refusal = Some(format!("paste: {reason}\n"));
+                            break;
+                        }
+                    }
+                    index += 2;
+                    continue;
+                }
+                if options && arg.len() > 1 && arg.starts_with('-') {
+                    // Column selectors may be bundled, as in `-12`.
+                    if name == "comm"
+                        && arg[1..].bytes().all(|byte| matches!(byte, b'1' | b'2' | b'3'))
+                    {
+                        for byte in arg[1..].bytes() {
+                            match byte {
+                                b'1' => suppress.0 = true,
+                                b'2' => suppress.1 = true,
+                                _ => suppress.2 = true,
+                            }
+                        }
+                        index += 1;
+                        continue;
+                    }
+                    refusal = Some(format!("{name}: unrecognized option '{arg}'\n"));
+                    break;
+                }
+                inputs.push(if arg == "-" {
+                    TextInput::Stdin
+                } else {
+                    TextInput::File(arg.to_string())
+                });
+                index += 1;
+            }
+            // A rejected argv declares no reads: execution refuses before any
+            // operand is opened, so authorization and dispatch agree.
+            let reads = if refusal.is_some() { Vec::new() } else { declared_text_reads(&inputs) };
+            match name {
+                "comm" => {
+                    if refusal.is_none() && inputs.len() != 2 {
+                        refusal = Some("comm: expected exactly two files\n".to_string());
+                    }
+                    effects.reads.extend(reads);
+                    effects.comm_plan = Some(CommPlan {
+                        order_check,
+                        suppress1: suppress.0,
+                        suppress2: suppress.1,
+                        suppress3: suppress.2,
+                        inputs,
+                        refusal,
+                    });
+                }
+                "paste" => {
+                    effects.reads.extend(reads);
+                    effects.paste_plan =
+                        Some(PastePlan { serial, delimiters, inputs, refusal });
+                }
+                _ => {
+                    effects.reads.extend(reads);
+                    effects.rev_plan = Some(RevPlan { inputs, refusal });
+                }
+            }
         }
         "wc" => {
             let plan = parse_wc_plan(args)?;
@@ -1609,6 +2150,51 @@ pub(crate) fn run_builtin_with_effects(
             };
             Ok(output(selected, 0, cwd))
         }
+        "nl" => {
+            let plan = effects.nl_plan.as_ref().expect("nl interpretation");
+            if let Some(message) = &plan.refusal {
+                return Ok(refusal(message.clone(), cwd));
+            }
+            let mut out = String::new();
+            let mut number = 0usize;
+            for spec in &plan.inputs {
+                let bytes = read_text_input(filesystem, cwd, spec, input)?;
+                let text = String::from_utf8_lossy(&bytes);
+                // Inputs are read per-file so an operand without a trailing
+                // newline keeps its last line separate from the next operand's
+                // first line. Numbering continues across operands.
+                for line in text.lines() {
+                    if line.is_empty() && !plan.number_all {
+                        out.push_str("       \n");
+                    } else {
+                        number += 1;
+                        out.push_str(&format!("{number:>6}\t{line}\n"));
+                    }
+                }
+            }
+            Ok(output(out.into_bytes(), 0, cwd))
+        }
+        "comm" => {
+            let plan = effects.comm_plan.as_ref().expect("comm interpretation");
+            if let Some(message) = &plan.refusal {
+                return Ok(refusal(message.clone(), cwd));
+            }
+            run_comm(plan, filesystem, cwd, input)
+        }
+        "paste" => {
+            let plan = effects.paste_plan.as_ref().expect("paste interpretation");
+            if let Some(message) = &plan.refusal {
+                return Ok(refusal(message.clone(), cwd));
+            }
+            run_paste(plan, filesystem, cwd, input)
+        }
+        "rev" => {
+            let plan = effects.rev_plan.as_ref().expect("rev interpretation");
+            if let Some(message) = &plan.refusal {
+                return Ok(refusal(message.clone(), cwd));
+            }
+            run_rev(plan, filesystem, cwd, input)
+        }
         "wc" => {
             let plan = effects.wc_plan.as_ref().expect("wc interpretation");
             let data = if let Some(path) = &plan.path {
@@ -2372,6 +2958,182 @@ mod tests {
         assert!(plan.summarize);
         assert!(!plan.human_readable);
         assert_eq!(plan.targets, vec!["Alpha", "Beta"]);
+    }
+
+    /// Whether an argument is one of `comm`'s bundled column selectors (`-1`, `-12`).
+fn is_column_selector(arg: &str) -> bool {
+    arg.len() > 1
+        && arg.starts_with('-')
+        && arg[1..].bytes().all(|byte| matches!(byte, b'1' | b'2' | b'3'))
+}
+
+#[test]
+    fn c44_text_utilities_match_the_pinned_gnu_fixture() {
+        // The same fixture drives the Code Dweller implementation, so both
+        // sides are held to one set of captured expectations.
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            files: std::collections::BTreeMap<String, String>,
+            cases: Vec<Case>,
+            /// Forms outside the owned scope. Agreement required is between the
+            /// two Flint implementations, not with the reference.
+            #[serde(default)]
+            refusals: Vec<Refusal>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Refusal {
+            id: String,
+            builtin: String,
+            args: Vec<String>,
+            #[serde(default)]
+            stderr: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Case {
+            id: String,
+            builtin: String,
+            args: Vec<String>,
+            expected: Expected,
+        }
+        #[derive(serde::Deserialize)]
+        struct Expected {
+            status: i32,
+            stdout: String,
+            stderr: String,
+        }
+
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../../../corpus/convergence/c44-cases-v1.json"))
+                .expect("C44 fixture parses");
+        assert!(fixture.cases.len() + fixture.refusals.len() >= 40, "fixture lost cases");
+
+        // Authorization is derived separately from dispatch here, so this checks
+        // the two agree: the declared reads are exactly the file operands, and a
+        // rejected argv declares none at all.
+        let invocations: Vec<(&str, &Vec<String>)> = fixture
+            .cases
+            .iter()
+            .map(|case| (case.builtin.as_str(), &case.args))
+            .chain(
+                fixture.refusals.iter().map(|item| (item.builtin.as_str(), &item.args)),
+            )
+            .collect();
+        for (builtin, args) in invocations {
+            let effects = interpret_builtin_effects(builtin, args).expect("interpretation");
+            // Operands are matched the way each parser sees them: option-shaped
+            // arguments are not operands unless `--` ended option parsing, and
+            // `-d` swallows its following argument -- which is why
+            // `paste -d p1.txt p2.txt` reads p2.txt alone.
+            let expected: Vec<String> = {
+                let mut options = true;
+                let mut out = Vec::new();
+                let mut index = 0usize;
+                while index < args.len() {
+                    let arg = args[index].as_str();
+                    if options && arg == "--" {
+                        options = false;
+                        index += 1;
+                        continue;
+                    }
+                    if options && arg == "-d" && builtin == "paste" {
+                        // `-d` swallows its argument; an unusable escape there
+                        // is itself a refusal, so parsing stops with no reads.
+                        match args.get(index + 1) {
+                            Some(raw) if super::expand_delimiters(raw).is_ok() => {}
+                            _ => break,
+                        }
+                        index += 2;
+                        continue;
+                    }
+                    if options && arg.starts_with('-') && arg != "-" {
+                        // A recognised option is skipped; an unrecognised one
+                        // ends parsing, because a rejected argv declares no
+                        // reads and execution refuses before opening anything.
+                        let recognised = arg == "-ba"
+                            || arg == "--check-order"
+                            || arg == "--nocheck-order"
+                            || arg == "-s"
+                            || (builtin == "comm" && is_column_selector(arg));
+                        if !recognised {
+                            break;
+                        }
+                        index += 1;
+                        continue;
+                    }
+                    if fixture.files.contains_key(arg) {
+                        out.push(arg.to_string());
+                    }
+                    index += 1;
+                }
+                out
+            };
+            assert_eq!(
+                effects.reads, expected,
+                "{builtin} {args:?}: declared reads must match dispatch operands"
+            );
+        }
+
+        for case in &fixture.cases {
+            let workspace = tempfile::tempdir().unwrap();
+            for (name, content) in &fixture.files {
+                std::fs::write(workspace.path().join(name), content).unwrap();
+            }
+            let filesystem = FileSystem::new(workspace.path()).unwrap();
+            // Cases pass `-` to mean stdin; supply an empty stdin so the
+            // expectation matches what the reference saw.
+            let result = run_builtin(
+                &case.builtin,
+                &case.args,
+                b"",
+                workspace.path(),
+                &filesystem,
+            )
+            .unwrap_or_else(|error| panic!("{} ({}) returned error: {error:?}", case.id, case.builtin));
+
+            assert_eq!(result.code, case.expected.status, "{}: status mismatch", case.id);
+            assert_eq!(
+                String::from_utf8_lossy(&result.stdout),
+                case.expected.stdout,
+                "{}: stdout mismatch",
+                case.id
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&result.stderr),
+                case.expected.stderr,
+                "{}: stderr mismatch",
+                case.id
+            );
+        }
+
+        for refusal in &fixture.refusals {
+            let workspace = tempfile::tempdir().unwrap();
+            for (name, content) in &fixture.files {
+                std::fs::write(workspace.path().join(name), content).unwrap();
+            }
+            let filesystem = FileSystem::new(workspace.path()).unwrap();
+            let result = run_builtin(
+                &refusal.builtin,
+                &refusal.args,
+                b"",
+                workspace.path(),
+                &filesystem,
+            )
+            .unwrap_or_else(|error| panic!("{} returned error: {error:?}", refusal.id));
+
+            // A refusal must be a shell failure -- status 1, empty stdout -- not
+            // a silent success and not a runtime error.
+            assert_eq!(result.code, 1, "{}: refusal must set status 1", refusal.id);
+            assert_eq!(result.stdout.len(), 0, "{}: refusal must not write stdout", refusal.id);
+            let want = refusal.stderr.clone().unwrap_or_default();
+            if !want.is_empty() {
+                assert_eq!(
+                    String::from_utf8_lossy(&result.stderr),
+                    want,
+                    "{}: refusal stderr mismatch",
+                    refusal.id
+                );
+            }
+        }
     }
 
     #[test]
