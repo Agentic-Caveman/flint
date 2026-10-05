@@ -1,7 +1,15 @@
 {
   "schemaVersion": 1,
   "fixtureSet": "flint-c44-behavior-v1",
-  "source": "GNU coreutils 8.32",
+  "provenance": {
+    "note": "Expectations were captured by running these binaries, not transcribed.",
+    "perTool": {
+      "nl": "GNU coreutils 8.32",
+      "paste": "GNU coreutils 8.32",
+      "comm": "GNU coreutils 8.32",
+      "rev": "util-linux 2.40.2"
+    }
+  },
   "files": {
     "a1.txt": "c\na\n",
     "a2.txt": "c\na\n",
@@ -238,20 +246,20 @@
     },
     {
       "id": "rev-a-default",
-      "note": "reverse line order",
+      "note": "reverse characters within each line",
       "builtin": "rev",
       "args": [
         "r1.txt"
       ],
       "expected": {
         "status": 0,
-        "stdout": "three\ntwo\none\n",
+        "stdout": "eno\nowt\neerht\n",
         "stderr": ""
       }
     },
     {
       "id": "rev-b-multi-file",
-      "note": "reverse, inputs concatenated in order",
+      "note": "per-line reversal across several inputs",
       "builtin": "rev",
       "args": [
         "r1.txt",
@@ -259,7 +267,7 @@
       ],
       "expected": {
         "status": 0,
-        "stdout": "three\ntwo\none\nthree\n\none\n",
+        "stdout": "eno\nowt\neerht\neno\n\neerht\n",
         "stderr": ""
       }
     }

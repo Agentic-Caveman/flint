@@ -492,7 +492,10 @@ fn run_paste(
     Ok(output(out.into_bytes(), 0, cwd))
 }
 
-/// Emit each input's lines in reverse order.
+/// Reverse the characters within each line, preserving line order.
+///
+/// This is util-linux `rev` semantics (and Code Dweller's), which is *not* the
+/// same as emitting a file's lines back to front.
 fn run_rev(
     plan: &RevPlan,
     filesystem: &FileSystem,
@@ -503,9 +506,8 @@ fn run_rev(
     for spec in &plan.inputs {
         let bytes = read_text_input(filesystem, cwd, spec, stdin)?;
         let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<&str> = text.lines().collect();
-        for line in lines.iter().rev() {
-            out.push_str(line);
+        for line in text.lines() {
+            out.extend(line.chars().rev());
             out.push('\n');
         }
     }
