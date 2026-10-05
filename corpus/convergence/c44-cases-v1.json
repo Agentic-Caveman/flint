@@ -10,6 +10,86 @@
       "rev": "util-linux 2.40.2"
     }
   },
+  "refusals": [
+    {
+      "id": "nl-unknown-option",
+      "builtin": "nl",
+      "args": [
+        "--bogus",
+        "one.txt"
+      ],
+      "stderr": "nl: unrecognized option '--bogus'\n"
+    },
+    {
+      "id": "paste-unknown-option",
+      "builtin": "paste",
+      "args": [
+        "--bogus",
+        "p1.txt"
+      ],
+      "stderr": "paste: unrecognized option '--bogus'\n"
+    },
+    {
+      "id": "paste-escape-unknown",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "\\q",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "stderr": "paste: delimiter list contains an unsupported escape: \\q\n"
+    },
+    {
+      "id": "paste-escape-octal",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "\\101",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "stderr": "paste: delimiter list contains an unsupported octal escape: \\1\n"
+    },
+    {
+      "id": "paste-escape-trailing",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "\\",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "stderr": "paste: delimiter list ends with an unescaped backslash\n"
+    },
+    {
+      "id": "comm-unknown-option",
+      "builtin": "comm",
+      "args": [
+        "--bogus",
+        "a1.txt",
+        "a2.txt"
+      ],
+      "stderr": "comm: unrecognized option '--bogus'\n"
+    },
+    {
+      "id": "comm-wrong-operands",
+      "builtin": "comm",
+      "args": [
+        "a1.txt"
+      ],
+      "stderr": "comm: expected exactly two files\n"
+    },
+    {
+      "id": "rev-unknown-option",
+      "builtin": "rev",
+      "args": [
+        "--bogus",
+        "r1.txt"
+      ],
+      "stderr": "rev: unrecognized option '--bogus'\n"
+    }
+  ],
   "files": {
     "a1.txt": "c\na\n",
     "a2.txt": "c\na\n",
@@ -32,6 +112,7 @@
     "r1.txt": "one\ntwo\nthree\n",
     "rb.txt": "a\n\n\nb\n",
     "rt.txt": "x\nyz",
+    "-ba": "alpha\nbeta\n",
     "ru.txt": "héllo\nwörld\n日本語\n"
   },
   "cases": [
@@ -206,6 +287,34 @@
       }
     },
     {
+      "id": "nl-d-dashdash-operand",
+      "note": "after --, -ba is read as a filename",
+      "builtin": "nl",
+      "args": [
+        "--",
+        "-ba"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "     1\talpha\n     2\tbeta\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "nl-e-dashdash-flag",
+      "note": "-ba before -- still numbers blanks",
+      "builtin": "nl",
+      "args": [
+        "-ba",
+        "one.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "     1\tone\n     2\t\n     3\tthree\n",
+        "stderr": ""
+      }
+    },
+    {
       "id": "paste-a-default",
       "note": "default tab-delimited paste",
       "builtin": "paste",
@@ -329,6 +438,102 @@
       "expected": {
         "status": 0,
         "stdout": "1,2,3\nonly\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-i-empty-delim",
+      "note": "-d '' yields empty separators",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1a\n2b\n3c\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-j-empty-serial",
+      "note": "-s with an empty delimiter list",
+      "builtin": "paste",
+      "args": [
+        "-s",
+        "-d",
+        "",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "123\nabc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-k-d-consumes-file",
+      "note": "-d consumes the next operand",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "a\nb\nc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-l-escape-tab",
+      "note": "r-d '\\t' expands to a tab",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "\\t",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1\ta\n2\tb\n3\tc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-m-escape-newline",
+      "note": "r-d '\\n' expands to a newline",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "\\n",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1\na\n2\nb\n3\nc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-n-escape-mixed",
+      "note": "rmixed literal and \\t delimiters",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "a\\nb",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1aa\n2ab\n3ac\n",
         "stderr": ""
       }
     },
