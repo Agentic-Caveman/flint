@@ -1,5 +1,6 @@
 use crate::filesystem::FileSystem;
 use flint_core::{ErrorCode, FlintError};
+use md5::Md5;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ pub const FOUNDATION_BUILTINS: &[&str] = &[
     "xargs",
     "test",
     "sha256sum",
+    "md5sum",
     "fetch",
     "curl",
     "wget",
@@ -210,7 +212,7 @@ pub(crate) struct BuiltinEffects {
     pub(crate) diff_plan: Option<DiffPlan>,
     pub(crate) du_plan: Option<DuPlan>,
     pub(crate) du_snapshot: Option<DuTraversalSnapshot>,
-    pub(crate) sha256_plan: Option<Sha256Plan>,
+    pub(crate) sha256_plan: Option<HashPlan>,
     pub(crate) test_plan: Option<TestPlan>,
     pub(crate) cd_target: Option<String>,
 }
@@ -339,9 +341,62 @@ pub(crate) struct DuEntrySnapshot {
     pub(crate) is_directory: bool,
 }
 
+/// One checksum operand, in the order the user wrote it.
+///
+/// C33 / B-13: `md5sum` and `sha256sum` are the same tool over two algorithms,
+/// so they share ONE plan and differ only in the digest. They are also
+/// multi-operand, which is what makes per-operand continuation observable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HashAlgorithm {
+    Md5,
+    Sha256,
+}
+
+impl HashAlgorithm {
+    /// Hex digest of `bytes`, lowercase and unpadded — the spelling both GNU
+    /// tools print.
+    fn digest(self, bytes: &[u8]) -> String {
+        match self {
+            Self::Md5 => format!("{:x}", Md5::digest(bytes)),
+            Self::Sha256 => format!("{:x}", Sha256::digest(bytes)),
+        }
+    }
+}
+
+/// One input to a checksum run, in the order it was written.
+///
+/// `Stdin`/`Empty` carry the LABEL because a checksum line ends in the operand
+/// exactly as the user spelled it: `sha256sum /dev/stdin` prints
+/// `...  /dev/stdin`, not `...  -`. Collapsing both spellings to one variant
+/// with a fixed label would silently mislabel one of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Sha256Plan {
-    pub(crate) path: Option<String>,
+pub(crate) enum HashInput {
+    /// `-` or `/dev/stdin`: the command's own stdin, labelled as written.
+    Stdin(String),
+    /// `/dev/null`: an input that is always empty. Not a filesystem read.
+    Empty(String),
+    /// An ordinary operand: a real filesystem read, and authorized as one.
+    File(String),
+}
+
+impl HashInput {
+    /// The operand as written — the right-hand column of the checksum line.
+    fn label(&self) -> &str {
+        match self {
+            Self::Stdin(label) | Self::Empty(label) | Self::File(label) => label,
+        }
+    }
+}
+
+/// The interpretation `md5sum`/`sha256sum` will execute.
+///
+/// An EMPTY operand list means "no operand given", which digests stdin — the
+/// same distinction `CatPlan` keeps (C28), and the reason this is a list and
+/// not a single optional path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HashPlan {
+    pub(crate) algorithm: HashAlgorithm,
+    pub(crate) inputs: Vec<HashInput>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -430,11 +485,19 @@ pub(crate) fn interpret_builtin_effects(
             effects.reads = plan.paths.clone();
             effects.grep_plan = Some(plan);
         }
-        "sha256sum" => {
-            let plan = parse_sha256_plan(args)?;
-            if let Some(path) = &plan.path {
-                effects.reads.push(path.clone());
-            }
+        "sha256sum" | "md5sum" => {
+            let algorithm = if name == "md5sum" {
+                HashAlgorithm::Md5
+            } else {
+                HashAlgorithm::Sha256
+            };
+            let plan = parse_hash_plan(algorithm, args)?;
+            // Same rule as `cat` (C28): pseudo-inputs are inputs the runtime
+            // already holds, not filesystem paths, so they produce NO grant.
+            effects.reads.extend(plan.inputs.iter().filter_map(|input| match input {
+                HashInput::File(path) => Some(path.clone()),
+                HashInput::Stdin(_) | HashInput::Empty(_) => None,
+            }));
             effects.sha256_plan = Some(plan);
         }
         "ls" => {
@@ -652,19 +715,38 @@ fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
     })
 }
 
-fn parse_sha256_plan(args: &[String]) -> Result<Sha256Plan, FlintError> {
-    if let Some(option) = args.first().filter(|value| value.starts_with('-')) {
-        return Err(unsupported_option(option));
+/// Everything else is an ordinary file operand.
+///
+/// Checksums read no flags (`--binary`/`--tag` are not offered), so a
+/// `-`-prefixed word is either the stdin operand or a refusal: it is never
+/// silently dropped, and never mistaken for a file literally named `-`.
+/// `--` ends option parsing exactly as it does for `cat`, so
+/// `sha256sum -- -weird` names a file called `-weird`.
+///
+/// The single-operand restriction that used to live here ("accepts one file or
+/// stdin") was the divergence C33 closed: the reference digests every operand
+/// it can read, in argument order.
+fn parse_hash_plan(
+    algorithm: HashAlgorithm,
+    args: &[String],
+) -> Result<HashPlan, FlintError> {
+    let mut inputs = Vec::new();
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if options && arg.starts_with('-') && arg != "-" {
+            return Err(unsupported_option(arg));
+        }
+        inputs.push(match arg.as_str() {
+            "-" | "/dev/stdin" => HashInput::Stdin(arg.clone()),
+            "/dev/null" => HashInput::Empty(arg.clone()),
+            path => HashInput::File(path.to_string()),
+        });
     }
-    if args.len() > 1 {
-        return Err(FlintError::new(
-            ErrorCode::ParseError,
-            "sha256sum accepts one file or stdin",
-        ));
-    }
-    Ok(Sha256Plan {
-        path: args.first().cloned(),
-    })
+    Ok(HashPlan { algorithm, inputs })
 }
 
 fn parse_mkdir_plan(args: &[String]) -> Result<MkdirPlan, FlintError> {
@@ -932,6 +1014,20 @@ fn classify_operand(
         Ok(_) => Ok(()),
         Err(_) => Err(OperandFailure::Missing),
     }
+}
+
+/// One `digest<SP><SP>label\n` line, in GNU's layout.
+///
+/// The separator is TWO SPACES, not a tab: that is the coreutils checksum
+/// format, and it is load-bearing because a `*`/` ` marker (GNU's binary-mode
+/// flag) is what tells the format apart from a bare `digest<SP>label`. Flint
+/// emits the text-mode spelling unconditionally — see the C33 contract test,
+/// which pins the exact bytes against the reference for both algorithms.
+///
+/// Digests are computed over RAW BYTES, never over a decoded `String`, so a
+/// file holding NUL or invalid UTF-8 still hashes to its true digest.
+fn hash_line(algorithm: HashAlgorithm, bytes: &[u8], label: &str) -> String {
+    format!("{}  {label}\n", algorithm.digest(bytes))
 }
 
 /// The failed-operand result: diagnostic on stderr, nonzero status, script
@@ -1853,33 +1949,77 @@ pub(crate) fn run_builtin_with_effects(
             result.stderr = grep_stderr;
             Ok(result)
         }
-        "sha256sum" => {
-            let plan = effects.sha256_plan.as_ref().expect("sha256sum interpretation");
-            let (data, label) = if let Some(path) = &plan.path {
+        "sha256sum" | "md5sum" => {
+            // C33 / B-13. The reference digests EVERY operand it can read, in
+            // argument order, and an unreadable one contributes a diagnostic
+            // without stopping the operands after it:
+            //
+            // ```text
+            //   sha256sum a missing b
+            //     reference:  <a> + "sha256sum: missing: No such file..." + <b>, status 1
+            //     aborting:   "sha256sum: missing: No such file...",            status 1
+            // ```
+            //
+            // Aborting threw away digests that were already in hand, so the
+            // bytes a user actually asked for depended on which operand
+            // happened to fail. Continuation is the tool's contract; the
+            // nonzero status is what keeps it failing closed.
+            let command = if name == "md5sum" { "md5sum" } else { "sha256sum" };
+            let plan = effects.sha256_plan.as_ref().expect("checksum interpretation");
+            let mut out = Vec::new();
+            let mut stderr = Vec::new();
+            let mut code = 0;
+            // No operand at all digests stdin, labelled `-`. That is NOT the
+            // same as an operand list containing only `/dev/null`.
+            let sources: Vec<Option<&HashInput>> = if plan.inputs.is_empty() {
+                vec![None]
+            } else {
+                plan.inputs.iter().map(Some).collect()
+            };
+            for source in sources {
+                let path = match source {
+                    None | Some(HashInput::Stdin(_)) => {
+                        out.extend_from_slice(
+                            hash_line(plan.algorithm, input, source.map_or("-", HashInput::label))
+                                .as_bytes(),
+                        );
+                        continue;
+                    }
+                    Some(HashInput::Empty(label)) => {
+                        // `/dev/null` digests the EMPTY input, which is a real
+                        // digest and not an error.
+                        out.extend_from_slice(
+                            hash_line(plan.algorithm, &[], label).as_bytes(),
+                        );
+                        continue;
+                    }
+                    Some(HashInput::File(path)) => path,
+                };
                 if let Err(failure) = classify_operand(filesystem, cwd, path) {
-                    return Ok(operand_failure("sha256sum", path, failure, cwd));
+                    let reported = operand_failure(command, path, failure, cwd);
+                    stderr.extend_from_slice(&reported.stderr);
+                    code = reported.code;
+                    continue;
                 }
                 match read_path(filesystem, path, cwd) {
-                    Ok(bytes) => (bytes, path.as_str()),
+                    Ok(bytes) => out.extend_from_slice(
+                        hash_line(plan.algorithm, &bytes, path).as_bytes(),
+                    ),
                     Err(error) => {
-                        return Ok(operand_failure(
-                            "sha256sum",
+                        let reported = operand_failure(
+                            command,
                             path,
                             OperandFailure::Unreadable(error.message),
                             cwd,
-                        ))
+                        );
+                        stderr.extend_from_slice(&reported.stderr);
+                        code = reported.code;
                     }
                 }
-            } else {
-                (input.to_vec(), "-")
-            };
-            let mut h = Sha256::new();
-            h.update(&data);
-            Ok(output(
-                format!("{:x}  {label}\n", h.finalize()).into_bytes(),
-                0,
-                cwd,
-            ))
+            }
+            let mut result = output(out, code, cwd);
+            result.stderr = stderr;
+            Ok(result)
         }
         "ls" => {
             let plan = effects.ls_plan.as_ref().expect("ls interpretation");
