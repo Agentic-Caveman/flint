@@ -138,12 +138,13 @@ async fn t01_exact_safe_cases_run_through_standalone() {
             assert_tar_profile(workspace.path(), profile, id);
         }
     }
-    for batch in ["C01","C02","C03","C04","C05","C06","C07","C08","C09","C10","C14","C15"] {
+    for batch in ["C01","C02","C03","C04","C05","C06","C07","C08","C09","C10","C14","C15","C32"] {
         assert!(batches.contains(batch), "missing starter batch {batch}");
     }
-    // C32 still gates the xargs empty-input contract. P03 is active now that
-    // C18 retains the evidence a nested substitution produces.
-    assert_eq!(incomplete, ["t01-p02-xargs-empty"]);
+    // C32 converged: `xargs -r`/`--no-run-if-empty` now suppresses the child on
+    // empty input, so `t01-p02-xargs-empty` executes and no case is left
+    // expected-incomplete.
+    assert!(incomplete.is_empty(), "still expected-incomplete: {incomplete:?}");
     for (id, script, key) in [
         ("t01-c14-cmdlet-literal", "Get-ChildItem .", "get-childitem"),
         ("t01-c15-unknown-uppercase", "FROBNICATE-3000.EXE --version", "frobnicate-3000"),

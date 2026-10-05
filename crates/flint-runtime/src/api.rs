@@ -1,6 +1,7 @@
 use crate::builtins::{
     interpret_builtin_effects, plan_xargs, run_builtin_with_effects, BuiltinEffects, BuiltinOutput,
     DuEntrySnapshot, DuPlan, DuTargetSnapshot, DuTraversalSnapshot, FOUNDATION_BUILTINS,
+    XARGS_CHILD_FAILURE_STATUS,
 };
 use crate::evidence::{EvidenceEvent, OperationIdentity};
 use crate::host::{
@@ -1409,6 +1410,7 @@ async fn execute_request(
                         };
                         if FOUNDATION_BUILTINS.contains(&plan.command.as_str()) {
                             let mut combined = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
+                            let mut any_child_failed = false;
                             for (batch_index, invocation) in plan.invocations.into_iter().enumerate() {
                                 let invocation_operation = operation.child(format!("xargs:{batch_index}"));
                                 let mut invocation_effects = match interpret_builtin_effects(&plan.command, &invocation) {
@@ -1481,12 +1483,15 @@ async fn execute_request(
                                 combined.stdout.extend(result.stdout);
                                 combined.stderr.extend(result.stderr);
                                 combined.mutations.extend(result.mutations);
-                                combined.code = result.code;
-                                if result.code != 0 { break; }
+                                // Keep dispatching after a failing child, then report the
+                                // one aggregate status the reference uses.
+                                any_child_failed |= result.code != 0;
                             }
+                            combined.code = if any_child_failed { XARGS_CHILD_FAILURE_STATUS } else { 0 };
                             combined
                         } else {
                             let mut combined = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
+                            let mut any_child_failed = false;
                             for (batch_index, invocation) in plan.invocations.into_iter().enumerate() {
                                 let invocation_operation = operation.child(format!("xargs:{batch_index}"));
                                 let result = match run_xargs_capability(
@@ -1516,9 +1521,11 @@ async fn execute_request(
 
                                 combined.stdout.extend(result.stdout);
                                 combined.stderr.extend(result.stderr);
-                                combined.code = result.code;
-                                if result.code != 0 { break; }
+                                // Keep dispatching after a failing child, then report the one
+                                // aggregate status the reference uses.
+                                any_child_failed |= result.code != 0;
                             }
+                            combined.code = if any_child_failed { XARGS_CHILD_FAILURE_STATUS } else { 0 };
                             combined
                         }
                     } else if name == "export" || name == "unset" {
