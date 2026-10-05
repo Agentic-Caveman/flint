@@ -1,0 +1,267 @@
+{
+  "schemaVersion": 1,
+  "fixtureSet": "flint-c44-behavior-v1",
+  "source": "GNU coreutils 8.32",
+  "files": {
+    "a1.txt": "c\na\n",
+    "a2.txt": "c\na\n",
+    "d1.txt": "b\na\n",
+    "d2.txt": "c\na\n",
+    "e1.txt": "c\na\n",
+    "e2.txt": "c\nz\n",
+    "f1.txt": "b\n",
+    "f2.txt": "b\nc\na\n",
+    "z1.txt": "z\nc\na\n",
+    "z2.txt": "z\n",
+    "s1.txt": "a\nb\n",
+    "s2.txt": "a\nb\n",
+    "one.txt": "one\n\nthree\n",
+    "two.txt": "alpha\nbeta\n",
+    "p1.txt": "1\n2\n3\n",
+    "p2.txt": "a\nb\nc\n",
+    "r1.txt": "one\ntwo\nthree\n"
+  },
+  "cases": [
+    {
+      "id": "comm-a-identical-unsorted",
+      "note": "identical unsorted, default",
+      "builtin": "comm",
+      "args": [
+        "a1.txt",
+        "a2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "\t\tc\n\t\ta\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "comm-b-check-order",
+      "note": "identical unsorted, --check-order",
+      "builtin": "comm",
+      "args": [
+        "--check-order",
+        "a1.txt",
+        "a2.txt"
+      ],
+      "expected": {
+        "status": 1,
+        "stdout": "\t\tc\n",
+        "stderr": "comm: file 1 is not in sorted order\n"
+      }
+    },
+    {
+      "id": "comm-c-nocheck-order",
+      "note": "identical unsorted, --nocheck-order",
+      "builtin": "comm",
+      "args": [
+        "--nocheck-order",
+        "a1.txt",
+        "a2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "\t\tc\n\t\ta\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "comm-d-unpairable-then-descent",
+      "note": "descent AFTER an unpaired line",
+      "builtin": "comm",
+      "args": [
+        "d1.txt",
+        "d2.txt"
+      ],
+      "expected": {
+        "status": 1,
+        "stdout": "b\na\n\tc\n\ta\n",
+        "stderr": "comm: file 1 is not in sorted order\ncomm: file 2 is not in sorted order\ncomm: input is not in sorted order\n"
+      }
+    },
+    {
+      "id": "comm-d2-nocheck-order",
+      "note": "same, --nocheck-order",
+      "builtin": "comm",
+      "args": [
+        "--nocheck-order",
+        "d1.txt",
+        "d2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "b\na\n\tc\n\ta\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "comm-e-unpairable-arrives-later",
+      "note": "descent, unpairable arrives later",
+      "builtin": "comm",
+      "args": [
+        "e1.txt",
+        "e2.txt"
+      ],
+      "expected": {
+        "status": 1,
+        "stdout": "\t\tc\na\n\tz\n",
+        "stderr": "comm: file 1 is not in sorted order\ncomm: input is not in sorted order\n"
+      }
+    },
+    {
+      "id": "comm-f-tail-descent-unequal",
+      "note": "file2 tail descent, unequal length",
+      "builtin": "comm",
+      "args": [
+        "f1.txt",
+        "f2.txt"
+      ],
+      "expected": {
+        "status": 1,
+        "stdout": "\t\tb\n\tc\n\ta\n",
+        "stderr": "comm: file 2 is not in sorted order\ncomm: input is not in sorted order\n"
+      }
+    },
+    {
+      "id": "comm-i-multi-descent-unequal",
+      "note": "file1 multi-descent, unequal length",
+      "builtin": "comm",
+      "args": [
+        "z1.txt",
+        "z2.txt"
+      ],
+      "expected": {
+        "status": 1,
+        "stdout": "\t\tz\nc\na\n",
+        "stderr": "comm: file 1 is not in sorted order\ncomm: input is not in sorted order\n"
+      }
+    },
+    {
+      "id": "comm-h-sorted-baseline",
+      "note": "sorted identical (baseline)",
+      "builtin": "comm",
+      "args": [
+        "s1.txt",
+        "s2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "\t\ta\n\t\tb\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "nl-a-default-blank",
+      "note": "blank line left unnumbered",
+      "builtin": "nl",
+      "args": [
+        "one.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "     1\tone\n       \n     2\tthree\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "nl-b-ba-blanks-numbered",
+      "note": "-ba numbers blank lines too",
+      "builtin": "nl",
+      "args": [
+        "-ba",
+        "one.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "     1\tone\n     2\t\n     3\tthree\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "nl-c-multi-file",
+      "note": "numbering continues across files",
+      "builtin": "nl",
+      "args": [
+        "one.txt",
+        "two.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "     1\tone\n       \n     2\tthree\n     3\talpha\n     4\tbeta\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-a-default",
+      "note": "default tab-delimited paste",
+      "builtin": "paste",
+      "args": [
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1\ta\n2\tb\n3\tc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-b-dash",
+      "note": "- pastes as many as needed",
+      "builtin": "paste",
+      "args": [
+        "-",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "\t1\ta\n\t2\tb\n\t3\tc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-c-serial",
+      "note": "-s serializes all files",
+      "builtin": "paste",
+      "args": [
+        "-s",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1\t2\t3\na\tb\tc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "rev-a-default",
+      "note": "reverse line order",
+      "builtin": "rev",
+      "args": [
+        "r1.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "three\ntwo\none\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "rev-b-multi-file",
+      "note": "reverse, inputs concatenated in order",
+      "builtin": "rev",
+      "args": [
+        "r1.txt",
+        "one.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "three\ntwo\none\nthree\n\none\n",
+        "stderr": ""
+      }
+    }
+  ]
+}
