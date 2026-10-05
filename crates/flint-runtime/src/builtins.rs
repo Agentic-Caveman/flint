@@ -467,11 +467,29 @@ fn run_paste(
         columns.push(String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect());
     }
     let mut out = String::new();
+    // The delimiter list cycles by separator position, so `-d ab` alternates the
+    // gaps between columns rather than repeating one separator throughout.
+    let delimiters: Vec<String> = plan
+        .delimiters
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+    let delimiter_at = |position: usize| -> &str {
+        delimiters
+            .get(position % delimiters.len().max(1))
+            .map(String::as_str)
+            .unwrap_or("\t")
+    };
     if plan.serial {
         // `-s` serializes: each input collapses to a single output line whose
-        // own lines are joined by the delimiter.
+        // own lines are joined by the delimiter list, cycling within the input.
         for column in &columns {
-            out.push_str(&column.join("\t"));
+            for (position, line) in column.iter().enumerate() {
+                if position > 0 {
+                    out.push_str(delimiter_at(position - 1));
+                }
+                out.push_str(line);
+            }
             out.push('\n');
         }
     } else {
@@ -482,7 +500,7 @@ fn run_paste(
         for row in 0..depth {
             for (index, column) in columns.iter().enumerate() {
                 if index > 0 {
-                    out.push('\t');
+                    out.push_str(delimiter_at(index - 1));
                 }
                 out.push_str(column.get(row).map(String::as_str).unwrap_or(""));
             }
@@ -506,9 +524,22 @@ fn run_rev(
     for spec in &plan.inputs {
         let bytes = read_text_input(filesystem, cwd, spec, stdin)?;
         let text = String::from_utf8_lossy(&bytes);
-        for line in text.lines() {
+        // An unterminated final line stays unterminated, so the terminator is
+        // re-applied per line rather than by splitting on it.
+        let unterminated = !text.is_empty() && !text.ends_with('\n');
+        // `split` leaves a trailing empty piece after a final '\n'; that is the
+        // terminator, not a line, so it is dropped.
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        if !unterminated {
+            lines.pop();
+        }
+        let last = lines.len().saturating_sub(1);
+        for (position, line) in lines.into_iter().enumerate() {
             out.extend(line.chars().rev());
-            out.push('\n');
+            // The final line of an unterminated input must stay unterminated.
+            if !unterminated || position != last {
+                out.push('\n');
+            }
         }
     }
     Ok(output(out.into_bytes(), 0, cwd))
@@ -578,6 +609,9 @@ pub(crate) struct CommPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PastePlan {
     pub(crate) serial: bool,
+    /// The `-d` list. Delimiters cycle by separator position, so a two-character
+    /// list alternates between the first and second columns' gaps.
+    pub(crate) delimiters: Vec<char>,
     pub(crate) inputs: Vec<TextInput>,
 }
 
@@ -805,24 +839,42 @@ pub(crate) fn interpret_builtin_effects(
             // stdin, and everything else is a declared filesystem read.
             let mut order_check = OrderCheck::Default;
             let mut serial = false;
+            let mut delimiters: Vec<char> = vec!['\t'];
             let mut suppress = (false, false, false);
             let mut inputs = Vec::new();
             let mut options = true;
-            for arg in args {
+            // `-d` consumes the following operand, so the walk is indexed rather than a
+            // plain iterator. Every character of the list is kept: GNU cycles
+            // through them by separator position rather than using only the first.
+            let mut index = 0usize;
+            while index < args.len() {
+                let arg = args[index].as_str();
                 if options && arg == "--" {
                     options = false;
+                    index += 1;
                     continue;
                 }
                 if options && arg == "--check-order" && name == "comm" {
                     order_check = OrderCheck::Always;
+                    index += 1;
                     continue;
                 }
                 if options && arg == "--nocheck-order" && name == "comm" {
                     order_check = OrderCheck::Never;
+                    index += 1;
                     continue;
                 }
                 if options && arg == "-s" && name == "paste" {
                     serial = true;
+                    index += 1;
+                    continue;
+                }
+                if options && arg == "-d" && name == "paste" {
+                    delimiters = args
+                        .get(index + 1)
+                        .map(|value| value.chars().collect())
+                        .unwrap_or_default();
+                    index += 2;
                     continue;
                 }
                 if options && arg.len() > 1 && arg.starts_with('-') {
@@ -837,6 +889,7 @@ pub(crate) fn interpret_builtin_effects(
                                 _ => suppress.2 = true,
                             }
                         }
+                        index += 1;
                         continue;
                     }
                     return Err(FlintError::new(
@@ -847,8 +900,9 @@ pub(crate) fn interpret_builtin_effects(
                 inputs.push(if arg == "-" {
                     TextInput::Stdin
                 } else {
-                    TextInput::File(arg.clone())
+                    TextInput::File(arg.to_string())
                 });
+                index += 1;
             }
             let reads = declared_text_reads(&inputs);
             match name {
@@ -870,7 +924,7 @@ pub(crate) fn interpret_builtin_effects(
                 }
                 "paste" => {
                     effects.reads.extend(reads);
-                    effects.paste_plan = Some(PastePlan { serial, inputs });
+                    effects.paste_plan = Some(PastePlan { serial, delimiters, inputs });
                 }
                 _ => {
                     effects.reads.extend(reads);

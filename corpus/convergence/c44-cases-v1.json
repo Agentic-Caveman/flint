@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "fixtureSet": "flint-c44-behavior-v1",
   "provenance": {
-    "note": "Expectations were captured by running these binaries, not transcribed.",
+    "note": "Expectations were captured by running these binaries under a pinned UTF-8 locale, not transcribed by hand.",
     "perTool": {
       "nl": "GNU coreutils 8.32",
       "paste": "GNU coreutils 8.32",
@@ -27,7 +27,12 @@
     "two.txt": "alpha\nbeta\n",
     "p1.txt": "1\n2\n3\n",
     "p2.txt": "a\nb\nc\n",
-    "r1.txt": "one\ntwo\nthree\n"
+    "short.txt": "only\n",
+    "mid.txt": "p\nq\n",
+    "r1.txt": "one\ntwo\nthree\n",
+    "rb.txt": "a\n\n\nb\n",
+    "rt.txt": "x\nyz",
+    "ru.txt": "héllo\nwörld\n日本語\n"
   },
   "cases": [
     {
@@ -231,7 +236,7 @@
     },
     {
       "id": "paste-c-serial",
-      "note": "-s serializes all files",
+      "note": "-s collapses each input to one line",
       "builtin": "paste",
       "args": [
         "-s",
@@ -241,6 +246,89 @@
       "expected": {
         "status": 0,
         "stdout": "1\t2\t3\na\tb\tc\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-d-delimiter",
+      "note": "-d single delimiter",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        ":",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1:a\n2:b\n3:c\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-e-delim-cycling",
+      "note": "-d list cycles per column",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        "ab",
+        "p1.txt",
+        "p2.txt",
+        "mid.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1aabp\n2abbq\n3acb\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-f-serial-delim",
+      "note": "-s honours -d",
+      "builtin": "paste",
+      "args": [
+        "-s",
+        "-d",
+        ":",
+        "p1.txt",
+        "p2.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1:2:3\na:b:c\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-g-ragged",
+      "note": "ragged: missing lines are empty fields",
+      "builtin": "paste",
+      "args": [
+        "-d",
+        ",",
+        "p1.txt",
+        "short.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1,only\n2,\n3,\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "paste-h-serial-ragged",
+      "note": "-s with ragged inputs",
+      "builtin": "paste",
+      "args": [
+        "-s",
+        "-d",
+        ",",
+        "p1.txt",
+        "short.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "1,2,3\nonly\n",
         "stderr": ""
       }
     },
@@ -268,6 +356,60 @@
       "expected": {
         "status": 0,
         "stdout": "eno\nowt\neerht\neno\n\neerht\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "rev-c-unicode",
+      "note": "multibyte characters reverse as characters",
+      "builtin": "rev",
+      "args": [
+        "ru.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "olléh\ndlröw\n語本日\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "rev-d-blank-lines",
+      "note": "blank lines are preserved",
+      "builtin": "rev",
+      "args": [
+        "rb.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "a\n\n\nb\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "rev-e-unterminated",
+      "note": "unterminated final line stays unterminated",
+      "builtin": "rev",
+      "args": [
+        "rt.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "x\nzy",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "rev-f-mixed-inputs",
+      "note": "all three shapes across several inputs",
+      "builtin": "rev",
+      "args": [
+        "rb.txt",
+        "ru.txt",
+        "rt.txt"
+      ],
+      "expected": {
+        "status": 0,
+        "stdout": "a\n\n\nb\nolléh\ndlröw\n語本日\nx\nzy",
         "stderr": ""
       }
     }
