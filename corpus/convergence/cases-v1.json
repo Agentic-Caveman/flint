@@ -463,7 +463,6 @@
     },
     {
       "id": "t01-p02-xargs-empty",
-      "developmentState": "expected-incomplete:C32",
       "batch": "C32",
       "probe": "P02",
       "platform": "all",

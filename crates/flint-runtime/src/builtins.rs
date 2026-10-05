@@ -50,6 +50,12 @@ pub struct BuiltinOutput {
     pub mutations: Vec<PathBuf>,
 }
 
+/// GNU xargs keeps running the remaining batches after a child fails and reports a
+/// single aggregate status: 123 if any invoked child exited nonzero. Propagating
+/// the child's own code, or stopping at the first failure, both diverge from the
+/// reference, so every xargs dispatch site shares this constant.
+pub const XARGS_CHILD_FAILURE_STATUS: i32 = 123;
+
 pub struct XargsPlan {
     pub command: String,
     pub invocations: Vec<Vec<String>>,
@@ -58,10 +64,15 @@ pub struct XargsPlan {
 pub fn plan_xargs(args: &[String], input: &[u8]) -> Result<XargsPlan, FlintError> {
     let mut nul = false;
     let mut max_args = None;
+    let mut replace_token: Option<String> = None;
+    let mut no_run_if_empty = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
-            "-0" => nul = true,
+            "-0" | "--null" => nul = true,
+            // GNU `xargs -r` / `--no-run-if-empty`: with no input items the child
+            // is not run at all, including the implicit `echo` default.
+            "-r" | "--no-run-if-empty" => no_run_if_empty = true,
             "-n" => {
                 index += 1;
                 max_args = Some(
@@ -69,6 +80,14 @@ pub fn plan_xargs(args: &[String], input: &[u8]) -> Result<XargsPlan, FlintError
                         .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "xargs -n requires a count"))?
                         .parse::<usize>()
                         .map_err(|_| FlintError::new(ErrorCode::ParseError, "invalid xargs count"))?,
+                );
+            }
+            "-I" => {
+                index += 1;
+                replace_token = Some(
+                    args.get(index)
+                        .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "xargs -I requires a replace token"))?
+                        .clone(),
                 );
             }
             value if value.starts_with('-') => return Err(unsupported_option(value)),
@@ -79,32 +98,50 @@ pub fn plan_xargs(args: &[String], input: &[u8]) -> Result<XargsPlan, FlintError
     if max_args == Some(0) {
         return Err(FlintError::new(ErrorCode::ParseError, "xargs -n requires a positive count"));
     }
-    let command = args
-        .get(index)
-        .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "xargs requires a command"))?
-        .clone();
-    let fixed = &args[index + 1..];
-    let values = if nul {
+    // GNU xargs runs `echo` when no child command is given. Use `.get(..)` so an
+    // omitted command (index == args.len()) yields an empty fixed-arg list rather
+    // than panicking on the `index + 1` slice.
+    let command = args.get(index).cloned().unwrap_or_else(|| "echo".to_string());
+    let fixed: &[String] = args.get(index + 1..).unwrap_or(&[]);
+    let text = String::from_utf8_lossy(input);
+    let values: Vec<String> = if nul {
         input
             .split(|byte| *byte == 0)
             .filter(|value| !value.is_empty())
             .map(|value| String::from_utf8_lossy(value).into_owned())
-            .collect::<Vec<_>>()
+            .collect()
+    } else if replace_token.is_some() {
+        // `-I` is line-oriented: one invocation per input line, never batched.
+        text.lines().filter(|line| !line.is_empty()).map(str::to_string).collect()
     } else {
-        String::from_utf8_lossy(input)
-            .split_ascii_whitespace()
-            .map(str::to_string)
-            .collect::<Vec<_>>()
+        text.split_ascii_whitespace().map(str::to_string).collect()
     };
-    let chunk_size = max_args.unwrap_or(values.len().max(1));
-    let invocations = values
-        .chunks(chunk_size)
-        .map(|chunk| {
-            let mut invocation = fixed.to_vec();
-            invocation.extend_from_slice(chunk);
-            invocation
-        })
-        .collect();
+
+    // Empty input is the case the reference pins hardest. `-r` and `-I` both
+    // produce zero invocations; otherwise GNU still runs the child exactly once
+    // with only its fixed arguments (the default `echo` prints one newline).
+    let invocations = if values.is_empty() {
+        if no_run_if_empty || replace_token.is_some() {
+            Vec::new()
+        } else {
+            vec![fixed.to_vec()]
+        }
+    } else if let Some(token) = &replace_token {
+        values
+            .iter()
+            .map(|item| fixed.iter().map(|arg| arg.replace(token.as_str(), item)).collect())
+            .collect()
+    } else {
+        let chunk_size = max_args.unwrap_or(values.len()).max(1);
+        values
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let mut invocation = fixed.to_vec();
+                invocation.extend_from_slice(chunk);
+                invocation
+            })
+            .collect()
+    };
     Ok(XargsPlan { command, invocations })
 }
 fn unsupported_option(option: &str) -> FlintError {
@@ -1938,6 +1975,7 @@ pub(crate) fn run_builtin_with_effects(
         "xargs" => {
             let plan = plan_xargs(args, input)?;
             let mut combined = output(Vec::new(), 0, cwd);
+            let mut any_child_failed = false;
             for invocation in plan.invocations {
                 let effects = interpret_builtin_effects(&plan.command, &invocation)?;
                 let result = run_builtin_with_effects(
@@ -1948,9 +1986,12 @@ pub(crate) fn run_builtin_with_effects(
                     filesystem,
                     &effects,
                 )?;
-                combined.stdout.extend(result.stdout); combined.stderr.extend(result.stderr); combined.code = result.code; combined.mutations.extend(result.mutations);
-                if result.code != 0 { break; }
+                combined.stdout.extend(result.stdout); combined.stderr.extend(result.stderr); combined.mutations.extend(result.mutations);
+                // Keep dispatching after a failing child, then report the one
+                // aggregate status the reference uses.
+                any_child_failed |= result.code != 0;
             }
+            combined.code = if any_child_failed { XARGS_CHILD_FAILURE_STATUS } else { 0 };
             Ok(combined)
         }
         // ponytail: xargs network children need C32's governed async dispatch;
