@@ -3075,10 +3075,17 @@ fn is_column_selector(arg: &str) -> bool {
 
         for case in &fixture.cases {
             let workspace = tempfile::tempdir().unwrap();
-            for (name, content) in &fixture.files {
-                std::fs::write(workspace.path().join(name), content).unwrap();
-            }
             let filesystem = FileSystem::new(workspace.path()).unwrap();
+            for (name, content) in &fixture.files {
+                filesystem
+                    .write(
+                        workspace.path(),
+                        &workspace.path().join(name),
+                        content.as_bytes(),
+                        false,
+                    )
+                    .unwrap();
+            }
             // Cases pass `-` to mean stdin; supply an empty stdin so the
             // expectation matches what the reference saw.
             let result = run_builtin(
@@ -3107,10 +3114,17 @@ fn is_column_selector(arg: &str) -> bool {
 
         for refusal in &fixture.refusals {
             let workspace = tempfile::tempdir().unwrap();
-            for (name, content) in &fixture.files {
-                std::fs::write(workspace.path().join(name), content).unwrap();
-            }
             let filesystem = FileSystem::new(workspace.path()).unwrap();
+            for (name, content) in &fixture.files {
+                filesystem
+                    .write(
+                        workspace.path(),
+                        &workspace.path().join(name),
+                        content.as_bytes(),
+                        false,
+                    )
+                    .unwrap();
+            }
             let result = run_builtin(
                 &refusal.builtin,
                 &refusal.args,
