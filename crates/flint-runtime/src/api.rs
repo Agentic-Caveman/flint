@@ -1,7 +1,7 @@
 use crate::builtins::{
-    interpret_builtin_effects, plan_xargs, run_builtin_with_effects, BuiltinEffects, BuiltinOutput,
-    DuEntrySnapshot, DuPlan, DuTargetSnapshot, DuTraversalSnapshot, FOUNDATION_BUILTINS,
-    XARGS_CHILD_FAILURE_STATUS,
+    interpret_builtin_effects_with_home, plan_xargs, run_builtin_with_effects, BuiltinEffects,
+    BuiltinOutput, DuEntrySnapshot, DuPlan, DuTargetSnapshot, DuTraversalSnapshot,
+    FOUNDATION_BUILTINS, XARGS_CHILD_FAILURE_STATUS,
 };
 use crate::evidence::{EvidenceEvent, OperationIdentity};
 use crate::host::{
@@ -1244,7 +1244,11 @@ async fn execute_request(
                             ).into());
                         }
                     };
-                    let mut effects = match interpret_builtin_effects(&name, &args) {
+                    let mut effects = match interpret_builtin_effects_with_home(
+                        &name,
+                        &args,
+                        command_variables.get("HOME").map(String::as_str),
+                    ) {
                         Ok(effects) => effects,
                         Err(error) => {
                             return Ok(failed_result_with_evidence(
@@ -1472,7 +1476,11 @@ async fn execute_request(
                             let mut any_child_failed = false;
                             for (batch_index, invocation) in plan.invocations.into_iter().enumerate() {
                                 let invocation_operation = operation.child(format!("xargs:{batch_index}"));
-                                let mut invocation_effects = match interpret_builtin_effects(&plan.command, &invocation) {
+                                let mut invocation_effects = match interpret_builtin_effects_with_home(
+                                    &plan.command,
+                                    &invocation,
+                                    command_variables.get("HOME").map(String::as_str),
+                                ) {
                                     Ok(effects) => effects,
                                     Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence).into()),
                                 };
@@ -1609,9 +1617,23 @@ async fn execute_request(
                     } else { match run_builtin_with_effects(&name, &args, &command_input, &pipeline_cwd, &filesystem, &effects) {
                         Ok(result) => result,
                         Err(error) => {
+                            // A builtin's own refusal keeps its class: the
+                            // undeclared-Read denial (cd's sentinel and /dev/
+                            // targets, refused exactly as the effect layer
+                            // refuses an undeclared read) is a denial with the
+                            // same code and outcome embedded reports. Nothing
+                            // else changes: an authorization-phase PolicyDenied
+                            // (Denied) is a different moment from a builtin-
+                            // internal one (Failed), and find's fail-closed
+                            // walk pins exactly that distinction.
+                            let outcome = if error.code == ErrorCode::IoDenied {
+                                ExecutionOutcome::Denied
+                            } else {
+                                ExecutionOutcome::Failed
+                            };
                             return Ok(failed_result_with_evidence(
                                 id,
-                                ExecutionOutcome::Failed,
+                                outcome,
                                 error,
                                 &request.limits,
                                 evidence,

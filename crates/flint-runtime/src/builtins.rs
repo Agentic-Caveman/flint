@@ -1,5 +1,5 @@
 use crate::filesystem::FileSystem;
-use flint_core::{ErrorCode, FlintError};
+use flint_core::{ErrorCode, FlintError, IoFailure};
 use md5::Md5;
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -853,11 +853,32 @@ pub(crate) fn interpret_builtin_effects(
     name: &str,
     args: &[String],
 ) -> Result<BuiltinEffects, FlintError> {
+    interpret_builtin_effects_with_home(name, args, None)
+}
+
+/// The interpreter with the shell's HOME in hand: `cd` with no argument
+/// targets HOME (D-14), and authorization must see the same target the builtin
+/// will consume -- declaring `.` while executing HOME would authorize a path
+/// the command never reads (B-28). Callers without a shell environment pass
+/// `None`, which falls back to `.` exactly as embedded does when HOME is
+/// unset.
+pub(crate) fn interpret_builtin_effects_with_home(
+    name: &str,
+    args: &[String],
+    home: Option<&str>,
+) -> Result<BuiltinEffects, FlintError> {
     let mut effects = BuiltinEffects::default();
     match name {
         "cd" => {
-            let target = parse_cd_target(args)?;
-            effects.reads.push(target.clone());
+            let target = parse_cd_target(args, home);
+            // The reference never authorizes a literal `-` as a path: dash is
+            // the stdin sentinel, not a directory (its authorization closure
+            // skips exactly `value != "-"`), so executing `cd -` finds no
+            // grant and the IO layer refuses with a denial instead of reporting
+            // a missing directory. Every other target is declared as written.
+            if target != "-" {
+                effects.reads.push(target.clone());
+            }
             effects.cd_target = Some(target);
         }
         "cat" => {
@@ -1135,14 +1156,18 @@ fn parse_cat_plan(args: &[String]) -> Result<CatPlan, FlintError> {
     Ok(CatPlan { inputs })
 }
 
-fn parse_cd_target(args: &[String]) -> Result<String, FlintError> {
-    if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
-        return Err(unsupported_option(option));
-    }
-    if args.len() > 1 {
-        return Err(FlintError::new(ErrorCode::ParseError, "cd accepts one path"));
-    }
-    Ok(args.first().cloned().unwrap_or_else(|| ".".into()))
+/// The cd operand exactly as embedded reads it (D-14): the FIRST argument --
+/// never an option scan, never more than one -- else the shell's HOME, else
+/// `.`. Nothing here refuses: `cd -x sub2` tries to enter `-x`, `cd a b`
+/// tries to enter `a`, `cd --` tries to enter `--`, and each reports the
+/// operand as written when it fails. An empty first argument stays empty (the
+/// reference rejects `cd ''` as a null directory before touching the
+/// filesystem); HOME is consulted only when there is no argument at all.
+fn parse_cd_target(args: &[String], home: Option<&str>) -> String {
+    args.first()
+        .cloned()
+        .or_else(|| home.map(str::to_string))
+        .unwrap_or_else(|| ".".to_string())
 }
 
 fn parse_head_tail_plan(args: &[String]) -> Result<HeadTailPlan, FlintError> {
@@ -1528,6 +1553,12 @@ enum OperandFailure {
     Missing,
     IsDirectory,
     NotADirectory,
+    /// The OS refused a directory that exists (FLINT-CD-003): reporting it as
+    /// missing would be a lie about the filesystem.
+    PermissionDenied,
+    /// `cd ''`. The reference rejects an empty operand outright rather than
+    /// treating it as the current directory, and says so in its own words.
+    NullDirectory,
     Unreadable(String),
 }
 
@@ -1537,6 +1568,8 @@ impl OperandFailure {
             Self::Missing => "No such file or directory",
             Self::IsDirectory => "Is a directory",
             Self::NotADirectory => "Not a directory",
+            Self::PermissionDenied => "Permission denied",
+            Self::NullDirectory => "null directory",
             Self::Unreadable(reason) => reason,
         }
     }
@@ -1591,6 +1624,8 @@ fn operand_failure(command: &str, name: &str, failure: OperandFailure, cwd: &Pat
             format!("sort: read failed: {name}: {}\n", failure.reason()),
             2,
         ),
+        // `cd: null directory` names no operand -- there is not one to name.
+        (_, OperandFailure::NullDirectory) => (format!("{command}: {}\n", failure.reason()), 1),
         _ => (format!("{command}: {name}: {}\n", failure.reason()), 1),
     };
     output_with_stderr(message.into_bytes(), code, cwd)
@@ -2026,8 +2061,10 @@ pub(crate) fn run_builtin_with_effects(
             Ok(result)
         }
         "pwd" => {
-            if let Some(option) = args.iter().find(|value| value.starts_with('-')) { return Err(unsupported_option(option)); }
-            if !args.is_empty() { return Err(FlintError::new(ErrorCode::ParseError, "pwd accepts no arguments")); }
+            // D-13: the reference reads no operands and no options -- `pwd
+            // extra`, `pwd -L`, even `pwd --` all just print the directory.
+            // Any refusal here would be this side's invention, so operands are
+            // ignored outright, exactly as embedded ignores them.
             Ok(output(format!("{}\n", cwd.display()).into_bytes(), 0, cwd))
         }
         "cd" => {
@@ -2035,6 +2072,36 @@ pub(crate) fn run_builtin_with_effects(
                 .cd_target
                 .as_deref()
                 .unwrap_or(".");
+            // D-14: `cd ''` is rejected as a null directory before the
+            // filesystem is touched, and the message names no operand -- there
+            // is not one to name.
+            if target.is_empty() {
+                return Ok(operand_failure("cd", target, OperandFailure::NullDirectory, cwd));
+            }
+            // The stdin sentinel and /dev/ spellings are never declared as
+            // reads (interpret skips them exactly as embedded's authorization
+            // closure does), and embedded's IO layer refuses an undeclared
+            // read with a denial rather than reporting a missing directory.
+            // This side authorizes up front, so the same refusal is raised
+            // here with the same code, outcome, and message. The path in the
+            // message is built the way embedded's resolve_path builds it:
+            // separator-normalized, absolute as written, else joined to cwd.
+            let virtual_path = target.replace('\\', "/").to_ascii_lowercase();
+            if target == "-" || virtual_path.starts_with("/dev/") {
+                let normalized = PathBuf::from(target.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let declared_absent = if normalized.is_absolute() {
+                    normalized
+                } else {
+                    cwd.join(normalized)
+                };
+                return Err(FlintError::new(
+                    ErrorCode::IoDenied,
+                    format!(
+                        "FlintIo rejected an undeclared Read effect on {}",
+                        declared_absent.display()
+                    ),
+                ));
+            }
             let next = if Path::new(target).is_absolute() {
                 PathBuf::from(target)
             } else {
@@ -2042,10 +2109,26 @@ pub(crate) fn run_builtin_with_effects(
             };
             // Embedded: a cd that cannot happen is an operand-failure RESULT
             // (`cd: nope: No such file or directory`, status 1) and the cwd
-            // stays put — the script continues.
+            // stays put -- the script continues. A confinement refusal is a
+            // denial, not a missing directory: propagate it instead of
+            // flattening every resolve error into Missing. The remaining
+            // resolve failures are classified by the OS failure the layer
+            // carried across, so a denied directory does not claim to be
+            // absent and an unreadable one says why.
             let resolved = match filesystem.resolve_existing(cwd, &next) {
                 Ok(resolved) => resolved,
-                Err(_) => return Ok(operand_failure("cd", target, OperandFailure::Missing, cwd)),
+                Err(error) if error.code == ErrorCode::PolicyDenied => return Err(error),
+                Err(error) => {
+                    let failure = match error.io_failure {
+                        Some(IoFailure::PermissionDenied) => OperandFailure::PermissionDenied,
+                        Some(IoFailure::NotADirectory) => OperandFailure::NotADirectory,
+                        Some(IoFailure::NotFound) => OperandFailure::Missing,
+                        Some(IoFailure::Other) | None => {
+                            OperandFailure::Unreadable(error.message.clone())
+                        }
+                    };
+                    return Ok(operand_failure("cd", target, failure, cwd));
+                }
             };
             if !filesystem.metadata(cwd, &resolved)?.is_dir() {
                 return Ok(operand_failure(

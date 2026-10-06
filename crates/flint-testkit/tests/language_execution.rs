@@ -94,8 +94,6 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
     let host = open(workspace.path(), state.path()).await;
     let cases = [
         "printf %q value",
-        "pwd --bad",
-        "cd --bad",
         "cat --bad",
         "head --bad",
         "tail --bad",
@@ -117,6 +115,42 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
         "zip --bad path",
         "unzip --bad",
     ];
+
+    // C27 / D-13, D-14: `pwd` and `cd` are the reference's exceptions to the
+    // option sweep -- its pwd arm never inspects its arguments and its cd
+    // takes the first argument as the operand, so an unlisted option is read
+    // as data, not typed as a refusal. Verified against the reference: pwd
+    // prints the directory; cd tries to enter `--bad` and reports the operand
+    // as written. (The sweep above still holds for every other builtin.)
+    let pwd = host
+        .runtime()
+        .execute(request("pwd --bad", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(pwd.outcome, ExecutionOutcome::Completed, "pwd --bad");
+    assert_eq!(pwd.shell_exit_code, Some(0), "pwd --bad");
+    assert!(
+        String::from_utf8_lossy(&pwd.stdout.retained).ends_with('\n'),
+        "pwd --bad must still print the directory"
+    );
+    assert!(pwd.runtime_error.is_none(), "pwd --bad");
+
+    let cd = host
+        .runtime()
+        .execute(request("cd --bad", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(cd.outcome, ExecutionOutcome::Completed, "cd --bad");
+    assert_eq!(
+        cd.shell_exit_code,
+        Some(1),
+        "an operand failure is a result, not an abort"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&cd.stderr.retained),
+        "cd: --bad: No such file or directory\n"
+    );
+    assert!(cd.runtime_error.is_none(), "cd --bad");
 
     for script in cases {
         let result = host
