@@ -563,6 +563,51 @@ struct NestedShellState {
     status: i32,
 }
 
+/// FLINT-ENV-001: which `$NAME` / `${NAME}` tokens the raw script references
+/// that the shell withholds because the host defines them.
+///
+/// This is deliberately a raw-text scan against the FINAL environment rather
+/// than a question asked during expansion: the notice must explain the filter
+/// after the fact without widening it, and it must read identically to the
+/// embedded implementation -- same token grammar (ASCII alphanumeric plus
+/// underscore), same "host defines a non-empty value" oracle, same one-notice-
+/// per-name dedup for the whole script.
+fn filtered_names_referenced(
+    script: &str,
+    env: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let bytes = script.as_bytes();
+    let mut names: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'$' {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + 1;
+        if bytes.get(cursor) == Some(&b'{') {
+            cursor += 1;
+        }
+        let start = cursor;
+        while cursor < bytes.len()
+            && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+        {
+            cursor += 1;
+        }
+        if cursor > start {
+            let name = &script[start..cursor];
+            if !env.contains_key(name)
+                && std::env::var(name).is_ok_and(|value| !value.is_empty())
+                && !names.iter().any(|seen| seen == name)
+            {
+                names.push(name.to_string());
+            }
+        }
+        index = cursor.max(index + 1);
+    }
+    names
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_request(
     request: ExecutionRequest,
@@ -584,7 +629,21 @@ async fn execute_request(
     let filesystem = crate::filesystem::FileSystem::new(&request.cwd)?;
     // Parent variables seed each pipeline. Only a one-command pipeline
     // commits its command-local mutations; multi-stage members stay isolated.
-    let mut variables = request.environment.clone();
+    // FLINT-ENV-001: the filter marker is part of the shell's own environment
+    // on both sides -- a script asks `${FLINT_ENV_FILTERED}` whether what it
+    // sees is the whole truth. It is seeded BEFORE the request's additions so
+    // an explicit request value still wins, exactly as embedded orders
+    // seed -> marker -> additions.
+    let mut variables = BTreeMap::from([(
+        String::from("FLINT_ENV_FILTERED"),
+        String::from("1"),
+    )]);
+    variables.extend(
+        request
+            .environment
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
     let mut cwd = request.cwd.clone();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -1562,6 +1621,20 @@ async fn execute_request(
                     (result, "builtin")
                 };
                 let mut result = result;
+                // C23/D-09: a successful `cd` publishes the new directory into
+                // the shell's PWD as part of the builtin itself. The write is
+                // keyed on cd's success, not on the directory having changed:
+                // a failed cd is transactional and leaves PWD untouched, and
+                // `cd .` re-seeds a PWD the script unset -- both exactly as
+                // embedded behaves. Nothing else writes PWD: `PWD=x` and
+                // `export PWD=x` are ordinary assignments that never move the
+                // real directory.
+                if name == "cd" && result.code == 0 {
+                    command_variables.insert(
+                        String::from("PWD"),
+                        result.cwd.to_string_lossy().into_owned(),
+                    );
+                }
                 if !substitution_stderr.is_empty() {
                     let mut combined = substitution_stderr;
                     combined.extend(result.stderr);
@@ -1655,6 +1728,23 @@ async fn execute_request(
             cwd,
             status: last_code,
         });
+    }
+    // FLINT-ENV-001: after a script COMPLETES, name every referenced variable
+    // the shell withheld because the host defines it, so an empty read is
+    // attributable to the filter instead of reading as an absence. Embedded
+    // appends exactly these notices to the script's semantic stderr: one scan
+    // of the raw script against the final environment, deduplicated, top-level
+    // only (a nested substitution never adds notices of its own), and never
+    // on a refusal or failure -- those already carry their own error.
+    if parent_operation_id.is_none() {
+        for name in filtered_names_referenced(&request.script, &variables) {
+            stderr.extend_from_slice(
+                format!(
+                    "flint: {name} is unset inside Flint's sanitized environment, but the host defines it. This is a filter, not a missing tool - run `env --policy` for the rule.\n"
+                )
+                .as_bytes(),
+            );
+        }
     }
     let result = ExecutionResult {
         execution_id: id.clone(),
