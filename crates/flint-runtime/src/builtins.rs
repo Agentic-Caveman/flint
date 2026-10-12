@@ -28,6 +28,9 @@ pub const FOUNDATION_BUILTINS: &[&str] = &[
     "comm",
     "paste",
     "rev",
+    "cut",
+    "tr",
+    "tee",
     "wc",
     "diff",
     "du",
@@ -210,6 +213,9 @@ pub(crate) struct BuiltinEffects {
     pub(crate) wc_plan: Option<WcPlan>,
     pub(crate) sort_plan: Option<SortPlan>,
     pub(crate) uniq_plan: Option<text_coreutils::UniqPlan>,
+    pub(crate) cut_plan: Option<text_coreutils::CutPlan>,
+    pub(crate) tr_plan: Option<text_coreutils::TrPlan>,
+    pub(crate) tee_plan: Option<text_coreutils::TeePlan>,
     pub(crate) grep_plan: Option<GrepPlan>,
     pub(crate) ls_plan: Option<LsPlan>,
     pub(crate) mkdir_plan: Option<MkdirPlan>,
@@ -746,9 +752,13 @@ pub(crate) struct MvPlan {
     pub(crate) paths: Option<(String, String)>,
 }
 
+/// C40. `operands` keeps every non-option argument so a wrong operand count
+/// can be reported as a shell result, and `labels` carries `--label`
+/// overrides. Unified output is the only mode, so there is no format field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiffPlan {
-    pub(crate) paths: Option<(String, String)>,
+    pub(crate) operands: Vec<String>,
+    pub(crate) labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1041,10 +1051,37 @@ pub(crate) fn interpret_builtin_effects_with_home(
         }
         "diff" => {
             let plan = parse_diff_plan(args)?;
-            if let Some((left, right)) = &plan.paths {
-                effects.reads.extend([left.clone(), right.clone()]);
-            }
+            // Only real filesystem operands are declared; `-` is stdin, which
+            // the runtime already holds.
+            effects.reads.extend(
+                plan.operands
+                    .iter()
+                    .filter(|path| text_coreutils::real_path(path))
+                    .cloned(),
+            );
             effects.diff_plan = Some(plan);
+        }
+        "cut" => {
+            let plan = text_coreutils::parse_cut(args)?;
+            effects.reads.extend(
+                plan.paths
+                    .iter()
+                    .filter(|path| text_coreutils::real_path(path))
+                    .cloned(),
+            );
+            effects.cut_plan = Some(plan);
+        }
+        "tr" => {
+            // `tr` operands are character sets, never paths, so it declares no
+            // reads at all.
+            effects.tr_plan = Some(text_coreutils::parse_tr(args)?);
+        }
+        "tee" => {
+            let plan = text_coreutils::parse_tee(args)?;
+            // tee is the one C41 head that writes, so its targets are declared
+            // as writes before execution.
+            effects.writes.extend(plan.paths.iter().cloned());
+            effects.tee_plan = Some(plan);
         }
         "du" => {
             let plan = parse_du_plan(args)?;
@@ -1428,12 +1465,37 @@ fn parse_mv_plan(args: &[String]) -> Result<MvPlan, FlintError> {
 }
 
 fn parse_diff_plan(args: &[String]) -> Result<DiffPlan, FlintError> {
-    if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
-        return Err(unsupported_option(option));
+    let mut operands = Vec::new();
+    let mut labels = Vec::new();
+    let mut operands_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if operands_only {
+            operands.push(arg.to_string());
+            i += 1;
+            continue;
+        }
+        match arg {
+            // `-u` is accepted and changes nothing: unified is the only mode.
+            "-u" | "--unified" => {}
+            "--" => operands_only = true,
+            "--label" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(text_coreutils::diff_label_missing)?;
+                labels.push(value);
+            }
+            other if other.starts_with('-') && other != "-" => {
+                return Err(text_coreutils::diff_unknown_flag(other));
+            }
+            _ => operands.push(arg.to_string()),
+        }
+        i += 1;
     }
-    Ok(DiffPlan {
-        paths: (args.len() == 2).then(|| (args[0].clone(), args[1].clone())),
-    })
+    Ok(DiffPlan { operands, labels })
 }
 
 fn parse_du_plan(args: &[String]) -> Result<DuPlan, FlintError> {
@@ -1587,209 +1649,6 @@ fn operand_failure(command: &str, name: &str, failure: OperandFailure, cwd: &Pat
         _ => (format!("{command}: {name}: {}\n", failure.reason()), 1),
     };
     output_with_stderr(message.into_bytes(), code, cwd)
-}
-
-fn diff_range(start: usize, len: usize) -> String {
-    if len == 1 {
-        start.to_string()
-    } else {
-        format!("{start},{}", start + len - 1)
-    }
-}
-
-fn push_diff_line(out: &mut Vec<u8>, prefix: &[u8], line: &[u8]) {
-    out.extend_from_slice(prefix);
-    out.extend_from_slice(line);
-    if !line.ends_with(b"\n") {
-        out.push(b'\n');
-        out.extend_from_slice(b"\\ No newline at end of file\n");
-    }
-}
-
-#[derive(Clone, Copy)]
-enum DiffOp {
-    Equal,
-    Delete,
-    Insert,
-}
-
-fn diff_ops(left: &[&[u8]], right: &[&[u8]]) -> Vec<DiffOp> {
-    let n = left.len() as isize;
-    let m = right.len() as isize;
-    let max = (n + m) as usize;
-    if max == 0 {
-        return Vec::new();
-    }
-
-    let offset = max as isize + 1;
-    let index = |k: isize| (k + offset) as usize;
-    let mut frontier = vec![0isize; max * 2 + 3];
-    frontier[index(1)] = 0;
-    let mut trace = Vec::new();
-
-    for distance in 0..=max as isize {
-        trace.push(frontier.clone());
-        for k in (-distance..=distance).step_by(2) {
-            let mut x = if k == -distance
-                || (k != distance && frontier[index(k - 1)] < frontier[index(k + 1)])
-            {
-                frontier[index(k + 1)]
-            } else {
-                frontier[index(k - 1)] + 1
-            };
-            let mut y = x - k;
-            while x < n && y < m && left[x as usize] == right[y as usize] {
-                x += 1;
-                y += 1;
-            }
-            frontier[index(k)] = x;
-            if x == n && y == m {
-                let mut x = n;
-                let mut y = m;
-                let mut reversed = Vec::with_capacity(max);
-                for previous_distance in (1..=distance).rev() {
-                    let previous = &trace[previous_distance as usize];
-                    let k = x - y;
-                    let previous_k = if k == -previous_distance
-                        || (k != previous_distance
-                            && previous[index(k - 1)] < previous[index(k + 1)])
-                    {
-                        k + 1
-                    } else {
-                        k - 1
-                    };
-                    let previous_x = previous[index(previous_k)];
-                    let previous_y = previous_x - previous_k;
-                    while x > previous_x && y > previous_y {
-                        reversed.push(DiffOp::Equal);
-                        x -= 1;
-                        y -= 1;
-                    }
-                    if x == previous_x {
-                        reversed.push(DiffOp::Insert);
-                        y -= 1;
-                    } else {
-                        reversed.push(DiffOp::Delete);
-                        x -= 1;
-                    }
-                }
-                while x > 0 && y > 0 {
-                    reversed.push(DiffOp::Equal);
-                    x -= 1;
-                    y -= 1;
-                }
-                while x > 0 {
-                    reversed.push(DiffOp::Delete);
-                    x -= 1;
-                }
-                while y > 0 {
-                    reversed.push(DiffOp::Insert);
-                    y -= 1;
-                }
-                reversed.reverse();
-                return reversed;
-            }
-        }
-    }
-    unreachable!("Myers diff must reach the end of both inputs")
-}
-
-fn push_diff_hunk(
-    out: &mut Vec<u8>,
-    left_lines: &[&[u8]],
-    right_lines: &[&[u8]],
-    left_start: usize,
-    left_end: usize,
-    right_start: usize,
-    right_end: usize,
-) {
-    let left_len = left_end - left_start;
-    let right_len = right_end - right_start;
-    match (left_len, right_len) {
-        (0, 0) => {}
-        (0, _) => {
-            out.extend_from_slice(
-                format!("{left_start}a{}\n", diff_range(right_start + 1, right_len)).as_bytes(),
-            );
-            for line in &right_lines[right_start..right_end] {
-                push_diff_line(out, b"> ", line);
-            }
-        }
-        (_, 0) => {
-            out.extend_from_slice(
-                format!("{}d{right_start}\n", diff_range(left_start + 1, left_len)).as_bytes(),
-            );
-            for line in &left_lines[left_start..left_end] {
-                push_diff_line(out, b"< ", line);
-            }
-        }
-        _ => {
-            out.extend_from_slice(
-                format!(
-                    "{}c{}\n",
-                    diff_range(left_start + 1, left_len),
-                    diff_range(right_start + 1, right_len)
-                )
-                .as_bytes(),
-            );
-            for line in &left_lines[left_start..left_end] {
-                push_diff_line(out, b"< ", line);
-            }
-            out.extend_from_slice(b"---\n");
-            for line in &right_lines[right_start..right_end] {
-                push_diff_line(out, b"> ", line);
-            }
-        }
-    }
-}
-
-fn normal_diff(left: &[u8], right: &[u8]) -> Vec<u8> {
-    let left_lines = left.split_inclusive(|byte| *byte == b'\n').collect::<Vec<_>>();
-    let right_lines = right.split_inclusive(|byte| *byte == b'\n').collect::<Vec<_>>();
-    let mut out = Vec::new();
-    let mut left_position = 0usize;
-    let mut right_position = 0usize;
-    let mut hunk_start = None;
-
-    for op in diff_ops(&left_lines, &right_lines) {
-        match op {
-            DiffOp::Equal => {
-                if let Some((left_start, right_start)) = hunk_start.take() {
-                    push_diff_hunk(
-                        &mut out,
-                        &left_lines,
-                        &right_lines,
-                        left_start,
-                        left_position,
-                        right_start,
-                        right_position,
-                    );
-                }
-                left_position += 1;
-                right_position += 1;
-            }
-            DiffOp::Delete => {
-                hunk_start.get_or_insert((left_position, right_position));
-                left_position += 1;
-            }
-            DiffOp::Insert => {
-                hunk_start.get_or_insert((left_position, right_position));
-                right_position += 1;
-            }
-        }
-    }
-    if let Some((left_start, right_start)) = hunk_start {
-        push_diff_hunk(
-            &mut out,
-            &left_lines,
-            &right_lines,
-            left_start,
-            left_position,
-            right_start,
-            right_position,
-        );
-    }
-    out
 }
 
 fn human_size(bytes: u64) -> String {
@@ -2193,40 +2052,69 @@ pub(crate) fn run_builtin_with_effects(
         }
         "wc" => text_coreutils::wc(effects.wc_plan.as_ref().expect("wc interpretation"), filesystem, cwd, input),
         "diff" => {
-            let Some(DiffPlan { paths: Some((left_path, right_path)) }) = &effects.diff_plan else {
-                // Embedded: `diff: expected exactly two files` is a shell
-                // result (status 1), not a Flint refusal.
+            let plan = effects.diff_plan.as_ref().expect("diff interpretation");
+            if plan.operands.len() != 2 {
+                // Embedded: a wrong operand count is a shell result (status 1),
+                // not a Flint refusal.
                 return Ok(output_with_stderr(
                     b"diff: expected exactly two files\n".to_vec(),
                     1,
                     cwd,
                 ));
-            };
-            let left = match read_path(filesystem, left_path, cwd) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    return Ok(output_with_stderr(
-                        format!("diff: {}: unable to read\n", left_path).into_bytes(),
-                        2,
-                        cwd,
-                    ))
-                }
-            };
-            let right = match read_path(filesystem, right_path, cwd) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    return Ok(output_with_stderr(
-                        format!("diff: {}: unable to read\n", right_path).into_bytes(),
-                        2,
-                        cwd,
-                    ))
-                }
-            };
-            if left == right {
+            }
+            let (left_operand, right_operand) = (&plan.operands[0], &plan.operands[1]);
+            let left_label = plan
+                .labels
+                .first()
+                .cloned()
+                .unwrap_or_else(|| left_operand.clone());
+            let right_label = plan
+                .labels
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| right_operand.clone());
+            let mut sides = Vec::new();
+            for (operand, label) in [(left_operand, left_label), (right_operand, right_label)] {
+                let bytes = if text_coreutils::real_path(operand) {
+                    match read_path(filesystem, operand, cwd) {
+                        Ok(bytes) => bytes,
+                        // An unreadable operand is operational, so it surfaces
+                        // as Flint's own open error rather than a refusal.
+                        Err(error) => {
+                            let resolved = filesystem
+                                .resolve_existing(cwd, Path::new(operand))
+                                .unwrap_or_else(|_| Path::new(operand).to_path_buf());
+                            return Err(text_coreutils::open_failure(
+                                &resolved,
+                                &error.message,
+                            ));
+                        }
+                    }
+                } else {
+                    input.to_vec()
+                };
+                sides.push(text_coreutils::diff_side(label, &bytes)?);
+            }
+            let body = text_coreutils::unified_diff(&sides[0], &sides[1]);
+            // Equal sides produce no output and status 0; any difference is
+            // status 1, matching the observed reference.
+            if body.is_empty() {
                 Ok(output(Vec::new(), 0, cwd))
             } else {
-                Ok(output(normal_diff(&left, &right), 1, cwd))
+                Ok(output(body.into_bytes(), 1, cwd))
             }
+        }
+        "cut" => {
+            let plan = effects.cut_plan.as_ref().expect("cut interpretation");
+            text_coreutils::cut(plan, filesystem, cwd, input)
+        }
+        "tr" => {
+            let plan = effects.tr_plan.as_ref().expect("tr interpretation");
+            text_coreutils::tr(plan, filesystem, cwd, input)
+        }
+        "tee" => {
+            let plan = effects.tee_plan.as_ref().expect("tee interpretation");
+            text_coreutils::tee(plan, filesystem, cwd, input)
         }
         "du" => {
             let plan = effects.du_plan.as_ref().ok_or_else(|| {

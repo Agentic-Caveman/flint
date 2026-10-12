@@ -70,8 +70,11 @@ async fn filesystem_builtins_redirections_globs_and_search_are_governed() {
     assert!(!workspace.path().join("moved.txt").exists());
 }
 
+/// CD observed `diff` as unified-only: `--- `/`+++ `/`@@` headers with
+/// context lines, never `1c1`/`<`/`>` normal format (receipt case
+/// c40_diff_unified_change).
 #[tokio::test]
-async fn diff_two_files_preserves_normal_output_and_exit_convention() {
+async fn diff_two_files_emit_unified_output_and_exit_convention() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("same-a.txt"), "same\n").unwrap();
@@ -103,12 +106,21 @@ async fn diff_two_files_preserves_normal_output_and_exit_convention() {
         .unwrap();
     assert_eq!(different.outcome, ExecutionOutcome::Completed, "{different:?}");
     assert_eq!(different.shell_exit_code, Some(1));
-    assert_eq!(different.stdout.retained, b"1c1\n< before\n---\n> after\n");
+    assert_eq!(
+        different.stdout.retained,
+        b"--- before.txt\n+++ after.txt\n@@ -1 +1 @@\n-before\n+after\n"
+    );
     assert!(different.stderr.retained.is_empty());
 }
 
+/// Two changes separated by a single unchanged line fall inside one context
+/// window, so CD's unified output merges them into one hunk instead of emitting
+/// separate `2c2`/`4c4` blocks.
+///
+/// The merged boundary encodes context = 3, which CD's <= 3-line cases cannot
+/// distinguish; see the module caveat and the escalation to CD.
 #[tokio::test]
-async fn diff_two_files_emits_separate_normal_diff_hunks() {
+async fn diff_two_files_merge_nearby_changes_into_one_unified_hunk() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("before.txt"), "a\nb\nc\nd\ne\n").unwrap();
@@ -131,13 +143,17 @@ async fn diff_two_files_emits_separate_normal_diff_hunks() {
     assert_eq!(result.shell_exit_code, Some(1));
     assert_eq!(
         result.stdout.retained,
-        b"2c2\n< b\n---\n> B\n4c4\n< d\n---\n> D\n"
+        b"--- before.txt\n+++ after.txt\n@@ -1,5 +1,5 @@\n a\n-b\n+B\n c\n-d\n+D\n e\n"
     );
     assert!(result.stderr.retained.is_empty());
 }
 
+/// CD observed a missing operand as an operational Flint error carrying the
+/// absolute path and the host's own wording, not a status-2 shell diagnostic
+/// (receipt case c40_diff_missing_file). The literal text is host-dependent, so
+/// this pins the code and the operand name (FLINT-CD-003).
 #[tokio::test]
-async fn diff_read_error_returns_shell_error_status_and_deterministic_stderr() {
+async fn diff_unreadable_operand_is_an_operational_open_failure() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("present.txt"), "present\n").unwrap();
@@ -155,10 +171,15 @@ async fn diff_read_error_returns_shell_error_status_and_deterministic_stderr() {
         .await
         .unwrap();
 
-    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
-    assert_eq!(result.shell_exit_code, Some(2));
-    assert!(result.stdout.retained.is_empty());
-    assert_eq!(result.stderr.retained, b"diff: missing.txt: unable to read\n");
+    let error = result
+        .runtime_error
+        .as_ref()
+        .unwrap_or_else(|| panic!("expected an operational open failure, got {result:?}"));
+    assert_eq!(error.code, ErrorCode::ExecutionFailed, "{result:?}");
+    assert!(error.message.starts_with("Flint could not open"), "{result:?}");
+    assert!(error.message.contains("missing.txt"), "{result:?}");
+    assert!(result.shell_exit_code.is_none(), "{result:?}");
+    assert!(result.stdout.retained.is_empty(), "{result:?}");
 }
 
 #[tokio::test]
