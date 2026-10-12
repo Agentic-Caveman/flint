@@ -236,6 +236,12 @@ async fn run(batch: &str, cases: Vec<Case>) {
 async fn c40_diff_probe_matrix() {
     let three = "one\ntwo\nthree\n";
     let changed = "one\n2\nthree\n";
+    let BASE_A: &str = "l01\nl02\nl03\nl04\nl05\nl06\nl07\nl08\nl09\nl10\nl11\nl12\nl13\nl14\nl15\n";
+    let RIGHT_gap0: &str = "l01\nl02\nr03\nr04\nl05\nl06\nl07\nl08\nl09\nl10\nl11\nl12\nl13\nl14\nl15\n";
+    let RIGHT_gap4: &str = "l01\nl02\nr03\nl04\nl05\nl06\nl07\nr08\nl09\nl10\nl11\nl12\nl13\nl14\nl15\n";
+    let RIGHT_gap6: &str = "l01\nl02\nr03\nl04\nl05\nl06\nl07\nl08\nl09\nr10\nl11\nl12\nl13\nl14\nl15\n";
+    let RIGHT_gap7: &str = "l01\nl02\nr03\nl04\nl05\nl06\nl07\nl08\nl09\nl10\nr11\nl12\nl13\nl14\nl15\n";
+    let RIGHT_gap9: &str = "l01\nl02\nr03\nl04\nl05\nl06\nl07\nl08\nl09\nl10\nl11\nl12\nr13\nl14\nl15\n";
     let cases = vec![
         case("c40_diff_identical", "diff a.txt same.txt", ok(0, "", ""))
             .files(&[("a.txt", three), ("same.txt", three)]),
@@ -326,6 +332,50 @@ async fn c40_diff_probe_matrix() {
             runtime(ErrorCode::ExecutionFailed, &["diff inputs exceed the 20000-line builtin cap"]),
         )
         .files(&[("a.txt", three)]),
+        // Context-width ladder: two changes separated by 0 unchanged line(s).
+        // Distinguishes DIFF_CONTEXT; the prior bank could not.
+        case("c40_ctx_gap0", "diff a.txt b.txt", ok(
+            1,
+            "--- a.txt\n+++ b.txt\n@@ -1,7 +1,7 @@\n l01\n l02\n-l03\n-l04\n+r03\n+r04\n l05\n l06\n l07\n",
+            "",
+        ))
+        .files(&[("a.txt", BASE_A), ("b.txt", RIGHT_gap0)]),
+
+        // Context-width ladder: two changes separated by 4 unchanged line(s).
+        // Distinguishes DIFF_CONTEXT; the prior bank could not.
+        case("c40_ctx_gap4", "diff a.txt b.txt", ok(
+            1,
+            "--- a.txt\n+++ b.txt\n@@ -1,11 +1,11 @@\n l01\n l02\n-l03\n+r03\n l04\n l05\n l06\n l07\n-l08\n+r08\n l09\n l10\n l11\n",
+            "",
+        ))
+        .files(&[("a.txt", BASE_A), ("b.txt", RIGHT_gap4)]),
+
+        // Context-width ladder: two changes separated by 6 unchanged line(s).
+        // Distinguishes DIFF_CONTEXT; the prior bank could not.
+        case("c40_ctx_gap6", "diff a.txt b.txt", ok(
+            1,
+            "--- a.txt\n+++ b.txt\n@@ -1,13 +1,13 @@\n l01\n l02\n-l03\n+r03\n l04\n l05\n l06\n l07\n l08\n l09\n-l10\n+r10\n l11\n l12\n l13\n",
+            "",
+        ))
+        .files(&[("a.txt", BASE_A), ("b.txt", RIGHT_gap6)]),
+
+        // Context-width ladder: two changes separated by 7 unchanged line(s).
+        // Distinguishes DIFF_CONTEXT; the prior bank could not.
+        case("c40_ctx_gap7", "diff a.txt b.txt", ok(
+            1,
+            "--- a.txt\n+++ b.txt\n@@ -1,6 +1,6 @@\n l01\n l02\n-l03\n+r03\n l04\n l05\n l06\n@@ -8,7 +8,7 @@\n l08\n l09\n l10\n-l11\n+r11\n l12\n l13\n l14\n",
+            "",
+        ))
+        .files(&[("a.txt", BASE_A), ("b.txt", RIGHT_gap7)]),
+
+        // Context-width ladder: two changes separated by 9 unchanged line(s).
+        // Distinguishes DIFF_CONTEXT; the prior bank could not.
+        case("c40_ctx_gap9", "diff a.txt b.txt", ok(
+            1,
+            "--- a.txt\n+++ b.txt\n@@ -1,6 +1,6 @@\n l01\n l02\n-l03\n+r03\n l04\n l05\n l06\n@@ -10,6 +10,6 @@\n l10\n l11\n l12\n-l13\n+r13\n l14\n l15\n",
+            "",
+        ))
+        .files(&[("a.txt", BASE_A), ("b.txt", RIGHT_gap9)]),
     ]
     .into_iter()
     .map(|entry| {

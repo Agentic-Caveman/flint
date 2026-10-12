@@ -337,6 +337,8 @@ pub(super) fn unified_diff(left: &DiffSide, right: &DiffSide) -> String {
         i = end;
     }
     let mut out = String::new();
+    // The file header is emitted once; each hunk follows with a bare `@@` line.
+    out.push_str(&format!("--- {}\n+++ {}\n", left.label, right.label));
     for (start, end) in groups {
         let from = start.saturating_sub(DIFF_CONTEXT);
         let to = (end + DIFF_CONTEXT).min(total);
@@ -346,7 +348,13 @@ pub(super) fn unified_diff(left: &DiffSide, right: &DiffSide) -> String {
         let mut right_count = 0usize;
         for edit in &edits[..from] {
             match edit {
-                Edit::Equal(..) | Edit::Delete(_) => left_before += 1,
+                // An equal line advances BOTH sides' line numbers. Counting it
+                // for the left side only corrupts every hunk after the first.
+                Edit::Equal(..) => {
+                    left_before += 1;
+                    right_before += 1;
+                }
+                Edit::Delete(_) => left_before += 1,
                 Edit::Insert(_) => right_before += 1,
             }
         }
@@ -370,9 +378,7 @@ pub(super) fn unified_diff(left: &DiffSide, right: &DiffSide) -> String {
             }
         };
         out.push_str(&format!(
-            "--- {}\n+++ {}\n@@ -{} +{} @@\n",
-            left.label,
-            right.label,
+            "@@ -{} +{} @@\n",
             header(left_before, left_count),
             header(right_before, right_count)
         ));
