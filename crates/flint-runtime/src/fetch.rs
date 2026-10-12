@@ -35,7 +35,12 @@ pub struct FetchRequest {
 pub async fn send(execution_id: &str, request: &FetchRequest, limit: u64, policy: &dyn PolicyEngine) -> Result<FetchResponse, FlintError> {
     let mut url = Url::parse(&request.url).map_err(|error| FlintError::new(ErrorCode::NetworkDenied, error.to_string()))?;
     let initial_origin = url.origin();
+    // No ambient proxy. Every URL is validated and authorized here, and
+    // redirects are followed by hand so each hop is re-authorized; honoring
+    // HTTP_PROXY/HTTPS_PROXY from the host environment would send an
+    // authorized request through an intermediary Flint never validated.
     let client = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(request.timeout)
         .build().map_err(network_error)?;

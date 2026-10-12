@@ -11,6 +11,41 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+/// Create a Windows directory junction for a fixture.
+///
+/// `cmd` is resolved through COMSPEC rather than PATH: under the test
+/// containment token `cmd` is not on PATH. `/d` disables cmd's Command
+/// Processor AutoRun, which here defines `doskey`; doskey is unavailable, and
+/// without `/d` cmd exits nonzero even when mklink succeeded. The junction is
+/// then verified on disk rather than trusted from an exit status.
+fn create_test_junction(link: impl AsRef<str>, target: impl AsRef<str>) {
+    let (link, target) = (link.as_ref(), target.as_ref());
+    let comspec =
+        std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+    let output = std::process::Command::new(comspec)
+        .args(["/d", "/c", "mklink", "/J", link, target])
+        .output()
+        .unwrap_or_else(|error| panic!("could not launch cmd to create a test junction: {error}"));
+    assert!(
+        output.status.success(),
+        "could not create test junction {link} -> {target}\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    // Verify the fixture itself: a directory junction exists, is a directory,
+    // and resolves through to its target.
+    let link_path = std::path::Path::new(link);
+    assert!(
+        link_path.is_dir(),
+        "test junction {link} was not created as a directory"
+    );
+    assert!(
+        link_path.join(".").is_dir(),
+        "test junction {link} does not resolve through to {target}"
+    );
+}
+
+
 fn request(script: &str, cwd: &Path, state: &Path) -> ExecutionRequest {
     ExecutionRequest {
         script: script.into(),
@@ -592,7 +627,6 @@ async fn missing_start_path_is_an_operational_failure_not_a_parse_invention() {
 #[cfg(windows)]
 #[tokio::test]
 async fn an_outside_junction_child_fails_the_find_walk_closed() {
-    use std::process::Command;
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -602,15 +636,7 @@ async fn an_outside_junction_child_fails_the_find_walk_closed() {
     let junction = workspace.path().join("Escape");
     let junction_arg = junction.to_string_lossy().into_owned();
     let outside_arg = outside.path().to_string_lossy().into_owned();
-    let output = Command::new("cmd")
-        .args(["/c", "mklink", "/J", &junction_arg, &outside_arg])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "could not create test junction: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    create_test_junction(junction_arg, outside_arg);
 
     let (host, _state_guard) = host_for(workspace.path()).await;
     let result = host

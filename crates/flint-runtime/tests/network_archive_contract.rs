@@ -4,6 +4,41 @@ use std::io::Write;
 use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Create a Windows directory junction for a fixture.
+///
+/// `cmd` is resolved through COMSPEC rather than PATH: under the test
+/// containment token `cmd` is not on PATH. `/d` disables cmd's Command
+/// Processor AutoRun, which here defines `doskey`; doskey is unavailable, and
+/// without `/d` cmd exits nonzero even when mklink succeeded. The junction is
+/// then verified on disk rather than trusted from an exit status.
+fn create_test_junction(link: impl AsRef<str>, target: impl AsRef<str>) {
+    let (link, target) = (link.as_ref(), target.as_ref());
+    let comspec =
+        std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+    let output = std::process::Command::new(comspec)
+        .args(["/d", "/c", "mklink", "/J", link, target])
+        .output()
+        .unwrap_or_else(|error| panic!("could not launch cmd to create a test junction: {error}"));
+    assert!(
+        output.status.success(),
+        "could not create test junction {link} -> {target}\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    // Verify the fixture itself: a directory junction exists, is a directory,
+    // and resolves through to its target.
+    let link_path = std::path::Path::new(link);
+    assert!(
+        link_path.is_dir(),
+        "test junction {link} was not created as a directory"
+    );
+    assert!(
+        link_path.join(".").is_dir(),
+        "test junction {link} does not resolve through to {target}"
+    );
+}
+
+
 fn request(script: String, cwd: &Path, state: &Path) -> ExecutionRequest {
     ExecutionRequest { script, cwd: cwd.into(), state_root: state.into(), environment: BTreeMap::new(), limits: ExecutionLimits::default(), correlation: BTreeMap::new() }
 }
@@ -1136,17 +1171,7 @@ async fn c48_unzip_refuses_an_existing_junction_before_any_publication() {
     let out = workspace.path().join("out");
     std::fs::create_dir(&out).unwrap();
     let junction = out.join("escape");
-    let status = std::process::Command::new("cmd")
-        .args([
-            "/c",
-            "mklink",
-            "/J",
-            &junction.to_string_lossy(),
-            &outside.path().to_string_lossy(),
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    create_test_junction(&*junction.to_string_lossy(), &*outside.path().to_string_lossy());
     let archive = std::fs::File::create(workspace.path().join("junction.zip")).unwrap();
     let mut writer = zip::ZipWriter::new(archive);
     writer.start_file("first.txt", zip::write::SimpleFileOptions::default()).unwrap();

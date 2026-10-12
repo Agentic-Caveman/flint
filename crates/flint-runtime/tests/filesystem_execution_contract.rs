@@ -12,6 +12,41 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Create a Windows directory junction for a fixture.
+///
+/// `cmd` is resolved through COMSPEC rather than PATH: under the test
+/// containment token `cmd` is not on PATH. `/d` disables cmd's Command
+/// Processor AutoRun, which here defines `doskey`; doskey is unavailable, and
+/// without `/d` cmd exits nonzero even when mklink succeeded. The junction is
+/// then verified on disk rather than trusted from an exit status.
+fn create_test_junction(link: impl AsRef<str>, target: impl AsRef<str>) {
+    let (link, target) = (link.as_ref(), target.as_ref());
+    let comspec =
+        std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+    let output = std::process::Command::new(comspec)
+        .args(["/d", "/c", "mklink", "/J", link, target])
+        .output()
+        .unwrap_or_else(|error| panic!("could not launch cmd to create a test junction: {error}"));
+    assert!(
+        output.status.success(),
+        "could not create test junction {link} -> {target}\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    // Verify the fixture itself: a directory junction exists, is a directory,
+    // and resolves through to its target.
+    let link_path = std::path::Path::new(link);
+    assert!(
+        link_path.is_dir(),
+        "test junction {link} was not created as a directory"
+    );
+    assert!(
+        link_path.join(".").is_dir(),
+        "test junction {link} does not resolve through to {target}"
+    );
+}
+
+
 fn request(script: &str, cwd: &Path, state: &Path) -> ExecutionRequest {
     ExecutionRequest { script: script.into(), cwd: cwd.into(), state_root: state.into(), environment: BTreeMap::new(), limits: ExecutionLimits::default(), correlation: BTreeMap::new() }
 }
@@ -264,15 +299,7 @@ async fn du_does_not_follow_in_workspace_junctions() {
     std::fs::write(real.join("data.bin"), vec![b'x'; 1024]).unwrap();
     let alias_arg = alias.to_string_lossy().into_owned();
     let real_arg = real.to_string_lossy().into_owned();
-    let output = std::process::Command::new("cmd")
-        .args(["/c", "mklink", "/J", &alias_arg, &real_arg])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "could not create test junction: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    create_test_junction(alias_arg, real_arg);
 
     let host = LocalHost::open(LocalHostOptions {
         workspace_root: workspace.path().into(),
@@ -703,8 +730,6 @@ async fn c21_glob_walks_masked_parent_components_and_preserves_order_and_spellin
 #[cfg(windows)]
 #[test]
 fn glob_rejects_outside_junction_candidates_and_missing_tails() {
-    use std::process::Command;
-
     let parent = tempfile::tempdir().unwrap();
     let workspace = parent.path().join("workspace");
     let outside = parent.path().join("outside");
@@ -717,27 +742,11 @@ fn glob_rejects_outside_junction_candidates_and_missing_tails() {
     let safe_junction = workspace.join("Safe");
     let safe_junction_arg = safe_junction.to_string_lossy().into_owned();
     let inside_arg = inside.to_string_lossy().into_owned();
-    let output = Command::new("cmd")
-        .args(["/c", "mklink", "/J", &safe_junction_arg, &inside_arg])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "could not create in-workspace test junction: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    create_test_junction(safe_junction_arg, &inside_arg);
     let junction = workspace.join("Escape");
     let junction_arg = junction.to_string_lossy().into_owned();
     let outside_arg = outside.to_string_lossy().into_owned();
-    let output = Command::new("cmd")
-        .args(["/c", "mklink", "/J", &junction_arg, &outside_arg])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "could not create test junction: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    create_test_junction(junction_arg, outside_arg);
 
     let filesystem = flint_runtime::filesystem::FileSystem::new(&workspace).unwrap();
     assert_eq!(filesystem.glob(&workspace, "S*").unwrap(), ["Safe"]);
@@ -750,11 +759,7 @@ fn glob_rejects_outside_junction_candidates_and_missing_tails() {
     let alias_b = workspace.join("AliasB");
     let alias_b_arg = alias_b.to_string_lossy().into_owned();
     for alias in [&alias_a_arg, &alias_b_arg] {
-        let output = Command::new("cmd")
-            .args(["/c", "mklink", "/J", alias, &inside_arg])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "could not create alias junction: {}", String::from_utf8_lossy(&output.stdout));
+        create_test_junction(alias, &inside_arg);
     }
     assert_eq!(
         filesystem.glob(&workspace, "A*/*.RS").unwrap(),
@@ -787,11 +792,7 @@ fn glob_rejects_outside_junction_candidates_and_missing_tails() {
     for (link, target) in [(cycle_a.join("back"), &cycle_b), (cycle_b.join("back"), &cycle_a)] {
         let link = link.to_string_lossy().into_owned();
         let target = target.to_string_lossy().into_owned();
-        let output = Command::new("cmd")
-            .args(["/c", "mklink", "/J", &link, &target])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "could not create cycle junction: {}", String::from_utf8_lossy(&output.stdout));
+        create_test_junction(link, target);
     }
     assert_eq!(
         filesystem.glob(&workspace, "CycleA/*/*/marker.txt").unwrap(),
@@ -1004,11 +1005,7 @@ async fn c29_nonrecursive_rm_removes_junction_entry_only() {
     let link = workspace.path().join("link");
     let link_arg = link.to_string_lossy().into_owned();
     let target_arg = outside.path().to_string_lossy().into_owned();
-    let output = std::process::Command::new("cmd")
-        .args(["/c", "mklink", "/J", &link_arg, &target_arg])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
+    create_test_junction(link_arg, target_arg);
 
     let filesystem = flint_runtime::filesystem::FileSystem::new(workspace.path()).unwrap();
     let result = filesystem.remove(workspace.path(), Path::new("link"), false, false);

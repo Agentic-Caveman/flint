@@ -15,6 +15,41 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
+/// Create a Windows directory junction for a fixture.
+///
+/// `cmd` is resolved through COMSPEC rather than PATH: under the test
+/// containment token `cmd` is not on PATH. `/d` disables cmd's Command
+/// Processor AutoRun, which here defines `doskey`; doskey is unavailable, and
+/// without `/d` cmd exits nonzero even when mklink succeeded. The junction is
+/// then verified on disk rather than trusted from an exit status.
+fn create_test_junction(link: impl AsRef<str>, target: impl AsRef<str>) {
+    let (link, target) = (link.as_ref(), target.as_ref());
+    let comspec =
+        std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+    let output = std::process::Command::new(comspec)
+        .args(["/d", "/c", "mklink", "/J", link, target])
+        .output()
+        .unwrap_or_else(|error| panic!("could not launch cmd to create a test junction: {error}"));
+    assert!(
+        output.status.success(),
+        "could not create test junction {link} -> {target}\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    // Verify the fixture itself: a directory junction exists, is a directory,
+    // and resolves through to its target.
+    let link_path = std::path::Path::new(link);
+    assert!(
+        link_path.is_dir(),
+        "test junction {link} was not created as a directory"
+    );
+    assert!(
+        link_path.join(".").is_dir(),
+        "test junction {link} does not resolve through to {target}"
+    );
+}
+
+
 fn request(script: &str, cwd: &Path, state_root: &Path) -> ExecutionRequest {
     ExecutionRequest {
         script: script.into(),
@@ -760,15 +795,7 @@ async fn archive_creation_refuses_windows_junction_descendants() {
         let junction = sources.join("junction");
         let junction_arg = junction.to_string_lossy().into_owned();
         let target_arg = real.to_string_lossy().into_owned();
-        let output = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J", &junction_arg, &target_arg])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "could not create test junction: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+        create_test_junction(junction_arg, target_arg);
         let requests = Arc::new(Mutex::new(Vec::new()));
 
         let result = runtime("never-denied.bin", requests)
@@ -807,15 +834,7 @@ async fn c29_recursive_rm_authorizes_descendants_without_following_links() {
     {
         let link_arg = outside_link.to_string_lossy().into_owned();
         let target_arg = state.path().to_string_lossy().into_owned();
-        let output = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J", &link_arg, &target_arg])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "could not create test junction: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+        create_test_junction(link_arg, target_arg);
     }
 
     let requests = Arc::new(Mutex::new(Vec::new()));
