@@ -63,7 +63,10 @@ async fn builtin_options_and_pipeline_semantics_are_executable() {
     assert_eq!(run(&host, "find . -name '*.txt' -type f -maxdepth 1", workspace.path(), state.path()).await, b"./a.txt\n./words.txt\n");
     assert_eq!(run(&host, "test 7 -ge 7 && test Flint != flint && true", workspace.path(), state.path()).await, b"");
     assert!(String::from_utf8(run(&host, "sha256sum a.txt", workspace.path(), state.path()).await).unwrap().ends_with("  a.txt\n"));
-    assert_eq!(run(&host, "wc -l -w -c words.txt", workspace.path(), state.path()).await, b"2 4 26 words.txt\n");
+    // C35: Code Dweller pads each field to the byte count's digit width.
+    // words.txt is 26 bytes, so the width is 2. CD pins this directly with
+    // " 2  3 14 w1.txt" (14 bytes) and "  1   1 wbig.txt" (3 digits).
+    assert_eq!(run(&host, "wc -l -w -c words.txt", workspace.path(), state.path()).await, b" 2  4 26 words.txt\n");
 }
 
 #[tokio::test]
@@ -92,14 +95,26 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let host = open(workspace.path(), state.path()).await;
-    let cases = [
-        "printf %q value",
-        "cat --bad",
+    // C34-C36: Code Dweller types an unknown option on the owned text
+    // utilities as `unsupported_construct`, not `unsupported_option`, and pins
+    // the construct string ("head flag --frobnicate (supported: ...)",
+    // c34_head_unknown_flag). `tail` shares head's guard and construct string
+    // verbatim per c34_tail_multifile_refused; `sort` and `uniq` are pinned the
+    // same way by c36_sort_output_flag_refused, c36_sort_key_flag_refused and
+    // c36_uniq_multifile_refused. `wc` is inferred from the shared flag
+    // parser rather than directly observed, and is flagged for CD to confirm.
+    // These are still rejected before execution with no side effects; only the
+    // error class differs from the sweep below.
+    let construct_cases = [
         "head --bad",
         "tail --bad",
         "wc --bad",
         "sort --bad",
         "uniq --bad",
+    ];
+    let cases = [
+        "printf %q value",
+        "cat --bad",
         "grep --bad pattern",
         "ls --bad",
         "mkdir --bad",
@@ -151,6 +166,20 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
         "cd: --bad: No such file or directory\n"
     );
     assert!(cd.runtime_error.is_none(), "cd --bad");
+
+    for script in construct_cases {
+        let result = host
+            .runtime()
+            .execute(request(script, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Failed, "{script}");
+        assert_eq!(
+            result.runtime_error.unwrap().code,
+            ErrorCode::UnsupportedConstruct,
+            "{script}"
+        );
+    }
 
     for script in cases {
         let result = host
