@@ -5,6 +5,9 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+#[path = "text_coreutils.rs"]
+mod text_coreutils;
+
 pub const FOUNDATION_BUILTINS: &[&str] = &[
     "printf",
     "echo",
@@ -206,6 +209,7 @@ pub(crate) struct BuiltinEffects {
     pub(crate) head_tail_plan: Option<HeadTailPlan>,
     pub(crate) wc_plan: Option<WcPlan>,
     pub(crate) sort_plan: Option<SortPlan>,
+    pub(crate) uniq_plan: Option<text_coreutils::UniqPlan>,
     pub(crate) grep_plan: Option<GrepPlan>,
     pub(crate) ls_plan: Option<LsPlan>,
     pub(crate) mkdir_plan: Option<MkdirPlan>,
@@ -252,7 +256,10 @@ pub(crate) struct CatPlan {
 pub(crate) struct HeadTailPlan {
     pub(crate) count: usize,
     pub(crate) bytes_mode: bool,
-    pub(crate) path: Option<String>,
+    pub(crate) paths: Vec<String>,
+    /// Set for a refused argv. Deferred to execution so every operand is still
+    /// declared as a read and authorized first (D-17).
+    pub(crate) refusal: Option<String>,
 }
 
 /// The filesystem reads a list of C44 text inputs implies.
@@ -678,7 +685,7 @@ pub(crate) struct WcPlan {
     pub(crate) line: bool,
     pub(crate) word: bool,
     pub(crate) byte: bool,
-    pub(crate) path: Option<String>,
+    pub(crate) paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -686,7 +693,9 @@ pub(crate) struct SortPlan {
     pub(crate) reverse: bool,
     pub(crate) numeric: bool,
     pub(crate) unique: bool,
-    pub(crate) path: Option<String>,
+    pub(crate) paths: Vec<String>,
+    /// See HeadTailPlan::refusal.
+    pub(crate) refusal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -897,9 +906,14 @@ pub(crate) fn interpret_builtin_effects_with_home(
             effects.cat_plan = Some(plan);
         }
         "head" | "tail" => {
-            let plan = parse_head_tail_plan(args)?;
-            if let Some(path) = &plan.path {
-                effects.reads.push(path.clone());
+            let mut plan = text_coreutils::parse_head_tail(name, args)?;
+            // Every real operand is declared as a read BEFORE the
+            // multi-operand refusal, so authorization runs first and a
+            // denied operand outranks the refusal (D-17). The refusal
+            // itself is deferred to execution, which reads no bytes.
+            effects.reads.extend(plan.paths.iter().filter(|p| text_coreutils::real_path(p)).cloned());
+            if plan.paths.len() > 1 {
+                plan.refusal = Some("head/tail with multiple files".to_string());
             }
             effects.head_tail_plan = Some(plan);
         }
@@ -1021,10 +1035,8 @@ pub(crate) fn interpret_builtin_effects_with_home(
             }
         }
         "wc" => {
-            let plan = parse_wc_plan(args)?;
-            if let Some(path) = &plan.path {
-                effects.reads.push(path.clone());
-            }
+            let plan = text_coreutils::parse_wc(args)?;
+            effects.reads.extend(plan.paths.iter().filter(|p| text_coreutils::real_path(p)).cloned());
             effects.wc_plan = Some(plan);
         }
         "diff" => {
@@ -1040,11 +1052,28 @@ pub(crate) fn interpret_builtin_effects_with_home(
             effects.du_plan = Some(plan);
         }
         "sort" => {
-            let plan = parse_sort_plan(args)?;
-            if let Some(path) = &plan.path {
-                effects.reads.push(path.clone());
+            let mut plan = text_coreutils::parse_sort(args)?;
+            // Every real operand is declared as a read BEFORE the
+            // multi-operand refusal, so authorization runs first and a
+            // denied operand outranks the refusal (D-17). The refusal
+            // itself is deferred to execution, which reads no bytes.
+            effects.reads.extend(plan.paths.iter().filter(|p| text_coreutils::real_path(p)).cloned());
+            if plan.paths.len() > 1 {
+                plan.refusal = Some("sort with multiple files".to_string());
             }
             effects.sort_plan = Some(plan);
+        }
+        "uniq" => {
+            let mut plan = text_coreutils::parse_uniq(args)?;
+            // Every real operand is declared as a read BEFORE the
+            // multi-operand refusal, so authorization runs first and a
+            // denied operand outranks the refusal (D-17). The refusal
+            // itself is deferred to execution, which reads no bytes.
+            effects.reads.extend(plan.paths.iter().filter(|p| text_coreutils::real_path(p)).cloned());
+            if plan.paths.len() > 1 {
+                plan.refusal = Some("uniq with output files".to_string());
+            }
+            effects.uniq_plan = Some(plan);
         }
         "grep" => {
             let plan = parse_grep_plan(args)?;
@@ -1172,81 +1201,6 @@ fn parse_cd_target(args: &[String], home: Option<&str>) -> String {
         .cloned()
         .or_else(|| home.map(str::to_string))
         .unwrap_or_else(|| ".".to_string())
-}
-
-fn parse_head_tail_plan(args: &[String]) -> Result<HeadTailPlan, FlintError> {
-    let mut count = 10;
-    let mut bytes_mode = false;
-    let mut first_path = None;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "-n" | "-c" => {
-                bytes_mode = args[index] == "-c";
-                index += 1;
-                count = args
-                    .get(index)
-                    .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "missing count"))?
-                    .parse::<usize>()
-                    .map_err(|_| FlintError::new(ErrorCode::ParseError, "invalid count"))?;
-            }
-            value if value.starts_with('-') => return Err(unsupported_option(value)),
-            value if first_path.is_none() => first_path = Some(value.to_string()),
-            _ => {}
-        }
-        index += 1;
-    }
-    Ok(HeadTailPlan {
-        count,
-        bytes_mode,
-        path: first_path,
-    })
-}
-
-fn parse_wc_plan(args: &[String]) -> Result<WcPlan, FlintError> {
-    let mut line = false;
-    let mut word = false;
-    let mut byte = false;
-    let mut first_path = None;
-    for arg in args {
-        match arg.as_str() {
-            "-l" => line = true,
-            "-w" => word = true,
-            "-c" => byte = true,
-            value if value.starts_with('-') => return Err(unsupported_option(value)),
-            value if first_path.is_none() => first_path = Some(value.to_string()),
-            _ => {}
-        }
-    }
-    Ok(WcPlan {
-        line,
-        word,
-        byte,
-        path: first_path,
-    })
-}
-
-fn parse_sort_plan(args: &[String]) -> Result<SortPlan, FlintError> {
-    let mut reverse = false;
-    let mut numeric = false;
-    let mut unique = false;
-    let mut first_path = None;
-    for arg in args {
-        match arg.as_str() {
-            "-r" => reverse = true,
-            "-n" => numeric = true,
-            "-u" => unique = true,
-            value if value.starts_with('-') => return Err(unsupported_option(value)),
-            value if first_path.is_none() => first_path = Some(value.to_string()),
-            _ => {}
-        }
-    }
-    Ok(SortPlan {
-        reverse,
-        numeric,
-        unique,
-        path: first_path,
-    })
 }
 
 fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
@@ -2191,52 +2145,7 @@ pub(crate) fn run_builtin_with_effects(
             result.stderr = stderr;
             Ok(result)
         }
-        "head" | "tail" => {
-            let plan = effects.head_tail_plan.as_ref().expect("head/tail interpretation");
-            let data = match &plan.path {
-                None => input.to_vec(),
-                Some(path) => {
-                    if let Err(failure) = classify_operand(filesystem, cwd, path) {
-                        return Ok(operand_failure(name, path, failure, cwd));
-                    }
-                    match read_path(filesystem, path, cwd) {
-                        Ok(bytes) => bytes,
-                        Err(error) => {
-                            return Ok(operand_failure(
-                                name,
-                                path,
-                                OperandFailure::Unreadable(error.message),
-                                cwd,
-                            ))
-                        }
-                    }
-                }
-            };
-            let selected = if plan.bytes_mode {
-                if name == "head" {
-                    data[..data.len().min(plan.count)].to_vec()
-                } else {
-                    data[data.len().saturating_sub(plan.count)..].to_vec()
-                }
-            } else {
-                let lines: Vec<&[u8]> = data.split_inclusive(|b| *b == b'\n').collect();
-                if name == "head" {
-                    lines.into_iter().take(plan.count).flatten().copied().collect()
-                } else {
-                    lines
-                        .into_iter()
-                        .rev()
-                        .take(plan.count)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .flatten()
-                        .copied()
-                        .collect()
-                }
-            };
-            Ok(output(selected, 0, cwd))
-        }
+        "head" | "tail" => text_coreutils::head_tail(name, effects.head_tail_plan.as_ref().expect("head/tail interpretation"), filesystem, cwd, input),
         "nl" => {
             let plan = effects.nl_plan.as_ref().expect("nl interpretation");
             if let Some(message) = &plan.refusal {
@@ -2282,47 +2191,7 @@ pub(crate) fn run_builtin_with_effects(
             }
             run_rev(plan, filesystem, cwd, input)
         }
-        "wc" => {
-            let plan = effects.wc_plan.as_ref().expect("wc interpretation");
-            let data = if let Some(path) = &plan.path {
-                if let Err(failure) = classify_operand(filesystem, cwd, path) {
-                    return Ok(operand_failure("wc", path, failure, cwd));
-                }
-                match read_path(filesystem, path, cwd) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        return Ok(operand_failure(
-                            "wc",
-                            path,
-                            OperandFailure::Unreadable(error.message),
-                            cwd,
-                        ))
-                    }
-                }
-            } else {
-                input.to_vec()
-            };
-            let line = plan.line || (!plan.line && !plan.word && !plan.byte);
-            let word = plan.word || (!plan.line && !plan.word && !plan.byte);
-            let byte = plan.byte || (!plan.line && !plan.word && !plan.byte);
-            let mut vals = Vec::new();
-            if line {
-                vals.push(data.iter().filter(|b| **b == b'\n').count().to_string());
-            }
-            if word {
-                vals.push(
-                    String::from_utf8_lossy(&data)
-                        .split_ascii_whitespace()
-                        .count()
-                        .to_string(),
-                );
-            }
-            if byte {
-                vals.push(data.len().to_string());
-            }
-            vals.push(plan.path.clone().unwrap_or_default());
-            Ok(output(format!("{}\n", vals.join(" ")).into_bytes(), 0, cwd))
-        }
+        "wc" => text_coreutils::wc(effects.wc_plan.as_ref().expect("wc interpretation"), filesystem, cwd, input),
         "diff" => {
             let Some(DiffPlan { paths: Some((left_path, right_path)) }) = &effects.diff_plan else {
                 // Embedded: `diff: expected exactly two files` is a shell
@@ -2388,83 +2257,8 @@ pub(crate) fn run_builtin_with_effects(
             }
             Ok(output(out.into_bytes(), 0, cwd))
         }
-        "sort" => {
-            let plan = effects.sort_plan.as_ref().expect("sort interpretation");
-            let data = if let Some(path) = &plan.path {
-                if let Err(failure) = classify_operand(filesystem, cwd, path) {
-                    return Ok(operand_failure("sort", path, failure, cwd));
-                }
-                match read_path(filesystem, path, cwd) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        return Ok(operand_failure(
-                            "sort",
-                            path,
-                            OperandFailure::Unreadable(error.message),
-                            cwd,
-                        ))
-                    }
-                }
-            } else {
-                input.to_vec()
-            };
-            let mut lines: Vec<Vec<u8>> = data
-                .split_inclusive(|b| *b == b'\n')
-                .map(|x| x.to_vec())
-                .collect();
-            lines.sort_by(|a, b| {
-                if plan.numeric {
-                    String::from_utf8_lossy(a)
-                        .trim()
-                        .parse::<i64>()
-                        .unwrap_or(0)
-                        .cmp(
-                            &String::from_utf8_lossy(b)
-                                .trim()
-                                .parse::<i64>()
-                                .unwrap_or(0),
-                        )
-                } else {
-                    a.cmp(b)
-                }
-            });
-            if plan.reverse {
-                lines.reverse();
-            }
-            if plan.unique {
-                lines.dedup();
-            }
-            Ok(output(lines.into_iter().flatten().collect(), 0, cwd))
-        }
-        "uniq" => {
-            let count = args.iter().any(|a| a == "-c");
-            if args.iter().any(|a| a != "-c") {
-                return Err(unsupported_option(
-                    args.iter().find(|a| a.as_str() != "-c").unwrap(),
-                ));
-            }
-            let lines: Vec<Vec<u8>> = input
-                .split_inclusive(|b| *b == b'\n')
-                .map(|x| x.to_vec())
-                .collect();
-            let mut out = Vec::new();
-            let mut i = 0;
-            while i < lines.len() {
-                let mut j = i + 1;
-                while j < lines.len() && lines[j] == lines[i] {
-                    j += 1;
-                }
-                if count {
-                    out.extend(
-                        format!("{:>7} {}", j - i, String::from_utf8_lossy(&lines[i])).into_bytes(),
-                    );
-                } else {
-                    out.extend(&lines[i]);
-                }
-                i = j;
-            }
-            Ok(output(out, 0, cwd))
-        }
+        "sort" => text_coreutils::sort(effects.sort_plan.as_ref().expect("sort interpretation"), filesystem, cwd, input),
+        "uniq" => text_coreutils::uniq(effects.uniq_plan.as_ref().expect("uniq interpretation"), filesystem, cwd, input),
         "grep" => {
             let plan = effects.grep_plan.as_ref().expect("grep interpretation");
             let pattern = match &plan.pattern {
@@ -2965,12 +2759,16 @@ mod tests {
         let ls = interpret_builtin_effects("ls", &["--".into(), "-secret".into()]).unwrap();
         assert_eq!(ls.reads, vec!["-secret"]);
         assert_eq!(ls.ls_plan.unwrap().targets, vec!["-secret"]);
+        // C34: multiple operands are refused, but only after BOTH operands
+        // are declared as reads, so an authorization denial still outranks
+        // the refusal. The refusal is deferred to execution (D-17).
+        let effects = interpret_builtin_effects("head", &["denied.txt".into(), "allowed.txt".into()]).unwrap();
+        assert_eq!(effects.reads, vec!["denied.txt", "allowed.txt"]);
         assert_eq!(
-            interpret_builtin_effects("head", &["denied.txt".into(), "allowed.txt".into()])
-                .unwrap()
-                .reads,
-            vec!["denied.txt"]
+            effects.head_tail_plan.as_ref().and_then(|plan| plan.refusal.as_deref()),
+            Some("head/tail with multiple files")
         );
+        assert_eq!(interpret_builtin_effects("wc", &["denied.txt".into(), "allowed.txt".into()]).unwrap().reads, vec!["denied.txt", "allowed.txt"]);
         assert_eq!(
             interpret_builtin_effects("test", &["-s".into(), "empty-or-not.txt".into()])
                 .unwrap()
