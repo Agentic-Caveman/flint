@@ -96,6 +96,26 @@ cargo run -p flint-cli -- version
 cargo run -p flint-cli -- run "echo hello" --cwd .
 ```
 
+## Optional Bash differential audit
+
+The comparison against a real Bash executable is intentionally ignored during
+ordinary `cargo test --workspace` runs. Run it explicitly when collecting
+release-readiness evidence:
+
+```text
+cargo test -p flint-testkit --test false_success_audit real_corpus_false_success_audit -- --ignored --exact --nocapture
+```
+
+This audit **fails** if Bash cannot be found or cannot execute its verification
+command; it does not silently skip. On Windows, install Git for Windows or set
+`FLINT_GIT_BASH` to the full path to `bash.exe`. On other platforms, `bash` must
+be available on `PATH`, or `FLINT_GIT_BASH` may specify an explicit executable.
+An invalid explicit path is an error, never a reason to select another Bash.
+
+The audit currently *reports* known compatibility mismatches; a successful
+test run confirms the audit executed, not that Flint has zero mismatches. A
+separate release policy must assess its JSON findings before certifying parity.
+
 ## Specification and contributing
 
 [FLINT_STANDALONE.md](./FLINT_STANDALONE.md) is the canonical product contract,

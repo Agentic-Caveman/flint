@@ -43,15 +43,22 @@ fn request(script: &str, cwd: &Path, state: &Path) -> ExecutionRequest {
     }
 }
 
-fn git_bash() -> Option<PathBuf> {
-    if cfg!(windows) {
-        if let Some(path) = std::env::var_os("FLINT_GIT_BASH") {
-            let path = PathBuf::from(path);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
+fn git_bash() -> Result<PathBuf, String> {
+    // An explicitly configured reference is authoritative. Never fall back to
+    // another Bash installation when the requested executable is missing.
+    if let Some(path) = std::env::var_os("FLINT_GIT_BASH") {
+        let path = PathBuf::from(path);
+        return if path.is_file() {
+            Ok(path)
+        } else {
+            Err(format!(
+                "FLINT_GIT_BASH does not point to a file: {}",
+                path.display()
+            ))
+        };
+    }
 
+    if cfg!(windows) {
         let roots = ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"];
         for root in roots.into_iter().filter_map(std::env::var_os).map(PathBuf::from) {
             for relative in [
@@ -60,7 +67,7 @@ fn git_bash() -> Option<PathBuf> {
             ] {
                 let path = root.join(relative);
                 if path.is_file() {
-                    return Some(path);
+                    return Ok(path);
                 }
             }
         }
@@ -76,9 +83,61 @@ fn git_bash() -> Option<PathBuf> {
                     .map(PathBuf::from)
                     .find(|path| path.is_file())
             })
+            .ok_or_else(|| {
+                "Bash reference unavailable: install Git for Windows or set FLINT_GIT_BASH to bash.exe"
+                    .to_string()
+            })
     } else {
-        Some(PathBuf::from("bash"))
+        Ok(PathBuf::from("bash"))
     }
+}
+
+fn check_bash_reference(bash: &Path) -> Result<(), String> {
+    // Check that it executes Bash syntax, not just that the path exists or a
+    // process can be spawned. This must succeed before the audit can pass.
+    let output = Command::new(&bash)
+        .args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            "printf '%s' FLINT_BASH_REFERENCE_READY",
+        ])
+        .output()
+        .map_err(|error| format!("cannot execute Bash reference {}: {error}", bash.display()))?;
+    if !output.status.success() || output.stdout != b"FLINT_BASH_REFERENCE_READY" {
+        return Err(format!(
+            "Bash reference {} failed its execution check (exit status: {})",
+            bash.display(),
+            output.status
+        ));
+    }
+    Ok(())
+}
+
+fn require_bash_reference() -> Result<PathBuf, String> {
+    let bash = git_bash()?;
+    check_bash_reference(&bash)?;
+    Ok(bash)
+}
+
+#[test]
+fn missing_bash_reference_fails_instead_of_skipping() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("bash-does-not-exist");
+    let error = check_bash_reference(&missing).expect_err("unavailable Bash must be an error");
+    assert!(error.contains("cannot execute Bash reference"));
+}
+
+#[test]
+fn existing_file_that_is_not_bash_fails_instead_of_skipping() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake = temp.path().join("not-really-bash.exe");
+    std::fs::write(&fake, b"this is not a Bash executable").unwrap();
+    let error = check_bash_reference(&fake).expect_err("invalid Bash must be an error");
+    assert!(
+        error.contains("cannot execute Bash reference")
+            || error.contains("failed its execution check")
+    );
 }
 
 fn snapshot(root: &Path) -> BTreeMap<String, SnapshotEntry> {
@@ -210,17 +269,8 @@ fn false_success_severity(id: &str) -> &'static str {
 #[tokio::test]
 #[ignore = "manual Bash differential audit; intentionally measures compatibility outcomes"]
 async fn real_corpus_false_success_audit() {
-    let Some(bash) = git_bash() else {
-        eprintln!("SKIP: Bash reference unavailable");
-        return;
-    };
-    if Command::new(&bash).arg("--version").output().is_err() {
-        eprintln!(
-            "SKIP: Bash reference cannot be executed: {}",
-            bash.display()
-        );
-        return;
-    }
+    let bash = require_bash_reference()
+        .unwrap_or_else(|error| panic!("Bash differential audit cannot run: {error}"));
 
     let cases: Vec<Value> =
         serde_json::from_str(include_str!("../../../corpus/fixtures/cases-v1.json")).unwrap();
