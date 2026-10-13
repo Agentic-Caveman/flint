@@ -1932,7 +1932,7 @@ pub(crate) fn run_builtin_with_effects(
             // resolve failures are classified by the OS failure the layer
             // carried across, so a denied directory does not claim to be
             // absent and an unreadable one says why.
-            let resolved = match filesystem.resolve_existing(cwd, &next) {
+            let resolved = match filesystem.resolve_existing(cwd, &next, crate::filesystem::EffectKind::Read) {
                 Ok(resolved) => resolved,
                 Err(error) if error.code == ErrorCode::PolicyDenied => return Err(error),
                 Err(error) => {
@@ -2082,7 +2082,7 @@ pub(crate) fn run_builtin_with_effects(
                         // as Flint's own open error rather than a refusal.
                         Err(error) => {
                             let resolved = filesystem
-                                .resolve_existing(cwd, Path::new(operand))
+                                .resolve_existing(cwd, Path::new(operand), crate::filesystem::EffectKind::Read)
                                 .unwrap_or_else(|_| Path::new(operand).to_path_buf());
                             return Err(text_coreutils::open_failure(
                                 &resolved,
@@ -2184,7 +2184,7 @@ pub(crate) fn run_builtin_with_effects(
                     let report_failure = |failure: OperandFailure| {
                         operand_failure("grep", path, failure, cwd)
                     };
-                    let p = match filesystem.resolve_existing(cwd, Path::new(path)) {
+                    let p = match filesystem.resolve_existing(cwd, Path::new(path), crate::filesystem::EffectKind::Read) {
                         Ok(p) => p,
                         Err(_) => {
                             grep_stderr.extend_from_slice(

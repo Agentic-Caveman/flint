@@ -78,7 +78,7 @@ async fn execute(cli: Cli) -> Result<i32, (i32, String)> {
             state_dir,
         } => {
             let state_root = state_dir.unwrap_or_else(default_state_root);
-            let host = match LocalHost::open(LocalHostOptions {
+            let host = match LocalHost::open_contained(LocalHostOptions {
                 workspace_root: cwd.clone(),
                 state_root: state_root.clone(),
                 noninteractive: true,

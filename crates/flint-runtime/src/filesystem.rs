@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -36,20 +37,49 @@ pub(crate) fn append_host_line(path: &Path, line: &str) -> Result<(), std::io::E
         .and_then(|mut file| writeln!(file, "{line}"))
 }
 
+/// The kind of filesystem effect an authorization covers. The runtime
+/// matches grants to effects exactly — a Read grant never licenses a
+/// Write — mirroring the reference broker's identity-plus-kind contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectKind {
+    Read,
+    Write,
+    Delete,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileSystem {
     root: PathBuf,
     lexical_root: PathBuf,
+    granted: Arc<Mutex<Vec<(EffectKind, PathBuf)>>>,
 }
 
 impl FileSystem {
     pub fn new(root: &Path) -> Result<Self, FlintError> {
         let lexical_root = lexically_normalize(&if root.is_absolute() { root.to_path_buf() } else { std::env::current_dir().map_err(io_error)?.join(root) });
         let root = fs::canonicalize(root).map_err(io_error)?;
-        Ok(Self { root, lexical_root })
+        Ok(Self { root, lexical_root, granted: Arc::new(Mutex::new(Vec::new())) })
     }
 
     pub fn root(&self) -> &Path { &self.root }
+
+    /// Record an effect the policy engine allowed on `identity`.
+    ///
+    /// A recorded grant is the only way an operation outside the workspace
+    /// root can run: the runtime never treats a declared operand as
+    /// authorization, and host policy still decides whether the effect is
+    /// allowed at all. Grants match by exact canonical identity and effect
+    /// kind — no prefix or substring matching.
+    pub fn permit_effect(&self, kind: EffectKind, identity: &Path) {
+        if is_null(identity) { return; }
+        let canonical = canonicalize_for_create(identity)
+            .unwrap_or_else(|_| lexically_normalize(&absolute(&self.root, identity)));
+        if let Ok(mut granted) = self.granted.lock() {
+            if !granted.iter().any(|(existing, path)| *existing == kind && *path == canonical) {
+                granted.push((kind, canonical));
+            }
+        }
+    }
 
     pub fn lexical(&self, cwd: &Path, path: &Path) -> PathBuf {
         if is_null(path) { return PathBuf::from("NUL"); }
@@ -63,18 +93,18 @@ impl FileSystem {
         }
     }
 
-    pub fn resolve_existing(&self, cwd: &Path, path: &Path) -> Result<PathBuf, FlintError> {
+    pub fn resolve_existing(&self, cwd: &Path, path: &Path, kind: EffectKind) -> Result<PathBuf, FlintError> {
         if is_null(path) { return Ok(PathBuf::from("NUL")); }
         let candidate = absolute(cwd, path);
         let canonical = fs::canonicalize(&candidate).map_err(|error| io_error_for_path(&candidate, error))?;
-        self.ensure_within(&canonical)?;
+        self.ensure_effect(kind, &canonical)?;
         Ok(canonical)
     }
 
-    pub fn resolve_entry(&self, cwd: &Path, path: &Path) -> Result<PathBuf, FlintError> {
+    pub fn resolve_entry(&self, cwd: &Path, path: &Path, kind: EffectKind) -> Result<PathBuf, FlintError> {
         if is_null(path) { return Ok(PathBuf::from("NUL")); }
         if !matches!(path.components().next_back(), Some(Component::Normal(_))) {
-            return self.resolve_existing(cwd, path);
+            return self.resolve_existing(cwd, path, kind);
         }
         let candidate = absolute(cwd, path);
         if candidate == self.root {
@@ -82,37 +112,33 @@ impl FileSystem {
         }
         let parent = candidate.parent().ok_or_else(|| denied(&candidate))?;
         let canonical_parent = fs::canonicalize(parent).map_err(|error| io_error_for_path(parent, error))?;
-        self.ensure_within(&canonical_parent)?;
         let name = candidate.file_name().expect("checked above");
         let target = canonical_parent.join(name);
+        self.ensure_effect(kind, &target)?;
         fs::symlink_metadata(&target).map_err(|error| io_error_for_path(&target, error))?;
         Ok(target)
     }
 
-    pub fn resolve_for_create(&self, cwd: &Path, path: &Path) -> Result<PathBuf, FlintError> {
+    pub fn resolve_for_create(&self, cwd: &Path, path: &Path, kind: EffectKind) -> Result<PathBuf, FlintError> {
         if is_null(path) { return Ok(PathBuf::from("NUL")); }
+        // `..` is resolved through the real filesystem, not rejected on sight:
+        // canonicalization walks symlinks, so the containment decision lands on
+        // the true target. The grant model authorizes that exact identity —
+        // in-root targets behave as before, out-of-root targets need a grant.
         let candidate = absolute(cwd, path);
-        if candidate.components().any(|part| matches!(part, Component::ParentDir)) {
-            return Err(denied(&candidate));
-        }
-        if candidate.exists() { return self.resolve_existing(cwd, path); }
-        let mut ancestor = candidate.as_path();
-        while !ancestor.exists() {
-            ancestor = ancestor.parent().ok_or_else(|| denied(&candidate))?;
-        }
-        let canonical_ancestor = fs::canonicalize(ancestor).map_err(io_error)?;
-        self.ensure_within(&canonical_ancestor)?;
-        let suffix = candidate.strip_prefix(ancestor).map_err(|_| denied(&candidate))?;
-        Ok(canonical_ancestor.join(suffix))
+        let target = canonicalize_for_create(&candidate)
+            .map_err(|error| io_error_for_path(&candidate, error))?;
+        self.ensure_effect(kind, &target)?;
+        Ok(target)
     }
 
     pub fn read(&self, cwd: &Path, path: &Path) -> Result<Vec<u8>, FlintError> {
         if is_null(path) { return Ok(Vec::new()); }
-        fs::read(self.resolve_existing(cwd, path)?).map_err(io_error)
+        fs::read(self.resolve_existing(cwd, path, EffectKind::Read)?).map_err(io_error)
     }
 
     pub fn read_dir(&self, cwd: &Path, path: &Path) -> Result<Vec<PathBuf>, FlintError> {
-        let directory = self.resolve_existing(cwd, path)?;
+        let directory = self.resolve_existing(cwd, path, EffectKind::Read)?;
         let mut entries = fs::read_dir(directory).map_err(io_error)?
             .map(|entry| entry.map(|entry| entry.path()).map_err(io_error))
             .collect::<Result<Vec<_>, _>>()?;
@@ -121,15 +147,15 @@ impl FileSystem {
     }
 
     pub fn metadata(&self, cwd: &Path, path: &Path) -> Result<fs::Metadata, FlintError> {
-        fs::metadata(self.resolve_existing(cwd, path)?).map_err(io_error)
+        fs::metadata(self.resolve_existing(cwd, path, EffectKind::Read)?).map_err(io_error)
     }
 
     pub fn entry_metadata(&self, cwd: &Path, path: &Path) -> Result<fs::Metadata, FlintError> {
-        fs::symlink_metadata(self.resolve_entry(cwd, path)?).map_err(io_error)
+        fs::symlink_metadata(self.resolve_entry(cwd, path, EffectKind::Read)?).map_err(io_error)
     }
 
     pub fn create_dir(&self, cwd: &Path, path: &Path, parents: bool) -> Result<PathBuf, FlintError> {
-        let target = self.resolve_for_create(cwd, path)?;
+        let target = self.resolve_for_create(cwd, path, EffectKind::Write)?;
         if parents { fs::create_dir_all(&target) } else { fs::create_dir(&target) }.map_err(io_error)?;
         Ok(target)
     }
@@ -140,7 +166,7 @@ impl FileSystem {
         path: &Path,
         stamp: Option<std::time::SystemTime>,
     ) -> Result<PathBuf, FlintError> {
-        let target = self.resolve_for_create(cwd, path)?;
+        let target = self.resolve_for_create(cwd, path, EffectKind::Write)?;
         let file = OpenOptions::new().create(true).append(true).open(&target).map_err(io_error)?;
         if let Some(stamp) = stamp {
             file.set_times(fs::FileTimes::new().set_modified(stamp).set_accessed(stamp))
@@ -150,7 +176,7 @@ impl FileSystem {
     }
 
     pub fn recursive_delete_targets(&self, cwd: &Path, path: &Path) -> Result<Vec<PathBuf>, FlintError> {
-        let target = match self.resolve_entry(cwd, path) {
+        let target = match self.resolve_entry(cwd, path, EffectKind::Delete) {
             Ok(target) => target,
             Err(error) if error.io_failure == Some(IoFailure::NotFound) => {
                 return Ok(vec![absolute(cwd, path)]);
@@ -185,7 +211,7 @@ impl FileSystem {
 
     pub fn write(&self, cwd: &Path, path: &Path, bytes: &[u8], append: bool) -> Result<PathBuf, FlintError> {
         if is_null(path) { return Ok(PathBuf::from("NUL")); }
-        let target = self.resolve_for_create(cwd, path)?;
+        let target = self.resolve_for_create(cwd, path, EffectKind::Write)?;
         if append {
             OpenOptions::new().create(true).append(true).open(&target).and_then(|mut file| file.write_all(bytes)).map_err(io_error)?;
         } else {
@@ -195,7 +221,7 @@ impl FileSystem {
     }
 
     pub fn remove(&self, cwd: &Path, path: &Path, recursive: bool, force: bool) -> Result<PathBuf, FlintError> {
-        let target = match self.resolve_entry(cwd, path) {
+        let target = match self.resolve_entry(cwd, path, EffectKind::Delete) {
             Ok(target) => target,
             Err(error)
                 if force && error.io_failure == Some(IoFailure::NotFound) =>
@@ -232,16 +258,16 @@ impl FileSystem {
     }
 
     pub fn copy(&self, cwd: &Path, source: &Path, destination: &Path, recursive: bool) -> Result<Vec<PathBuf>, FlintError> {
-        let source = self.resolve_entry(cwd, source)?;
-        let destination = self.resolve_for_create(cwd, destination)?;
+        let source = self.resolve_entry(cwd, source, EffectKind::Read)?;
+        let destination = self.resolve_for_create(cwd, destination, EffectKind::Write)?;
         let mut changed = Vec::new();
         self.copy_resolved(&source, &destination, recursive, &mut changed)?;
         Ok(changed)
     }
 
     pub fn rename(&self, cwd: &Path, source: &Path, destination: &Path) -> Result<Vec<PathBuf>, FlintError> {
-        let source = self.resolve_entry(cwd, source)?;
-        let destination = self.resolve_for_create(cwd, destination)?;
+        let source = self.resolve_entry(cwd, source, EffectKind::Read)?;
+        let destination = self.resolve_for_create(cwd, destination, EffectKind::Write)?;
         match fs::rename(&source, &destination) {
             Ok(()) => Ok(vec![source, destination]),
             Err(_) => {
@@ -256,7 +282,7 @@ impl FileSystem {
     }
 
     pub fn replace_tree(&self, cwd: &Path, destination: &Path, entries: &[(PathBuf, Vec<u8>)]) -> Result<Vec<PathBuf>, FlintError> {
-        let destination = self.resolve_for_create(cwd, destination)?;
+        let destination = self.resolve_for_create(cwd, destination, EffectKind::Write)?;
         let parent = destination.parent().ok_or_else(|| denied(&destination))?;
         let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temporary = parent.join(format!(".flint-extract-{}-{nonce}", std::process::id()));
@@ -475,7 +501,7 @@ impl FileSystem {
             Err(error)
                 if matches!(error.io_failure, Some(IoFailure::NotFound | IoFailure::NotADirectory)) =>
             {
-                self.ensure_missing_path_is_confined(cwd, path)?;
+                self.ensure_missing_path_is_confined(cwd, path, EffectKind::Read)?;
                 Ok(Vec::new())
             }
             Err(error) => Err(error),
@@ -483,12 +509,12 @@ impl FileSystem {
     }
 
     fn glob_candidate_exists(&self, cwd: &Path, path: &str) -> Result<bool, FlintError> {
-        match self.resolve_existing(cwd, Path::new(path)) {
+        match self.resolve_existing(cwd, Path::new(path), EffectKind::Read) {
             Ok(_) => Ok(true),
             Err(error)
                 if matches!(error.io_failure, Some(IoFailure::NotFound | IoFailure::NotADirectory)) =>
             {
-                self.ensure_missing_path_is_confined(cwd, Path::new(path))?;
+                self.ensure_missing_path_is_confined(cwd, Path::new(path), EffectKind::Read)?;
                 Ok(false)
             }
             Err(error) => Err(error),
@@ -499,12 +525,29 @@ impl FileSystem {
         if candidate.starts_with(&self.root) { Ok(()) } else { Err(denied(candidate)) }
     }
 
-    fn ensure_missing_path_is_confined(&self, cwd: &Path, path: &Path) -> Result<(), FlintError> {
+    /// The grant-aware containment check. In-root effects keep their
+    /// standing workspace scope; out-of-root effects run only on an exact
+    /// recorded grant of the same kind. Everything else is an
+    /// undeclared-effect refusal, not a containment policy — containment
+    /// itself lives in the host layer (LocalPolicy and the host
+    /// application), per the C36 ruling.
+    fn ensure_effect(&self, kind: EffectKind, candidate: &Path) -> Result<(), FlintError> {
+        if candidate.starts_with(&self.root) { return Ok(()); }
+        if let Ok(granted) = self.granted.lock() {
+            let covered = granted
+                .iter()
+                .any(|(granted_kind, identity)| *granted_kind == kind && *identity == candidate);
+            if covered { return Ok(()); }
+        }
+        Err(undeclared_effect(kind, candidate))
+    }
+
+    fn ensure_missing_path_is_confined(&self, cwd: &Path, path: &Path, kind: EffectKind) -> Result<(), FlintError> {
         let candidate = absolute(cwd, path);
         let mut ancestor = candidate.as_path();
         loop {
             match fs::canonicalize(ancestor) {
-                Ok(canonical) => return self.ensure_within(&canonical),
+                Ok(canonical) => return self.ensure_effect(kind, &canonical),
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -612,6 +655,20 @@ fn denied(path: &Path) -> FlintError {
     FlintError::new(ErrorCode::PolicyDenied, format!("path escapes workspace: {}", path.display()))
         .construct("path")
         .with_steer(Steer::new("use_workspace_path"))
+}
+
+fn undeclared_effect(kind: EffectKind, path: &Path) -> FlintError {
+    let kind = match kind {
+        EffectKind::Read => "Read",
+        EffectKind::Write => "Write",
+        EffectKind::Delete => "Delete",
+    };
+    FlintError::new(
+        ErrorCode::IoDenied,
+        format!("FlintIo rejected an undeclared {kind} effect on {}", path.display()),
+    )
+    .construct("path")
+    .with_steer(Steer::new("use_workspace_path"))
 }
 
 fn archive_conflict(path: &Path) -> FlintError {

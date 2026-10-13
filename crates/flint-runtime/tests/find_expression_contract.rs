@@ -620,10 +620,10 @@ async fn missing_start_path_is_an_operational_failure_not_a_parse_invention() {
 
 /// The C12-inherited traversal posture find must keep: a junction child that
 /// resolves outside the workspace fails the walk closed, and no outside name
-/// is ever emitted. This is a deliberate divergence from the reference's
-/// "report the entry unfollowed and continue" listing — confinement wins,
-/// and reopening it belongs to the recursive-traversal batch, not to find
-/// expression work.
+/// is ever emitted. Under the C36 model the walk refuses the undeclared
+/// out-of-root read as IoDenied (the reference host's policy grants only
+/// declared operand effects). Reopening traversal through junctions belongs
+/// to the recursive-traversal batch (C54), not to find expression work.
 #[cfg(windows)]
 #[tokio::test]
 async fn an_outside_junction_child_fails_the_find_walk_closed() {
@@ -654,6 +654,8 @@ async fn an_outside_junction_child_fails_the_find_walk_closed() {
         "outside bytes leaked into the listing: {rendered:?}"
     );
     let error = result.runtime_error.as_ref().expect("fail-closed refusal");
-    assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
-    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(error.code, ErrorCode::IoDenied, "{error:?}");
+    // The walk refusal surfaces as a Denied outcome (the builtin maps the
+    // undeclared-effect refusal through its plan-error path).
+    assert_eq!(result.outcome, ExecutionOutcome::Denied);
 }

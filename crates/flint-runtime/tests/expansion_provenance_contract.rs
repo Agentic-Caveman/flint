@@ -147,6 +147,10 @@ async fn c20_escaped_backslashes_stay_literal_across_runtime_globbing() {
         }
     }
 
+    // C36 model: printf declares no file reads, so expanding an out-of-root
+    // pattern is an UNDECLARED Read effect. The reference host's policy allows
+    // the glob effect, and the runtime's filesystem refuses the undeclared
+    // candidate read: Failed/IoDenied, fail-closed, nothing emitted.
     let denied = host
         .runtime()
         .execute(request(
@@ -157,10 +161,11 @@ async fn c20_escaped_backslashes_stay_literal_across_runtime_globbing() {
         ))
         .await
         .unwrap();
-    assert_eq!(denied.outcome, ExecutionOutcome::Denied, "{denied:?}");
+    assert_eq!(denied.outcome, ExecutionOutcome::Failed, "{denied:?}");
     assert_eq!(
         denied.runtime_error.as_ref().map(|error| error.code.clone()),
-        Some(flint_core::ErrorCode::PolicyDenied)
+        Some(flint_core::ErrorCode::IoDenied)
     );
+    assert!(denied.runtime_error.as_ref().unwrap().steer.is_some());
     assert!(denied.stdout.retained.is_empty());
 }

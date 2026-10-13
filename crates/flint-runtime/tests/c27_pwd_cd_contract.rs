@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 async fn run(script: &str) -> flint_runtime::ExecutionResult {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let host = LocalHost::open(LocalHostOptions {
+    let host = LocalHost::open_contained(LocalHostOptions {
         workspace_root: workspace.path().into(),
         state_root: state.path().into(),
         noninteractive: true,

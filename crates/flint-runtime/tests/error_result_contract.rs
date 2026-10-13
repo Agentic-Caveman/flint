@@ -33,7 +33,7 @@ async fn run(
 ) {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let host = LocalHost::open(LocalHostOptions {
+    let host = LocalHost::open_contained(LocalHostOptions {
         workspace_root: workspace.path().to_path_buf(),
         state_root: state.path().to_path_buf(),
         noninteractive: true,
@@ -264,7 +264,7 @@ async fn c09_directory_symlink_missing_child_is_suppressed_by_rm_f() {
     let _ = std::os::unix::fs::symlink(&real_dir, &link_dir);
 
     if link_dir.exists() {
-        let host = LocalHost::open(LocalHostOptions {
+        let host = LocalHost::open_contained(LocalHostOptions {
             workspace_root: ws.path().into(),
             state_root: st.path().into(),
             noninteractive: true,
@@ -292,7 +292,7 @@ async fn c29_rm_continues_after_an_operationally_failed_operand() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("later.txt"), b"keep until rm").unwrap();
-    let host = LocalHost::open(LocalHostOptions {
+    let host = LocalHost::open_contained(LocalHostOptions {
         workspace_root: workspace.path().into(),
         state_root: state.path().into(),
         noninteractive: true,

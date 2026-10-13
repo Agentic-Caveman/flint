@@ -568,7 +568,7 @@ pub(super) fn cut(plan: &CutPlan, fs: &FileSystem, cwd: &Path, input: &[u8]) -> 
             Ok(bytes) => bytes,
             Err(error) => {
                 let resolved = fs
-                    .resolve_existing(cwd, Path::new(operand))
+                    .resolve_existing(cwd, Path::new(operand), crate::filesystem::EffectKind::Read)
                     .unwrap_or_else(|_| Path::new(operand).to_path_buf());
                 return Err(open_failure(&resolved, &error.message));
             }

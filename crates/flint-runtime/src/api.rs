@@ -813,11 +813,12 @@ async fn execute_request(
                                     .filter(|path| !path.as_os_str().is_empty())
                                     .unwrap_or_else(|| std::path::Path::new("."))
                             };
+                            let glob_parent = filesystem.lexical(&pipeline_cwd, parent);
                             let decision = services
                                 .policy
                                 .evaluate(AuthorizationRequest::FileRead {
                                     execution_id: id.clone(),
-                                    path: filesystem.lexical(&pipeline_cwd, parent),
+                                    path: glob_parent.clone(),
                                 })
                                 .await
                                 .map_err(host_error)?;
@@ -830,6 +831,7 @@ async fn execute_request(
                                 if let Some(steer) = steer { error = error.with_steer(steer); }
                                 return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
                             }
+                            filesystem.permit_effect(crate::filesystem::EffectKind::Read, &glob_parent);
                             words.extend(filesystem.glob_with_masks(
                                 &pipeline_cwd,
                                 &field,
@@ -1014,6 +1016,7 @@ async fn execute_request(
                     &expansion_status,
                 )?;
                 for authorization in redirection_authorizations(&id, &redirections) {
+                    let permitted = permitted_effect(&authorization);
                     let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
                     record_evidence(&services, &events, &mut evidence, budget, &operation, EvidenceEvent {
                         execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
@@ -1022,6 +1025,13 @@ async fn execute_request(
                     if let PolicyDecision::Deny { code, reason, steer } = decision {
                         let mut error = FlintError::new(code, reason).construct("redirection"); if let Some(steer) = steer { error = error.with_steer(steer); }
                         return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
+                    }
+                    // The host allowed this redirection target. Record the exact
+                    // effect so a later filesystem check outside the workspace
+                    // boundary honors the granted capability, not a blanket root
+                    // rule. A declared operand alone never grants anything.
+                    if let Some((kind, path)) = permitted {
+                        filesystem.permit_effect(kind, &path);
                     }
                 }
                 let (command_input, routes) = apply_input_redirections(&pipeline_input, &redirections, &filesystem, &pipeline_cwd)?;
@@ -1283,6 +1293,7 @@ async fn execute_request(
                         .into());
                     }
                     for authorization in builtin_authorizations(&id, &name, &effects, &pipeline_cwd, &filesystem)? {
+                        let permitted = permitted_effect(&authorization);
                         let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
                         record_evidence(&services, &events, &mut evidence, budget, &operation, EvidenceEvent {
                             execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
@@ -1292,6 +1303,12 @@ async fn execute_request(
                             let mut error = FlintError::new(code, reason).construct("builtin");
                             if let Some(steer) = steer { error = error.with_steer(steer); }
                             return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
+                        }
+                        // The host allowed this declared effect: record the
+                        // exact granted path so out-of-root operands execute
+                        // and everything else still refuses as undeclared.
+                        if let Some((kind, path)) = permitted {
+                            filesystem.permit_effect(kind, &path);
                         }
                     }
                     let archive_sources = match archive_plan.as_ref() {
@@ -1499,6 +1516,7 @@ async fn execute_request(
                                     .into());
                                 }
                                 for authorization in builtin_authorizations(&id, &plan.command, &invocation_effects, &pipeline_cwd, &filesystem)? {
+                                    let permitted = permitted_effect(&authorization);
                                     let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
                                     record_evidence(&services, &events, &mut evidence, budget, &invocation_operation, EvidenceEvent {
                                         execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
@@ -1508,6 +1526,9 @@ async fn execute_request(
                                         let mut error = FlintError::new(code, reason).construct("builtin");
                                         if let Some(steer) = steer { error = error.with_steer(steer); }
                                         return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
+                                    }
+                                    if let Some((kind, path)) = permitted {
+                                        filesystem.permit_effect(kind, &path);
                                     }
                                 }
                                 if let Some(du_plan) = &invocation_effects.du_plan {
@@ -2801,6 +2822,26 @@ fn prepare_recursive_remove_effects(
     Ok(())
 }
 
+/// The filesystem effect an authorization request carries, if any.
+/// Recorded after a policy Allow so the runtime honors exactly what the
+/// host allowed — a declared operand alone never grants anything.
+fn permitted_effect(
+    request: &AuthorizationRequest,
+) -> Option<(crate::filesystem::EffectKind, std::path::PathBuf)> {
+    match request {
+        AuthorizationRequest::FileRead { path, .. } => {
+            Some((crate::filesystem::EffectKind::Read, path.clone()))
+        }
+        AuthorizationRequest::FileWrite { path, .. } => {
+            Some((crate::filesystem::EffectKind::Write, path.clone()))
+        }
+        AuthorizationRequest::FileDelete { path, .. } => {
+            Some((crate::filesystem::EffectKind::Delete, path.clone()))
+        }
+        _ => None,
+    }
+}
+
 fn builtin_authorizations(
     execution_id: &str,
     name: &str,
@@ -2919,6 +2960,7 @@ async fn authorize_descendant_read(
         }
         return Err(error);
     }
+    filesystem.permit_effect(crate::filesystem::EffectKind::Read, path);
     Ok(())
 }
 
@@ -2952,7 +2994,7 @@ async fn collect_authorized_archive_entries(
         if name.file_name().is_none() {
             return Err(crate::archive::unsafe_entry(raw));
         }
-        let source = filesystem.resolve_existing(cwd, Path::new(raw))?;
+        let source = filesystem.resolve_existing(cwd, Path::new(raw), crate::filesystem::EffectKind::Read)?;
         pending.push((source, name, true));
     }
 

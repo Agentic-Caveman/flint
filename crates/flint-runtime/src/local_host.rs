@@ -21,6 +21,17 @@ pub struct LocalHost {
 
 impl LocalHost {
     pub async fn open(options: LocalHostOptions) -> Result<Self, FlintError> {
+        Self::open_inner(options, false).await
+    }
+
+    /// C36 ruling: containment is host policy. This variant builds the same
+    /// host with a policy that contains file effects to the workspace root,
+    /// for contracts that pin fail-closed denial at the HOST layer.
+    pub async fn open_contained(options: LocalHostOptions) -> Result<Self, FlintError> {
+        Self::open_inner(options, true).await
+    }
+
+    async fn open_inner(options: LocalHostOptions, contained: bool) -> Result<Self, FlintError> {
         let workspace = crate::filesystem::canonicalize_or_create(&options.workspace_root)
             .map_err(|e| FlintError::new(flint_core::ErrorCode::IoDenied, e.to_string()))?;
         let prospective_state = crate::filesystem::canonicalize_for_create(&options.state_root)
@@ -49,6 +60,7 @@ impl LocalHost {
         let events = Arc::new(LocalEventSink);
         let policy = Arc::new(LocalPolicy {
             workspace: workspace.clone(),
+            contained,
         });
         let resolver = Arc::new(LocalCapabilities { capabilities });
         let mutations = Arc::new(LocalMutationSink);
@@ -201,16 +213,28 @@ fn load_capabilities(path: &Path) -> Result<BTreeMap<String, CapabilityGrant>, F
 
 struct LocalPolicy {
     workspace: PathBuf,
+    /// C36 ruling: containment is host policy. `open` builds a permissive
+    /// reference host (declared effects allowed anywhere); `open_contained`
+    /// builds a host that contains file effects to the workspace root.
+    contained: bool,
 }
 #[async_trait]
 impl PolicyEngine for LocalPolicy {
     async fn evaluate(&self, request: AuthorizationRequest) -> Result<PolicyDecision, HostError> {
         let is_network = matches!(&request, AuthorizationRequest::NetworkConnect { .. });
         let allowed = match request {
+            // C36 ruling (2026-10-13): containment is host policy, not a
+            // runtime rule. The runtime authorizes the exact operand path a
+            // command declares and its filesystem enforces exactly those
+            // granted effect boundaries; undeclared effects still refuse as
+            // IoDenied. `open` builds this permissive reference host (CD WS-0
+            // parity); `open_contained` builds a containing host for callers
+            // that require the workspace boundary at the host layer.
             AuthorizationRequest::FileRead { path, .. }
             | AuthorizationRequest::FileWrite { path, .. }
             | AuthorizationRequest::FileDelete { path, .. } => {
-                path == Path::new("NUL")
+                !self.contained
+                    || path == Path::new("NUL")
                     || crate::policy::allows_workspace(&self.workspace, &path)
             }
             AuthorizationRequest::ArchiveExpand {

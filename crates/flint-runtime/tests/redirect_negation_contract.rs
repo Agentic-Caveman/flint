@@ -203,7 +203,8 @@ async fn denied_combined_redirect_is_reported_before_writing() {
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::create_dir_all(&state).unwrap();
     let denied = parent.path().join("denied.txt");
-    let host = LocalHost::open(LocalHostOptions {
+    // The out-of-root denial under test is HOST containment (C36 ruling).
+    let host = LocalHost::open_contained(LocalHostOptions {
         workspace_root: workspace.clone(),
         state_root: state.clone(),
         noninteractive: true,

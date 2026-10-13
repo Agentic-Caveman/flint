@@ -342,14 +342,98 @@ async fn du_does_not_follow_in_workspace_junctions() {
 }
 
 #[tokio::test]
-async fn workspace_escape_fails_closed_with_a_steer() {
+async fn host_containment_policy_fails_closed_with_a_steer() {
+    // C36 ruling (2026-10-13): unconditional project-root containment lives
+    // in the host layer, not the runtime. The reference host grants declared
+    // out-of-root effects (see c36_out_of_root_parity); a HOST that installs
+    // a containing policy must still fail closed with a steer.
+    struct ContainingPolicy {
+        root: std::path::PathBuf,
+    }
+    #[async_trait::async_trait]
+    impl flint_runtime::PolicyEngine for ContainingPolicy {
+        async fn evaluate(
+            &self,
+            request: flint_runtime::AuthorizationRequest,
+        ) -> Result<flint_runtime::PolicyDecision, flint_runtime::HostError> {
+            let contained = match &request {
+                flint_runtime::AuthorizationRequest::FileRead { path, .. }
+                | flint_runtime::AuthorizationRequest::FileWrite { path, .. }
+                | flint_runtime::AuthorizationRequest::FileDelete { path, .. } => {
+                    path.starts_with(&self.root)
+                }
+                _ => true,
+            };
+            Ok(if contained {
+                flint_runtime::PolicyDecision::Allow
+            } else {
+                flint_runtime::PolicyDecision::Deny {
+                    code: ErrorCode::PolicyDenied,
+                    reason: "effect is outside the standalone local policy".into(),
+                    steer: Some(flint_core::Steer::new("use_local_workspace_or_loopback")),
+                }
+            })
+        }
+    }
+    struct NoCapabilities;
+    #[async_trait::async_trait]
+    impl flint_runtime::CapabilityResolver for NoCapabilities {
+        async fn resolve(
+            &self,
+            request: flint_runtime::CapabilityRequest,
+        ) -> Result<flint_runtime::CapabilityResolution, flint_runtime::HostError> {
+            Ok(flint_runtime::CapabilityResolution::KnownUnavailable(
+                request,
+            ))
+        }
+    }
+    struct NoEvidence;
+    #[async_trait::async_trait]
+    impl flint_runtime::EvidenceSink for NoEvidence {
+        async fn append(
+            &self,
+            _event: flint_runtime::evidence::EvidenceEvent,
+        ) -> Result<(), flint_runtime::HostError> {
+            Ok(())
+        }
+    }
+    struct NoEvents;
+    #[async_trait::async_trait]
+    impl flint_runtime::EventSink for NoEvents {
+        async fn emit(
+            &self,
+            _event: flint_runtime::RuntimeEvent,
+        ) -> Result<(), flint_runtime::HostError> {
+            Ok(())
+        }
+    }
+    struct NoMutations;
+    #[async_trait::async_trait]
+    impl flint_runtime::WorkspaceMutationSink for NoMutations {
+        async fn append(
+            &self,
+            _event: flint_runtime::WorkspaceMutationEvent,
+        ) -> Result<(), flint_runtime::HostError> {
+            Ok(())
+        }
+    }
+
     let parent = tempfile::tempdir().unwrap();
     let workspace = parent.path().join("workspace"); let state = parent.path().join("state");
     std::fs::create_dir_all(&workspace).unwrap(); std::fs::create_dir_all(&state).unwrap();
     std::fs::write(parent.path().join("secret.txt"), "secret").unwrap();
-    let host = LocalHost::open(LocalHostOptions { workspace_root: workspace.clone(), state_root: state.clone(), noninteractive: true }).await.unwrap();
+    let runtime = FlintRuntime::builder()
+        .policy_engine(std::sync::Arc::new(ContainingPolicy {
+            root: std::fs::canonicalize(&workspace).unwrap(),
+        }))
+        .capability_resolver(std::sync::Arc::new(NoCapabilities))
+        .evidence_sink(std::sync::Arc::new(NoEvidence))
+        .event_sink(std::sync::Arc::new(NoEvents))
+        .mutation_sink(std::sync::Arc::new(NoMutations))
+        .build()
+        .unwrap();
 
-    let result = host.runtime().execute(request("cat ../secret.txt", &workspace, &state)).await.unwrap();
+    let result = runtime.execute(request("cat ../secret.txt", &workspace, &state)).await.unwrap();
 
     assert_eq!(result.outcome, ExecutionOutcome::Denied);
     let error = result.runtime_error.unwrap();
@@ -751,6 +835,9 @@ async fn c21_glob_walks_masked_parent_components_and_preserves_order_and_spellin
 #[cfg(windows)]
 #[test]
 fn glob_rejects_outside_junction_candidates_and_missing_tails() {
+    // Escaping junction candidates refuse as undeclared Reads (IoDenied): the
+    // runtime enforces granted capability boundaries, while unconditional
+    // project-root containment is host policy, applied at the host layer.
     let parent = tempfile::tempdir().unwrap();
     let workspace = parent.path().join("workspace");
     let outside = parent.path().join("outside");
@@ -793,17 +880,17 @@ fn glob_rejects_outside_junction_candidates_and_missing_tails() {
     let escaped = filesystem
         .glob(&workspace, "E*/Secret.TXT")
         .expect_err("an escaping wildcard-parent candidate must be denied before exposure");
-    assert_eq!(escaped.code, ErrorCode::PolicyDenied, "{escaped:?}");
+    assert_eq!(escaped.code, ErrorCode::IoDenied, "{escaped:?}");
     let error = filesystem
         .glob(&workspace, "Escape/MissingDir/*.RS")
         .unwrap_err();
 
-    assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
+    assert_eq!(error.code, ErrorCode::IoDenied, "{error:?}");
 
     let error = filesystem
         .glob(&workspace, "E*")
         .expect_err("an escaping reparse candidate must be denied before it is rendered");
-    assert_eq!(error.code, ErrorCode::PolicyDenied, "{error:?}");
+    assert_eq!(error.code, ErrorCode::IoDenied, "{error:?}");
 
     let cycle_a = workspace.join("CycleA");
     let cycle_b = workspace.join("CycleB");
