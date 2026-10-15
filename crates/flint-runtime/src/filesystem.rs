@@ -63,6 +63,29 @@ impl FileSystem {
 
     pub fn root(&self) -> &Path { &self.root }
 
+    /// Whether `path` lives inside this broker's workspace root.
+    pub fn contains(&self, path: &Path) -> bool {
+        path.starts_with(&self.root)
+    }
+
+    /// C45: the strict declaration check. Unlike the resolve gates — which
+    /// honor the host's in-root standing scope so traversal mechanics keep
+    /// working — this refuses any effect the interpretation did not declare
+    /// and the policy did not allow, regardless of where the path lives.
+    /// The executed reference pins `readlink -f` and `stat`'s flag-value
+    /// operand as refusals of exactly this shape.
+    pub fn ensure_declared(&self, kind: EffectKind, candidate: &Path) -> Result<(), FlintError> {
+        if let Ok(granted) = self.granted.lock() {
+            if granted
+                .iter()
+                .any(|(granted_kind, identity)| *granted_kind == kind && *identity == candidate)
+            {
+                return Ok(());
+            }
+        }
+        Err(undeclared_effect(kind, candidate))
+    }
+
     /// Record an effect the policy engine allowed on `identity`.
     ///
     /// A recorded grant is the only way an operation outside the workspace
@@ -152,6 +175,13 @@ impl FileSystem {
 
     pub fn entry_metadata(&self, cwd: &Path, path: &Path) -> Result<fs::Metadata, FlintError> {
         fs::symlink_metadata(self.resolve_entry(cwd, path, EffectKind::Read)?).map_err(io_error)
+    }
+
+    /// C45: the symlink-read primitive the inventory previously lacked. The
+    /// operand passes the same declared-entry gate as every other read.
+    pub fn read_link(&self, cwd: &Path, path: &Path) -> Result<PathBuf, FlintError> {
+        let target = self.resolve_entry(cwd, path, EffectKind::Read)?;
+        fs::read_link(&target).map_err(io_error)
     }
 
     pub fn create_dir(&self, cwd: &Path, path: &Path, parents: bool) -> Result<PathBuf, FlintError> {

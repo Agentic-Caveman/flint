@@ -37,6 +37,19 @@ pub async fn run(
 ) -> Result<ProcessOutput, FlintError> {
     // Ownership invariant: `spawn` returns each live HANDLE exactly once to the owning wrappers below.
     let spawned = unsafe { spawn(&spec)? };
+    // C46: the child joins Flint's own registry for ps/kill. The guard
+    // removes the entry on every completion path, so a finished child is
+    // never signalable and a recycled pid is never mistaken for a live one.
+    // Ownership invariant: `spawned.process` is the live HANDLE uniquely owned by `spawned`; GetProcessId only reads it.
+    let pid = unsafe { windows_sys::Win32::System::Threading::GetProcessId(spawned.process as HANDLE) };
+    let _registration = super::registry::Registration::new(
+        pid,
+        spec
+            .executable
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
     let process = spawned.process as usize;
     let job = Job(spawned.job as usize);
     let stdout_handle = spawned.stdout as usize;
@@ -369,6 +382,25 @@ unsafe fn close_many(handles: &[HANDLE]) {
             CloseHandle(handle);
         }
     }
+}
+
+/// C45. Free kilobytes on the volume containing `path`:
+/// `(total, used, available)` in 1K units. Windows reads the volume through
+/// `GetDiskFreeSpaceExW`; the executed reference's df reports these numbers.
+#[cfg(windows)]
+pub(crate) fn disk_space_kib(path: &std::path::Path) -> Result<(u64, u64, u64), std::io::Error> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut total: u64 = 0;
+    let mut free: u64 = 0;
+    let mut available: u64 = 0;
+    // Ownership invariant: `wide` is a null-terminated UTF-16 buffer outliving the call; the three pointers are frame-owned u64 slots.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((total / 1024, (total - free) / 1024, available / 1024))
 }
 
 fn last_error(action: &str) -> FlintError {

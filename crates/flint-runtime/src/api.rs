@@ -863,10 +863,11 @@ async fn execute_request(
                 let external_grant = if !name.is_empty()
                     && !FOUNDATION_BUILTINS.contains(&name.as_str())
                 {
-                    if let Some(error) = capability_name_error(&name) {
+                    if let Some(error) = head_refusal(&name) {
+                        let outcome = head_refusal_outcome(&error);
                         return Ok(failed_result_with_evidence(
                             id,
-                            ExecutionOutcome::Denied,
+                            outcome,
                             error,
                             &request.limits,
                             evidence,
@@ -1666,10 +1667,11 @@ async fn execute_request(
                             // non-assignment word as the child command name; a
                             // word that cannot name a capability refuses
                             // exactly as the top-level dispatch refuses it.
-                            if let Some(error) = capability_name_error(&child_head) {
+                            if let Some(error) = head_refusal(&child_head) {
+                                let outcome = head_refusal_outcome(&error);
                                 return Ok(failed_result_with_evidence(
                                     id,
-                                    ExecutionOutcome::Denied,
+                                    outcome,
                                     error,
                                     &request.limits,
                                     evidence,
@@ -1754,11 +1756,16 @@ async fn execute_request(
                         }
                     } else if name == "timeout" {
                         let plan = effects.timeout_plan.as_ref().expect("timeout interpretation").clone();
-                        if plan.child_head.is_empty() {
-                            // Unobserved shape pending C47's own matrix; mirrors
-                            // sleep's missing-operand family as a shell result.
+                        if plan.seconds_raw.is_empty() {
+                            // C47 matrix shapes: no operands at all is a
+                            // missing DURATION; a duration with no command is
+                            // a missing COMMAND. Both are shell results.
                             let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 1, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
-                            result.stderr = b"timeout: missing operand\n".to_vec();
+                            result.stderr = b"timeout: missing duration operand\n".to_vec();
+                            result
+                        } else if plan.child_head.is_empty() {
+                            let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 1, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
+                            result.stderr = b"timeout: missing command operand\n".to_vec();
                             result
                         } else {
                             let seconds = match plan.seconds_raw.parse::<f64>() {
@@ -1769,15 +1776,17 @@ async fn execute_request(
                                         ExecutionOutcome::Failed,
                                         FlintError::new(
                                             ErrorCode::ExecutionFailed,
-                                            format!("timeout: invalid time interval: {}", plan.seconds_raw),
+                                            format!("timeout: invalid duration: {}", plan.seconds_raw),
                                         ),
                                         &request.limits,
                                         evidence,
                                     ).into());
                                 }
                             };
+                            // C47 clamp: every layer clamps its own duration
+                            // into [0.05s, 600s] before binding its deadline.
                             let mut effective = std::time::Instant::now()
-                                + std::time::Duration::from_secs_f64(seconds.max(0.0));
+                                + std::time::Duration::from_secs_f64(seconds.clamp(0.05, 600.0));
                             // Nested timeouts narrow: the effective deadline is
                             // the earliest of every layer, which is why the
                             // observed `timeout 5 timeout 1 sleep 30` fires at
@@ -1794,11 +1803,11 @@ async fn execute_request(
                                 let inner_seconds = inner.seconds_raw.parse::<f64>().map_err(|_| {
                                     FlintError::new(
                                         ErrorCode::ExecutionFailed,
-                                        format!("timeout: invalid time interval: {}", inner.seconds_raw),
+                                        format!("timeout: invalid duration: {}", inner.seconds_raw),
                                     )
                                 })?;
                                 let inner_deadline = std::time::Instant::now()
-                                    + std::time::Duration::from_secs_f64(inner_seconds.max(0.0));
+                                    + std::time::Duration::from_secs_f64(inner_seconds.clamp(0.05, 600.0));
                                 if inner_deadline < effective {
                                     effective = inner_deadline;
                                 }
@@ -1807,7 +1816,7 @@ async fn execute_request(
                             }
                             if head.is_empty() {
                                 let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 1, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
-                                result.stderr = b"timeout: missing operand\n".to_vec();
+                                result.stderr = b"timeout: missing command operand\n".to_vec();
                                 result
                             } else if head == "sleep" {
                                 // The one long-running builtin: sleeps in slices
@@ -2500,21 +2509,29 @@ fn capability_resolution_name(resolution: &CapabilityResolution) -> &'static str
 /// case-sensitive in the shells they come from.
 /// C30. The command-head shape the executed reference enforces when a head
 /// reaches capability resolution: length 1..=64, the first byte must be an
-/// ASCII alphanumeric, and the rest may also be `.`, `_`, `+`, `-`. A head
-/// outside that shape is denied (`CapabilityDenied`) rather than reported
-/// unknown — `]` and `(exit` from the executed C30 matrix and the `env -u`
-/// child word all refuse exactly here.
-///
-/// Two deliberate narrowings relative to CD's projection-time validator,
-/// each pinned by executed evidence: uppercase letters and `.exe`-style
-/// suffixes are accepted here because CD's own executed C15/T01 baseline
-/// classifies `NewTool.exe` and `FROBNICATE-3000.EXE` as UNKNOWN, not
-/// denied; and the reserved-DOS-stem and trailing-dot/space rules are not
-/// applied at dispatch because no executed case covers them there. The
-/// projection-time validator remains CD's own concern.
+/// CD canonicalizes the command name before classification: lowercased,
+/// with a trailing `.exe`/`.cmd` extension stripped. The executed capshape
+/// probe pinned `FOO` -> `foo` and `foo.exe` -> `foo`, both UNKNOWN with
+/// the canonical form in the diagnostic.
+fn canonical_command_name(command: &str) -> String {
+    let lower = command.to_ascii_lowercase();
+    let stripped = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .unwrap_or(&lower);
+    stripped.to_string()
+}
+
+/// The head-shape check. A head outside the canonical shape is denied
+/// (`CapabilityDenied`) rather than reported unknown — `]` and `(exit`
+/// from the executed C30 matrix and the `env -u` child word all refuse
+/// exactly here. Validation runs on the CANONICAL name, so uppercase
+/// letters and executable suffixes never deny: the executed capshape probe
+/// confirmed `FOO` and `foo.exe` both classify UNKNOWN on current CD.
 fn capability_name_error(command: &str) -> Option<FlintError> {
-    let valid_len = (1..=64).contains(&command.len());
-    let valid_chars = command.bytes().enumerate().all(|(index, byte)| {
+    let canonical = canonical_command_name(command);
+    let valid_len = (1..=64).contains(&canonical.len());
+    let valid_chars = canonical.bytes().enumerate().all(|(index, byte)| {
         if index == 0 {
             byte.is_ascii_alphanumeric()
         } else {
@@ -2528,6 +2545,37 @@ fn capability_name_error(command: &str) -> Option<FlintError> {
         ));
     }
     None
+}
+
+/// The head-classification order the executed capshape probe pinned: a
+/// shell-conditional head refuses as UnsupportedConstruct BEFORE the
+/// capability-name shape check (`[[ x ]]` -> "Flint does not support shell
+/// conditional expressions"), which denies only names still invalid after
+/// canonicalization, and only then does an unknown-shaped name reach the
+/// CapabilityUnknown fallback.
+fn head_refusal(command: &str) -> Option<FlintError> {
+    if command == "[[" {
+        return Some(
+            FlintError::new(ErrorCode::UnsupportedConstruct, "Flint does not support shell conditional expressions")
+                .construct("command")
+                .with_steer(
+                    Steer::new("unsupported_construct")
+                        .detail("supportedAlternative", "rewrite using Flint's supported shell subset"),
+                ),
+        );
+    }
+    capability_name_error(command)
+}
+
+/// The outcome a head-classification refusal carries: name-shape denials are
+/// Denied; the shell-conditional refusal is a Failed structural refusal, the
+/// same outcome every other unsupported shell command carries.
+fn head_refusal_outcome(error: &FlintError) -> ExecutionOutcome {
+    if error.code == ErrorCode::UnsupportedConstruct {
+        ExecutionOutcome::Failed
+    } else {
+        ExecutionOutcome::Denied
+    }
 }
 
 fn unsupported_command_error(command: &str) -> Option<FlintError> {
@@ -2828,9 +2876,12 @@ fn compatibility_steer_error(
 }
 
 fn unknown_capability_error(command: &str) -> FlintError {
+    // The executed capshape probe pinned the diagnostic verbatim:
+    // `unknown or unsupported command: foo` for both `FOO` and `foo.exe`.
+    let canonical = canonical_command_name(command);
     FlintError::new(
         ErrorCode::CapabilityUnknown,
-        format!("{command} is not a known Flint capability"),
+        format!("unknown or unsupported command: {canonical}"),
     )
     .construct("command")
     .with_steer(Steer::new("unknown_command").detail("command", command))
@@ -3964,7 +4015,7 @@ async fn run_xargs_capability(
     budget: &ExecutionBudget,
     operation: &OperationIdentity,
 ) -> Result<BuiltinOutput, FlintError> {
-    if let Some(error) = capability_name_error(command) {
+    if let Some(error) = head_refusal(command) {
         return Err(error);
     }
     if let Some(error) = unsupported_command_error(command) {

@@ -325,21 +325,17 @@ async fn unknown_commands_keep_diagnostics_across_dispatch_routes() {
         );
     }
 
-    // C30: a punctuation head ([[) cannot name a capability, so it denies at
-    // the name check -- the same mechanism the executed reference observed
-    // for the bare ] head, rather than the shell-construct refusal above.
+    // The executed capshape probe pinned [[ as a THIRD refusal family,
+    // earlier than both the name-shape denial and the unknown fallback:
+    // a shell-conditional head refuses as UnsupportedConstruct.
     {
         let result = runtime
             .execute(request("[[ -f file ]]", workspace.path(), state.path()))
             .await
             .unwrap();
-        assert_eq!(result.outcome, ExecutionOutcome::Denied);
         let error = result.runtime_error.unwrap();
-        assert_eq!(error.code, ErrorCode::CapabilityDenied);
-        assert_eq!(
-            error.message,
-            "invalid capability name for Flint projection: \"[[\""
-        );
+        assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
+        assert_eq!(error.message, "Flint does not support shell conditional expressions");
     }
 
     assert!(policy_requests.lock().unwrap().is_empty());
@@ -448,6 +444,7 @@ async fn unsupported_shell_commands_never_reach_capability_resolution() {
         ("command -v cargo", "unsupported_construct", None),
         ("echo ok && read value", "unsupported_construct", None),
         ("printf x | read value", "unsupported_construct", None),
+        ("[[ -f file ]]", "unsupported_construct", None),
         ("eval 'echo ok'", "unsupported_construct", None),
         ("set -e", "unsupported_construct", None),
         ("source file", "unsupported_construct", None),

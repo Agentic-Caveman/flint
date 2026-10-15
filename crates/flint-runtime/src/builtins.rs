@@ -66,6 +66,14 @@ pub const FOUNDATION_BUILTINS: &[&str] = &[
     "dirname",
     "exit",
     "[",
+    // C45 filesystem metadata and disk-space queries.
+    "df",
+    "realpath",
+    "readlink",
+    "stat",
+    // C46 process inspection and scoped signaling.
+    "ps",
+    "kill",
 ];
 
 #[derive(Debug, Clone)]
@@ -1257,6 +1265,29 @@ pub(crate) fn interpret_builtin_effects_with_home(
             effects.reads = plan.starts.clone();
             effects.find_plan = Some(plan);
         }
+        // C45. A disk-space query declares no file effects; the operand only
+        // names the volume to query. realpath declares every operand. The
+        // -f form of readlink declares NOTHING — the executed reference
+        // refuses its access as an undeclared Read effect. stat declares
+        // only its final operand, which is why the flag-value form leaves
+        // the format operand undeclared.
+        "df" => {}
+        "realpath" => {
+            effects.reads.extend(args.iter().cloned());
+        }
+        "readlink" => {
+            if args.first().map(String::as_str) != Some("-f") {
+                effects.reads.extend(args.iter().cloned());
+            }
+        }
+        "stat" => {
+            if let Some(last) = args.last() {
+                effects.reads.push(last.clone());
+            }
+        }
+        // C46: ps observes and kill signals only Flint's own registry — no
+        // filesystem effects for either.
+        "ps" | "kill" => {}
         "test" | "[" => {
             let plan = parse_test_plan(args)?;
             if let TestPlan::File { path, .. } = &plan {
@@ -1370,6 +1401,20 @@ fn parse_seq_plan(args: &[String]) -> Result<SeqPlan, FlintError> {
 /// C43/C47. `timeout DURATION COMMAND...`: the duration stays raw (parsed at
 /// dispatch so an invalid duration refuses where the reference refuses) and
 /// the child is recorded for the runtime dispatcher.
+/// C45. The executed reference's stat rendering: two-space indents, the
+/// byte size and kind on one tab-separated line, the mtime as RFC 3339 in
+/// UTC, and the read-only attribute as the Access line.
+fn render_stat(name: &str, metadata: &std::fs::Metadata) -> String {
+    let kind = if metadata.is_dir() { "directory" } else { "regular file" };
+    let modified = metadata
+        .modified()
+        .ok()
+        .map(|m| chrono::DateTime::<chrono::Utc>::from(m).to_rfc3339())
+        .unwrap_or_else(|| "unknown".to_string());
+    let access = if metadata.permissions().readonly() { "read-only" } else { "read-write" };
+    format!("  File: {name}\n  Size: {}\t{kind}\nModify: {modified}\nAccess: {access}\n", metadata.len())
+}
+
 pub(crate) fn parse_timeout_plan(args: &[String]) -> Result<TimeoutPlan, FlintError> {
     let Some(seconds_raw) = args.first().cloned() else {
         return Ok(TimeoutPlan {
@@ -2904,6 +2949,167 @@ pub(crate) fn run_builtin_with_effects(
                 .to_string();
             Ok(output(format!("{text}\n").into_bytes(), 0, cwd))
         }
+        "df" => {
+            // C45. Windows queries the volume under the operand (default:
+            // the workspace root); POSIX refuses — the executed reference's
+            // platform split. The query declares no file effects, so an
+            // operand outside the workspace fails closed here rather than
+            // reaching the operating system.
+            // The executed reference displays the mount as the cwd joined
+            // with the operand (or "." when none was given), keeping the
+            // dot component: the observed mount is <tmp>\. for both the
+            // default and the `.` operand. Containment is checked on the
+            // lexically normalized form so a `..` operand fails closed.
+            let operand = args.first().cloned().unwrap_or_else(|| ".".to_string());
+            let joined = cwd.join(&operand);
+            if !filesystem.contains(&filesystem.lexical(cwd, Path::new(&operand))) {
+                return Err(FlintError::new(
+                    ErrorCode::ExecutionFailed,
+                    format!("df: could not query disk space for {}", joined.display()),
+                ));
+            }
+            let target = joined;
+            let mount = target.display().to_string();
+            match crate::process::disk_space_kib(&target) {
+                Ok((total_kib, used_kib, avail_kib)) => {
+                    let pct = if total_kib > 0 { used_kib * 100 / total_kib } else { 0 };
+                    let stdout = format!(
+                        "Filesystem     1K-blocks       Used  Available Use% Mounted on\n{:<14} {:>9} {:>10} {:>10} {:>3}% {}\n",
+                        "volume", total_kib, used_kib, avail_kib, pct, mount
+                    );
+                    Ok(output(stdout.into_bytes(), 0, cwd))
+                }
+                Err(_) => Err(FlintError::new(
+                    ErrorCode::ExecutionFailed,
+                    format!("df: could not query disk space for {}", target.display()),
+                )),
+            }
+        }
+        "realpath" => {
+            // C45. Each operand canonicalizes to its absolute identity and
+            // the verbatim prefix is stripped for display. No operand
+            // completes silently with status 0 (the executed reference's
+            // shape). A missing operand is the operational open failure.
+            let mut stdout = Vec::new();
+            for operand in args {
+                let canonical =
+                    match filesystem.resolve_existing(cwd, Path::new(operand), crate::filesystem::EffectKind::Read)
+                    {
+                        Ok(canonical) => canonical,
+                        // CD's open-failure form embeds the absolute path and
+                        // the host's own wording (FLINT-CD-003); the io
+                        // failure kind rides along.
+                        Err(error) => {
+                            let lexical = filesystem.lexical(cwd, Path::new(operand));
+                            let mut refusal =
+                                text_coreutils::open_failure(&lexical, &error.message);
+                            refusal.io_failure = error.io_failure.clone();
+                            return Err(refusal);
+                        }
+                    };
+                stdout.extend_from_slice(
+                    format!("{}\n", crate::process::host_execution_form(&canonical).display()).as_bytes(),
+                );
+            }
+            Ok(output(stdout, 0, cwd))
+        }
+        "readlink" => {
+            // C45. No operand is a status-1 shell result with the reference
+            // diagnostic. The -f form declares nothing in interpretation, so
+            // its access refuses as an undeclared Read effect (the strict
+            // declaration check — the workspace standing scope does not
+            // apply to this builtin's own boundary). A regular file is
+            // status 1 with no diagnostic; a link prints its target.
+            let Some(first) = args.first() else {
+                return Ok(output_with_stderr(b"readlink: missing operand\n".to_vec(), 1, cwd));
+            };
+            let (flag_form, target) = if first == "-f" {
+                match args.get(1) {
+                    Some(next) => (true, next.clone()),
+                    None => return Ok(output_with_stderr(b"readlink: missing operand\n".to_vec(), 1, cwd)),
+                }
+            } else {
+                (false, first.clone())
+            };
+            let lexical = filesystem.lexical(cwd, Path::new(&target));
+            if flag_form {
+                filesystem.ensure_declared(crate::filesystem::EffectKind::Read, &lexical)?;
+                let canonical = filesystem.resolve_existing(
+                    cwd,
+                    Path::new(&target),
+                    crate::filesystem::EffectKind::Read,
+                )?;
+                return Ok(output(
+                    format!("{}\n", crate::process::host_execution_form(&canonical).display()).into_bytes(),
+                    0,
+                    cwd,
+                ));
+            }
+            let metadata = filesystem.entry_metadata(cwd, Path::new(&target))?;
+            if metadata.file_type().is_symlink() {
+                let link = filesystem.read_link(cwd, Path::new(&target))?;
+                Ok(output(format!("{}\n", link.display()).into_bytes(), 0, cwd))
+            } else {
+                Ok(output(Vec::new(), 1, cwd))
+            }
+        }
+        "stat" => {
+            // C45. The executed reference declares only its final operand;
+            // execution walks the remaining operands, skipping the -c flag
+            // word, and refuses an undeclared one — the flag-value form
+            // pins exactly that refusal. No operand completes silently.
+            let operands: Vec<&String> = args.iter().filter(|a| a.as_str() != "-c").collect();
+            if operands.is_empty() {
+                return Ok(output(Vec::new(), 0, cwd));
+            }
+            let mut stdout = Vec::new();
+            for operand in operands {
+                let lexical = filesystem.lexical(cwd, Path::new(operand));
+                filesystem.ensure_declared(crate::filesystem::EffectKind::Read, &lexical)?;
+                let metadata = filesystem.metadata(cwd, Path::new(operand))?;
+                stdout.extend_from_slice(render_stat(operand, &metadata).as_bytes());
+            }
+            Ok(output(stdout, 0, cwd))
+        }
+        "ps" => {
+            // C46. ps lists the processes Flint itself started: the header
+            // plus one row per registered child. Arguments are ignored (the
+            // executed reference answers `ps zzz` with the same header).
+            let mut stdout = String::from("  PID ELAPSED CMD\n");
+            for (pid, command, elapsed) in crate::process::registry::snapshot() {
+                stdout.push_str(&format!("{:>5} {:>7} {}\n", pid, elapsed, command));
+            }
+            Ok(output(stdout.into_bytes(), 0, cwd))
+        }
+        "kill" => {
+            // C46. kill is scoped to the processes Flint itself started: a
+            // missing or non-numeric operand is a status-1 diagnostic, a pid
+            // outside Flint's own registry is refused with the reference
+            // wording and the foreign process is left untouched, and a
+            // registered child is terminated (status 0).
+            let Some(raw) = args.first() else {
+                return Ok(output_with_stderr(b"kill: missing pid operand\n".to_vec(), 1, cwd));
+            };
+            let Ok(pid) = raw.parse::<u32>() else {
+                return Ok(output_with_stderr(
+                    format!("kill: invalid pid: {raw}\n").into_bytes(),
+                    1,
+                    cwd,
+                ));
+            };
+            if crate::process::registry::terminate_registered(pid) {
+                Ok(output(Vec::new(), 0, cwd))
+            } else {
+                Ok(output_with_stderr(
+                    format!(
+                        "kill: pid {pid} is not a running Flint child; kill is scoped to processes Flint started\n"
+                    )
+                    .into_bytes(),
+                    1,
+                    cwd,
+                ))
+            }
+        }
         "which" => {
             // Observed reference semantics: flag words are dropped, builtin
             // operands produce a stderr note, and the status is 0 when any
@@ -3077,14 +3283,18 @@ pub(crate) fn run_sleep(
     let seconds = seconds.clamp(0.0, 300.0);
     let start = std::time::Instant::now();
     loop {
-        let elapsed = start.elapsed().as_secs_f64();
-        if elapsed >= seconds {
-            break;
-        }
+        // The deadline wins the boundary tie: the executed reference
+        // reports 124 for `timeout 5 sleep 5`, where the sleep would end
+        // exactly at the deadline, so the deadline is checked BEFORE the
+        // sleep's own completion.
         if let Some(deadline) = deadline {
             if std::time::Instant::now() >= deadline {
                 return Ok(output(Vec::new(), 124, cwd));
             }
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        if elapsed >= seconds {
+            break;
         }
         let remaining = seconds - elapsed;
         let slice = remaining.min(0.05);

@@ -1,3 +1,10 @@
+pub mod registry;
+
+#[cfg(windows)]
+pub(crate) use windows::disk_space_kib;
+#[cfg(not(windows))]
+pub(crate) use unix::disk_space_kib;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

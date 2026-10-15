@@ -23,6 +23,7 @@ tokio-util.workspace = true
 url.workspace = true
 zip.workspace = true
 flint-core = { path = "../flint-core" }
+windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
