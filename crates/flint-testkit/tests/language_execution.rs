@@ -57,7 +57,10 @@ async fn builtin_options_and_pipeline_semantics_are_executable() {
     assert_eq!(run(&host, "cat a.txt | sort -n -r -u", workspace.path(), state.path()).await, b"3\n2\n1\n");
     assert_eq!(run(&host, "cat a.txt | uniq -c", workspace.path(), state.path()).await, b"      1 3\n      2 1\n      1 2\n");
     assert_eq!(run(&host, "cat words.txt | grep -n -i -F Flint", workspace.path(), state.path()).await, b"1:Flint runtime\n2:flint agent\n");
-    assert_eq!(run(&host, "grep -r -E 'Flint|agent' dir", workspace.path(), state.path()).await, b"Flint nested\n");
+        // C54: CD's observed recursive set (T01/T02, batch-2 receipt) shows
+    // per-file `operand/relative` prefixes in sorted walk order, replacing
+    // the flattened prefix-less stream this case used to pin.
+    assert_eq!(run(&host, "grep -r -E 'Flint|agent' dir", workspace.path(), state.path()).await, b"dir/nested.txt:Flint nested\n");
     assert_eq!(run(&host, "grep -v runtime words.txt", workspace.path(), state.path()).await, b"flint agent\n");
     assert_eq!(run(&host, "printf 'b\\0a\\0' | xargs -0 -n 1 echo", workspace.path(), state.path()).await, b"b\na\n");
     assert_eq!(run(&host, "find . -name '*.txt' -type f -maxdepth 1", workspace.path(), state.path()).await, b"./a.txt\n./words.txt\n");

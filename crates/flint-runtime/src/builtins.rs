@@ -705,12 +705,22 @@ pub(crate) struct SortPlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// C54. `count` is `-c`, `text_mode` is `-a`, `after`/`before` carry the
+/// `-A`/`-B` context lengths (`-C` sets both), and `include`/`exclude_dir`
+/// carry the recursive-walk filters. Binary detection is CD's whole-file NUL
+/// rule: any NUL byte anywhere in a source makes it binary unless `-a`.
 pub(crate) struct GrepPlan {
     pub(crate) number: bool,
     pub(crate) insensitive: bool,
     pub(crate) invert: bool,
     pub(crate) fixed: bool,
     pub(crate) recursive: bool,
+    pub(crate) count: bool,
+    pub(crate) text_mode: bool,
+    pub(crate) after: usize,
+    pub(crate) before: usize,
+    pub(crate) include: Vec<String>,
+    pub(crate) exclude_dir: Vec<String>,
     pub(crate) pattern: Option<String>,
     pub(crate) paths: Vec<String>,
 }
@@ -1241,39 +1251,95 @@ fn parse_cd_target(args: &[String], home: Option<&str>) -> String {
 }
 
 fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
-    let mut number = false;
-    let mut insensitive = false;
-    let mut invert = false;
-    let mut fixed = false;
-    let mut recursive = false;
+    // C54: combined short flags (`-rn`, `-rc`) are observed CD run forms;
+    // `A`/`B`/`C` take a context length attached (`-A1`) or as the next
+    // argument (`-A 1`). `--include=`/`--exclude-dir=` carry the recursive
+    // filters. Unknown options still refuse, and `--` stays refused.
+    let mut plan = GrepPlan {
+        number: false,
+        insensitive: false,
+        invert: false,
+        fixed: false,
+        recursive: false,
+        count: false,
+        text_mode: false,
+        after: 0,
+        before: 0,
+        include: Vec::new(),
+        exclude_dir: Vec::new(),
+        pattern: None,
+        paths: Vec::new(),
+    };
     let mut saw_pattern = false;
-    let mut pattern = None;
-    let mut paths = Vec::new();
-    for arg in args {
-        match arg.as_str() {
-            "-n" => number = true,
-            "-i" => insensitive = true,
-            "-v" => invert = true,
-            "-E" => {}
-            "-F" => fixed = true,
-            "-r" => recursive = true,
-            value if value.starts_with('-') => return Err(unsupported_option(value)),
-            value if !saw_pattern => {
-                saw_pattern = true;
-                pattern = Some(value.to_string());
+    let mut index = 0usize;
+    while index < args.len() {
+        let value = args[index].as_str();
+        if let Some(rest) = value.strip_prefix("--include=") {
+            plan.include.push(rest.to_string());
+        } else if let Some(rest) = value.strip_prefix("--exclude-dir=") {
+            plan.exclude_dir.push(rest.to_string());
+        } else if value.starts_with("--") {
+            return Err(unsupported_option(value));
+        } else if value.starts_with('-') && value.len() > 1 {
+            let chars: Vec<char> = value.chars().skip(1).collect();
+            let mut cursor = 0usize;
+            while cursor < chars.len() {
+                match chars[cursor] {
+                    'n' => plan.number = true,
+                    'i' => plan.insensitive = true,
+                    'v' => plan.invert = true,
+                    'E' => {}
+                    'F' => plan.fixed = true,
+                    'r' => plan.recursive = true,
+                    'c' => plan.count = true,
+                    'a' => plan.text_mode = true,
+                    'A' | 'B' | 'C' => {
+                        let rest: String = chars[cursor + 1..].iter().collect();
+                        let (count, ate_next) = if !rest.is_empty() {
+                            if !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+                                return Err(unsupported_option(value));
+                            }
+                            (
+                                rest.parse::<usize>()
+                                    .map_err(|_| unsupported_option(value))?,
+                                false,
+                            )
+                        } else {
+                            match args.get(index + 1) {
+                                Some(next) => (
+                                    next.parse::<usize>()
+                                        .map_err(|_| unsupported_option(value))?,
+                                    true,
+                                ),
+                                None => return Err(unsupported_option(value)),
+                            }
+                        };
+                        match chars[cursor] {
+                            'A' => plan.after = count,
+                            'B' => plan.before = count,
+                            _ => {
+                                plan.after = count;
+                                plan.before = count;
+                            }
+                        }
+                        if ate_next {
+                            index += 1;
+                        }
+                        break;
+                    }
+                    _ => return Err(unsupported_option(value)),
+                }
+                cursor += 1;
             }
-            value => paths.push(value.to_string()),
+        } else if !saw_pattern {
+            saw_pattern = true;
+            plan.pattern = Some(value.to_string());
+        } else {
+            plan.paths.push(value.to_string());
         }
+        index += 1;
     }
-    Ok(GrepPlan {
-        number,
-        insensitive,
-        invert,
-        fixed,
-        recursive,
-        pattern,
-        paths,
-    })
+    Ok(plan)
 }
 
 /// Everything else is an ordinary file operand.
@@ -2170,15 +2236,58 @@ pub(crate) fn run_builtin_with_effects(
                         .map_err(|e| FlintError::new(ErrorCode::ParseError, e.to_string()))?,
                 )
             };
+            let line_matches = |line: &[u8]| -> bool {
+                let text = String::from_utf8_lossy(line);
+                let matched = if let Some(re) = &regex {
+                    re.is_match(&text)
+                } else {
+                    let needle = if plan.insensitive {
+                        pattern.to_ascii_lowercase()
+                    } else {
+                        pattern.clone()
+                    };
+                    let hay = if plan.insensitive {
+                        text.to_ascii_lowercase()
+                    } else {
+                        text.to_string()
+                    };
+                    hay.contains(&needle)
+                };
+                matched != plan.invert
+            };
             // Embedded (FLINT-GREP-002): grep's status is three-valued —
             // 0 selected, 1 nothing selected, 2 could not search. Keep every
             // successfully opened operand in order, while collecting ordinary
             // operand failures so later files still run.
-            let mut sources: Vec<(Option<String>, Vec<u8>)> = Vec::new();
+            //
+            // C54 (CD-observed, batches 1-2): a recursive operand expands to
+            // one source PER FILE, each displayed as `operand/relative` with
+            // forward slashes, in the sorted walk order `search::find`
+            // already produces (T01/T02/T04). `--include` filters files by
+            // basename glob (T05) and `--exclude-dir` prunes any walk entry
+            // with a matching path component (T06). Binary detection is the
+            // whole-file NUL rule: any NUL byte anywhere in a source
+            // classifies it as binary (P07: a match after the NUL still
+            // reports), `-a` forces the text path (P03/P06/P09/P12), and
+            // `-c` counts matching lines per source even for binary sources
+            // (P02/P05/P08/P11/T04). A binary source with a match reports
+            // `Binary file <name> matches` where <name> is the operand as
+            // given (P01) or `(standard input)` for stdin (T09); a
+            // non-matching binary is silent (T03).
+            struct GrepSource {
+                display: Option<String>,
+                binary_name: String,
+                bytes: Vec<u8>,
+            }
+            let mut sources: Vec<GrepSource> = Vec::new();
             let mut grep_stderr: Vec<u8> = Vec::new();
             let mut searchable_targets = 0usize;
             if plan.paths.is_empty() {
-                sources.push((None, input.to_vec()));
+                sources.push(GrepSource {
+                    display: None,
+                    binary_name: "(standard input)".to_string(),
+                    bytes: input.to_vec(),
+                });
             } else {
                 for path in &plan.paths {
                     let report_failure = |failure: OperandFailure| {
@@ -2209,10 +2318,9 @@ pub(crate) fn run_builtin_with_effects(
                             );
                             continue;
                         }
-                        // Preserve the existing standalone recursive contract:
-                        // a recursive operand is one flattened input stream and
-                        // does not acquire multi-file prefixes in this slice.
-                        let mut source = Vec::new();
+                        // CD T01/T02/T04: a recursive operand is one source
+                        // per file, prefixed `operand/relative` in sorted
+                        // walk order — not one flattened stream.
                         for entry in crate::search::find(
                             filesystem,
                             cwd,
@@ -2221,8 +2329,42 @@ pub(crate) fn run_builtin_with_effects(
                             Some(crate::search::EntryType::File),
                             None,
                         )? {
+                            let relative = entry
+                                .strip_prefix(&p)
+                                .unwrap_or(entry.as_path())
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            // T06: an excluded directory prunes every entry
+                            // beneath it.
+                            if plan.exclude_dir.iter().any(|dir| {
+                                relative.split('/').any(|component| {
+                                    crate::search::wildcard(dir, component)
+                                })
+                            }) {
+                                continue;
+                            }
+                            // T05: `--include` filters by basename glob.
+                            if !plan.include.is_empty() {
+                                let base = entry
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("");
+                                if !plan.include.iter().any(|pattern| {
+                                    crate::search::wildcard(pattern, base)
+                                }) {
+                                    continue;
+                                }
+                            }
                             match filesystem.read(cwd, &entry) {
-                                Ok(bytes) => source.extend(bytes),
+                                Ok(bytes) => {
+                                    searchable_targets += 1;
+                                    let display = format!("{path}/{relative}");
+                                    sources.push(GrepSource {
+                                        display: Some(display.clone()),
+                                        binary_name: display,
+                                        bytes,
+                                    });
+                                }
                                 Err(error) => {
                                     grep_stderr.extend_from_slice(
                                         format!("grep: {}: {}\n", entry.display(), error.message)
@@ -2231,7 +2373,6 @@ pub(crate) fn run_builtin_with_effects(
                                 }
                             }
                         }
-                        sources.push((None, source));
                     } else {
                         // Embedded counts a metadata-valid target for prefix
                         // selection even if its later open/read fails. Keep
@@ -2239,7 +2380,11 @@ pub(crate) fn run_builtin_with_effects(
                         // operands, which never enter the target set.
                         searchable_targets += 1;
                         match filesystem.read(cwd, &p) {
-                            Ok(bytes) => sources.push((Some(path.clone()), bytes)),
+                            Ok(bytes) => sources.push(GrepSource {
+                                display: Some(path.clone()),
+                                binary_name: path.clone(),
+                                bytes,
+                            }),
                             Err(error) => {
                                 grep_stderr.extend_from_slice(
                                     &report_failure(OperandFailure::Unreadable(error.message)).stderr,
@@ -2251,42 +2396,98 @@ pub(crate) fn run_builtin_with_effects(
             }
             // Match embedded Flint's successful-target rule: an error that
             // leaves only one searchable target does not force a filename
-            // prefix onto that remaining target.
-            let show_names = !plan.recursive && searchable_targets > 1;
+            // prefix onto that remaining target. Recursive mode always
+            // prefixes (CD T01/T04).
+            let show_names = plan.recursive || searchable_targets > 1;
             let mut out = Vec::new();
             let mut matched_any = false;
-            for (display, source) in sources {
-                for (idx, line) in source.split_inclusive(|b| *b == b'\n').enumerate() {
-                    let text = String::from_utf8_lossy(line);
-                    let matched = if let Some(re) = &regex {
-                        re.is_match(&text)
-                    } else {
-                        let needle = if plan.insensitive {
-                            pattern.to_ascii_lowercase()
-                        } else {
-                            pattern.clone()
-                        };
-                        let hay = if plan.insensitive {
-                            text.to_ascii_lowercase()
-                        } else {
-                            text.to_string()
-                        };
-                        hay.contains(&needle)
-                    };
-                        if matched != plan.invert {
+            for source in sources {
+                let lines: Vec<&[u8]> =
+                    source.bytes.split_inclusive(|b| *b == b'\n').collect();
+                let selected: Vec<usize> = lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, line)| line_matches(line))
+                    .map(|(index, _)| index)
+                    .collect();
+                if plan.count {
+                    // CD P02/P05/P08/P11/T04: `-c` prints one count per
+                    // source — prefixed in recursive mode, zero counts
+                    // included, binary sources counted as ordinary lines.
+                    if show_names {
+                        if let Some(display) = &source.display {
+                            out.extend_from_slice(display.as_bytes());
+                            out.push(b':');
+                        }
+                    }
+                    out.extend_from_slice(format!("{}\n", selected.len()).as_bytes());
+                    matched_any |= !selected.is_empty();
+                    continue;
+                }
+                let is_binary = !plan.text_mode && source.bytes.contains(&0);
+                if is_binary {
+                    if !selected.is_empty() {
+                        out.extend_from_slice(
+                            format!("Binary file {} matches\n", source.binary_name).as_bytes(),
+                        );
                         matched_any = true;
+                    }
+                    continue;
+                }
+                if plan.after == 0 && plan.before == 0 {
+                    for &index in &selected {
                         if show_names {
-                            if let Some(display) = &display {
+                            if let Some(display) = &source.display {
                                 out.extend_from_slice(display.as_bytes());
                                 out.push(b':');
                             }
                         }
                         if plan.number {
-                            out.extend(format!("{}:", idx + 1).as_bytes());
+                            out.extend(format!("{}:", index + 1).as_bytes());
                         }
-                        out.extend_from_slice(line);
+                        out.extend_from_slice(lines[index]);
+                    }
+                } else {
+                    // CD T08: contiguous or overlapping selections merge into
+                    // one group; disjoint groups are separated by a bare
+                    // `--` line, with no trailing separator. With `-n`,
+                    // selected lines are `N:` and context lines are `N-`.
+                    let mut groups: Vec<(usize, usize)> = Vec::new();
+                    for &index in &selected {
+                        let start = index.saturating_sub(plan.before);
+                        let end = (index + plan.after).min(lines.len().saturating_sub(1));
+                        match groups.last_mut() {
+                            Some(last) if start <= last.1 + 1 => last.1 = last.1.max(end),
+                            _ => groups.push((start, end)),
+                        }
+                    }
+                    for (position, &(start, end)) in groups.iter().enumerate() {
+                        if position > 0 {
+                            out.extend_from_slice(b"--\n");
+                        }
+                        for index in start..=end {
+                            let is_selected = selected.contains(&index);
+                            if show_names {
+                                if let Some(display) = &source.display {
+                                    out.extend_from_slice(display.as_bytes());
+                                    out.push(if is_selected { b':' } else { b'-' });
+                                }
+                            }
+                            if plan.number {
+                                out.extend_from_slice(
+                                    format!(
+                                        "{}{}",
+                                        index + 1,
+                                        if is_selected { ':' } else { '-' }
+                                    )
+                                    .as_bytes(),
+                                );
+                            }
+                            out.extend_from_slice(lines[index]);
+                        }
                     }
                 }
+                matched_any |= !selected.is_empty();
             }
             // Embedded's three-valued grep status: 2 when a diagnostic was
             // produced (could not search), else 0 selected / 1 none.

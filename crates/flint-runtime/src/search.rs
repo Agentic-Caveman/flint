@@ -32,7 +32,7 @@ fn visit(filesystem: &FileSystem, cwd: &Path, path: &Path, depth: usize, options
     Ok(())
 }
 
-fn wildcard(pattern: &str, value: &str) -> bool {
+pub(crate) fn wildcard(pattern: &str, value: &str) -> bool {
     fn inner(pattern: &[u8], value: &[u8]) -> bool {
         match pattern {
             [] => value.is_empty(),
