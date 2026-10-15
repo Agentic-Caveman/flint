@@ -163,9 +163,14 @@ async fn invalid_assignment_names_are_not_assignments() {
     let error = result.runtime_error.as_ref().expect("structured refusal");
     // The broker refuses the would-be command; either capability refusal
     // class is a structured denial, never a silent no-op.
+    // C30: a head that cannot name a capability (`1X=2` carries `=`) is
+    // denied outright; every class here is a structured denial, never a
+    // silent no-op.
     assert!(matches!(
         error.code,
-        ErrorCode::CapabilityRequired | ErrorCode::CapabilityUnknown
+        ErrorCode::CapabilityRequired
+            | ErrorCode::CapabilityUnknown
+            | ErrorCode::CapabilityDenied
     ));
     assert_eq!(stdout(&result), "");
 }

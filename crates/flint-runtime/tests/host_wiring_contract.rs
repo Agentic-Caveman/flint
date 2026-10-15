@@ -325,6 +325,23 @@ async fn unknown_commands_keep_diagnostics_across_dispatch_routes() {
         );
     }
 
+    // C30: a punctuation head ([[) cannot name a capability, so it denies at
+    // the name check -- the same mechanism the executed reference observed
+    // for the bare ] head, rather than the shell-construct refusal above.
+    {
+        let result = runtime
+            .execute(request("[[ -f file ]]", workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Denied);
+        let error = result.runtime_error.unwrap();
+        assert_eq!(error.code, ErrorCode::CapabilityDenied);
+        assert_eq!(
+            error.message,
+            "invalid capability name for Flint projection: \"[[\""
+        );
+    }
+
     assert!(policy_requests.lock().unwrap().is_empty());
     assert_eq!(
         resolver_requests
@@ -431,11 +448,9 @@ async fn unsupported_shell_commands_never_reach_capability_resolution() {
         ("command -v cargo", "unsupported_construct", None),
         ("echo ok && read value", "unsupported_construct", None),
         ("printf x | read value", "unsupported_construct", None),
-        ("exit 0", "unsupported_construct", None),
         ("eval 'echo ok'", "unsupported_construct", None),
         ("set -e", "unsupported_construct", None),
         ("source file", "unsupported_construct", None),
-        ("[[ -f file ]]", "unsupported_construct", None),
         ("name=source; $name file", "unsupported_construct", None),
         ("echo $(source file)", "unsupported_construct", None),
         ("printf x | xargs source file", "unsupported_construct", None),
@@ -2148,7 +2163,8 @@ async fn k02_an_explicit_grant_cannot_rescue_a_refused_compatibility_form() {
         ("dir", Some("ls")),
         ("del file.txt", Some("rm")),
         ("Get-ChildItem src", Some("ls")),
-        ("exit 0", None),
+        // C30: `exit` left this list -- it is an owned builtin now, and the
+        // executed reference gives it real termination semantics.
         ("source file", None),
     ] {
         let result = host

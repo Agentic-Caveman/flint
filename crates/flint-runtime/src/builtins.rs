@@ -61,6 +61,11 @@ pub const FOUNDATION_BUILTINS: &[&str] = &[
     "seq",
     // C43 sleep-cancellation interplay (full semantics are C47's batch).
     "timeout",
+    // C30 shell builtins and path words.
+    "basename",
+    "dirname",
+    "exit",
+    "[",
 ];
 
 #[derive(Debug, Clone)]
@@ -889,6 +894,12 @@ pub(crate) enum TestPlan {
         operator: String,
         right: i64,
     },
+    /// C30: `test`/`[` with no operand is false (status 1), not a refusal --
+    /// the executed reference answers `[` alone with status 1.
+    NoArgs,
+    /// C30: one operand is a nonempty-string test: nonempty is true, empty is
+    /// false. `]` operands are filtered before this grammar runs.
+    Single(String),
 }
 
 /// C42. `env` with no child prints the merged environment; with assignments
@@ -1246,7 +1257,7 @@ pub(crate) fn interpret_builtin_effects_with_home(
             effects.reads = plan.starts.clone();
             effects.find_plan = Some(plan);
         }
-        "test" => {
+        "test" | "[" => {
             let plan = parse_test_plan(args)?;
             if let TestPlan::File { path, .. } = &plan {
                 effects.reads.push(path.clone());
@@ -1765,19 +1776,34 @@ fn parse_du_plan(args: &[String]) -> Result<DuPlan, FlintError> {
 }
 
 fn parse_test_plan(args: &[String]) -> Result<TestPlan, FlintError> {
+    // C30: every `]` word is the closing bracket, wherever it appears -- the
+    // executed reference filters them out of the argv entirely, which is why
+    // `[ abc ] ]` and `[ -f README.md` (no closer at all) both evaluate.
+    let args: Vec<String> = args
+        .iter()
+        .filter(|arg| arg.as_str() != "]")
+        .cloned()
+        .collect();
     if args.first().is_some_and(|arg| {
         arg.starts_with('-') && !matches!(arg.as_str(), "-e" | "-f" | "-d" | "-s")
     }) {
-        return Err(unsupported_option(args.first().unwrap()));
+        return Err(FlintError::new(
+            ErrorCode::UnsupportedConstruct,
+            format!(
+                "Flint does not support test option {}; rewrite using the supported batch-shell subset",
+                args[0]
+            ),
+        ));
     }
-    match args {
+    match args.as_slice() {
+        [] => Ok(TestPlan::NoArgs),
         [operator, path] if matches!(operator.as_str(), "-e" | "-f" | "-d" | "-s") => {
             Ok(TestPlan::File {
                 operator: operator.clone(),
                 path: path.clone(),
             })
         }
-        [left, operator, right] if matches!(operator.as_str(), "=" | "!=") => {
+        [left, operator, right] if matches!(operator.as_str(), "=" | "==" | "!=") => {
             Ok(TestPlan::String {
                 left: left.clone(),
                 operator: operator.clone(),
@@ -1797,10 +1823,16 @@ fn parse_test_plan(args: &[String]) -> Result<TestPlan, FlintError> {
                     .map_err(|_| FlintError::new(ErrorCode::ParseError, "invalid integer"))?,
             })
         }
-        _ => Err(FlintError::new(
-            ErrorCode::ParseError,
-            "unsupported test expression",
-        )),
+        [value] => Ok(TestPlan::Single(value.clone())),
+        _ => {
+            let rendered = args.join(" ");
+            Err(FlintError::new(
+                ErrorCode::UnsupportedConstruct,
+                format!(
+                    "Flint does not support test/[ expression: {rendered}; rewrite using the supported batch-shell subset"
+                ),
+            ))
+        }
     }
 }
 
@@ -2832,14 +2864,45 @@ pub(crate) fn run_builtin_with_effects(
             let bytes = crate::find::run_find(filesystem, cwd, validated)?;
             Ok(output(bytes, 0, cwd))
         }
-        "test" => {
+        "test" | "[" => {
             let plan = effects.test_plan.as_ref().expect("test interpretation");
             let success = match plan {
                 TestPlan::File { operator, path } => match filesystem.metadata(cwd, Path::new(path)) { Ok(metadata) => match operator.as_str() { "-e" => true, "-f" => metadata.is_file(), "-d" => metadata.is_dir(), "-s" => metadata.len() > 0, _ => false }, Err(_) => false },
-                TestPlan::String { left, operator, right } => match operator.as_str() { "=" => left == right, "!=" => left != right, _ => false },
+                TestPlan::String { left, operator, right } => match operator.as_str() { "=" | "==" => left == right, "!=" => left != right, _ => false },
                 TestPlan::Numeric { left, operator, right } => match operator.as_str() { "-eq" => left == right, "-ne" => left != right, "-lt" => left < right, "-le" => left <= right, "-gt" => left > right, "-ge" => left >= right, _ => false },
+                // C30: no operand is false; one operand is a nonempty test.
+                TestPlan::NoArgs => false,
+                TestPlan::Single(value) => !value.is_empty(),
             };
             Ok(output(Vec::new(), if success { 0 } else { 1 }, cwd))
+        }
+        // C30. Both are pure string operations over the operand as written --
+        // no filesystem access, so nothing is declared or authorized. The
+        // algorithms are the executed reference's: std Path semantics.
+        "basename" => {
+            let name = args.first().map(String::as_str).unwrap_or("");
+            let base = Path::new(name)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let text = match args.get(1).map(String::as_str).filter(|s| !s.is_empty()) {
+                None => base,
+                Some(suffix) => base
+                    .strip_suffix(suffix)
+                    .filter(|stripped| !stripped.is_empty())
+                    .unwrap_or(&base)
+                    .to_string(),
+            };
+            Ok(output(format!("{text}\n").into_bytes(), 0, cwd))
+        }
+        "dirname" => {
+            let text = Path::new(args.first().map(String::as_str).unwrap_or(""))
+                .parent()
+                .unwrap_or(Path::new("."))
+                .display()
+                .to_string();
+            Ok(output(format!("{text}\n").into_bytes(), 0, cwd))
         }
         "which" => {
             // Observed reference semantics: flag words are dropped, builtin
@@ -3028,6 +3091,32 @@ pub(crate) fn run_sleep(
         std::thread::sleep(std::time::Duration::from_secs_f64(slice));
     }
     Ok(output(Vec::new(), 0, cwd))
+}
+
+/// C30. `exit [N]`: the observed reference contract, parsed here and applied
+/// by the runtime dispatcher (which owns the script loop that termination
+/// stops). Bare `exit` ends the script with status 0; more than one operand
+/// reports `too many arguments` and does NOT exit; an unparseable operand
+/// still exits, with status 2 and the numeric-argument diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExitPlan {
+    Bare,
+    TooMany,
+    Status(i64),
+    Malformed(String),
+}
+
+pub(crate) fn plan_exit(args: &[String]) -> ExitPlan {
+    let Some(raw) = args.first() else {
+        return ExitPlan::Bare;
+    };
+    if args.len() > 1 {
+        return ExitPlan::TooMany;
+    }
+    match raw.parse::<i64>() {
+        Ok(code) => ExitPlan::Status(code),
+        Err(_) => ExitPlan::Malformed(raw.clone()),
+    }
 }
 
 /// One piece of a strftime-style format: either a chrono specifier (already

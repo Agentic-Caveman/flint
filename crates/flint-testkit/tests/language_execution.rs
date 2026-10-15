@@ -118,6 +118,7 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
         "sort --bad",
         "uniq --bad",
         "ls --bad",
+        "test --bad",
     ];
     let cases = [
         "printf %q value",
@@ -129,7 +130,6 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
         "mv --bad",
         "touch --bad",
         "xargs --bad echo",
-        "test --bad",
         "sha256sum --bad",
         "fetch --bad",
         "tar --bad archive",

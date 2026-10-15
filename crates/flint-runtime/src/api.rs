@@ -1,7 +1,8 @@
 use crate::builtins::{
-    interpret_builtin_effects_with_home, parse_timeout_plan, plan_xargs, run_builtin_with_effects,
-    run_sleep, BuiltinEffects, BuiltinOutput, DuEntrySnapshot, DuPlan, DuTargetSnapshot,
-    DuTraversalSnapshot, FOUNDATION_BUILTINS, XARGS_CHILD_FAILURE_STATUS,
+    interpret_builtin_effects_with_home, parse_timeout_plan, plan_exit, plan_xargs,
+    run_builtin_with_effects, run_sleep, BuiltinEffects, BuiltinOutput, DuEntrySnapshot, DuPlan,
+    DuTargetSnapshot, DuTraversalSnapshot, ExitPlan, FOUNDATION_BUILTINS,
+    XARGS_CHILD_FAILURE_STATUS,
 };
 use crate::evidence::{EvidenceEvent, OperationIdentity};
 use crate::host::{
@@ -648,9 +649,14 @@ async fn execute_request(
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut last_code = initial_status;
+    // C30: `exit` ends the script. A top-level exit records the status here
+    // and the list loop stops after the current pipeline; an exit inside a
+    // multi-stage pipeline only contributes its stage status (the executed
+    // reference continues the script in that case).
+    let mut pending_exit: Option<i32> = None;
     let mut evidence = Vec::new();
 
-    for (list_position, list) in ast.lists.iter().enumerate() {
+    'lists: for (list_position, list) in ast.lists.iter().enumerate() {
         for (index, pipeline) in std::iter::once(&list.first)
             .chain(list.rest.iter().map(|(_, p)| p))
             .enumerate()
@@ -857,6 +863,16 @@ async fn execute_request(
                 let external_grant = if !name.is_empty()
                     && !FOUNDATION_BUILTINS.contains(&name.as_str())
                 {
+                    if let Some(error) = capability_name_error(&name) {
+                        return Ok(failed_result_with_evidence(
+                            id,
+                            ExecutionOutcome::Denied,
+                            error,
+                            &request.limits,
+                            evidence,
+                        )
+                        .into());
+                    }
                     if let Some(error) = unsupported_command_error(&name) {
                         return Ok(failed_result_with_evidence(
                             id,
@@ -1648,17 +1664,13 @@ async fn execute_request(
                         } else if let Some((child_head, child_args)) = plan.child {
                             // The observed reference treats the first
                             // non-assignment word as the child command name; a
-                            // flag word there is structurally invalid for
-                            // capability projection and refuses as observed.
-                            if child_head.starts_with('-') {
+                            // word that cannot name a capability refuses
+                            // exactly as the top-level dispatch refuses it.
+                            if let Some(error) = capability_name_error(&child_head) {
                                 return Ok(failed_result_with_evidence(
                                     id,
                                     ExecutionOutcome::Denied,
-                                    FlintError::new(
-                                        ErrorCode::CapabilityDenied,
-                                        format!("invalid capability name for Flint projection: \"{child_head}\""),
-                                    )
-                                    .construct("env"),
+                                    error,
                                     &request.limits,
                                     evidence,
                                 ).into());
@@ -1853,6 +1865,34 @@ async fn execute_request(
                                 }
                             }
                         }
+                    } else if name == "exit" {
+                        // C30. Termination is recorded for the list loop and
+                        // the command itself reports the exit status. Inside a
+                        // multi-stage pipeline the status is the stage's own
+                        // contribution and the script continues, matching the
+                        // executed reference (`echo hi | exit 3; echo after`
+                        // prints only `after`, status 0; `exit | echo hi`
+                        // prints `hi`, status 0).
+                        let (code, stderr_bytes, terminates) = match plan_exit(&args) {
+                            ExitPlan::Bare => (0, Vec::new(), true),
+                            ExitPlan::TooMany => (1, b"exit: too many arguments\n".to_vec(), false),
+                            ExitPlan::Status(value) => ((value & 0xff) as i32, Vec::new(), true),
+                            ExitPlan::Malformed(raw) => (
+                                2,
+                                format!("exit: {raw}: numeric argument required\n").into_bytes(),
+                                true,
+                            ),
+                        };
+                        if terminates && pipeline.commands.len() == 1 {
+                            pending_exit = Some(code);
+                        }
+                        BuiltinOutput {
+                            stdout: Vec::new(),
+                            stderr: stderr_bytes,
+                            code,
+                            cwd: pipeline_cwd.clone(),
+                            mutations: Vec::new(),
+                        }
                     } else { match run_builtin_with_effects(&name, &args, &command_input, &pipeline_cwd, &filesystem, &effects) {
                         Ok(result) => result,
                         Err(error) => {
@@ -1962,6 +2002,10 @@ async fn execute_request(
             } else {
                 pipeline_code
             };
+            if let Some(code) = pending_exit {
+                last_code = code;
+                break 'lists;
+            }
             if capture_partial {
                 budget.update_partial_output(&stdout, &stderr);
             }
@@ -2454,6 +2498,38 @@ fn capability_resolution_name(resolution: &CapabilityResolution) -> &'static str
 /// whatever its casing or executable suffix; an explicit grant still runs it.
 /// The POSIX shell forms below stay case-sensitive: those keywords are
 /// case-sensitive in the shells they come from.
+/// C30. The command-head shape the executed reference enforces when a head
+/// reaches capability resolution: length 1..=64, the first byte must be an
+/// ASCII alphanumeric, and the rest may also be `.`, `_`, `+`, `-`. A head
+/// outside that shape is denied (`CapabilityDenied`) rather than reported
+/// unknown — `]` and `(exit` from the executed C30 matrix and the `env -u`
+/// child word all refuse exactly here.
+///
+/// Two deliberate narrowings relative to CD's projection-time validator,
+/// each pinned by executed evidence: uppercase letters and `.exe`-style
+/// suffixes are accepted here because CD's own executed C15/T01 baseline
+/// classifies `NewTool.exe` and `FROBNICATE-3000.EXE` as UNKNOWN, not
+/// denied; and the reserved-DOS-stem and trailing-dot/space rules are not
+/// applied at dispatch because no executed case covers them there. The
+/// projection-time validator remains CD's own concern.
+fn capability_name_error(command: &str) -> Option<FlintError> {
+    let valid_len = (1..=64).contains(&command.len());
+    let valid_chars = command.bytes().enumerate().all(|(index, byte)| {
+        if index == 0 {
+            byte.is_ascii_alphanumeric()
+        } else {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-')
+        }
+    });
+    if !valid_len || !valid_chars {
+        return Some(FlintError::new(
+            ErrorCode::CapabilityDenied,
+            format!("invalid capability name for Flint projection: {command:?}"),
+        ));
+    }
+    None
+}
+
 fn unsupported_command_error(command: &str) -> Option<FlintError> {
     let substitute = [
         ("Get-ChildItem", "ls"),
@@ -3888,6 +3964,9 @@ async fn run_xargs_capability(
     budget: &ExecutionBudget,
     operation: &OperationIdentity,
 ) -> Result<BuiltinOutput, FlintError> {
+    if let Some(error) = capability_name_error(command) {
+        return Err(error);
+    }
     if let Some(error) = unsupported_command_error(command) {
         return Err(error);
     }
