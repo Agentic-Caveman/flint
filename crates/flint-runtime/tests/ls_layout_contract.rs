@@ -114,7 +114,10 @@ async fn missing_operands_are_status_two_results_and_do_not_abort_the_list() {
 
 #[tokio::test]
 async fn unsupported_ls_modes_remain_honest_refusals() {
-    for script in ["ls -l", "ls -R", "ls --ignore=target", "ls -S"] {
+    // C38: ls -l is now supported (the executed CD reference observes long
+    // rows, status 0), so it left the refusal list; the unsupported modes
+    // remain honest refusals.
+    for script in ["ls -R", "ls --ignore=target", "ls -S"] {
         let result = run(script).await;
         assert_eq!(result.outcome, ExecutionOutcome::Failed, "script: {script}");
         assert!(result.runtime_error.is_some(), "script: {script}");

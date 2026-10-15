@@ -1,7 +1,7 @@
 use crate::builtins::{
-    interpret_builtin_effects_with_home, plan_xargs, run_builtin_with_effects, BuiltinEffects,
-    BuiltinOutput, DuEntrySnapshot, DuPlan, DuTargetSnapshot, DuTraversalSnapshot,
-    FOUNDATION_BUILTINS, XARGS_CHILD_FAILURE_STATUS,
+    interpret_builtin_effects_with_home, parse_timeout_plan, plan_xargs, run_builtin_with_effects,
+    run_sleep, BuiltinEffects, BuiltinOutput, DuEntrySnapshot, DuPlan, DuTargetSnapshot,
+    DuTraversalSnapshot, FOUNDATION_BUILTINS, XARGS_CHILD_FAILURE_STATUS,
 };
 use crate::evidence::{EvidenceEvent, OperationIdentity};
 use crate::host::{
@@ -1634,6 +1634,224 @@ async fn execute_request(
                             code: 0,
                             cwd: pipeline_cwd.clone(),
                             mutations: Vec::new(),
+                        }
+                    } else if name == "env" {
+                        let plan = effects.env_plan.as_ref().expect("env interpretation").clone();
+                        if plan.policy {
+                            BuiltinOutput {
+                                stdout: ENV_POLICY_NOTICE.as_bytes().to_vec(),
+                                stderr: Vec::new(),
+                                code: 0,
+                                cwd: pipeline_cwd.clone(),
+                                mutations: Vec::new(),
+                            }
+                        } else if let Some((child_head, child_args)) = plan.child {
+                            // The observed reference treats the first
+                            // non-assignment word as the child command name; a
+                            // flag word there is structurally invalid for
+                            // capability projection and refuses as observed.
+                            if child_head.starts_with('-') {
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    ExecutionOutcome::Denied,
+                                    FlintError::new(
+                                        ErrorCode::CapabilityDenied,
+                                        format!("invalid capability name for Flint projection: \"{child_head}\""),
+                                    )
+                                    .construct("env"),
+                                    &request.limits,
+                                    evidence,
+                                ).into());
+                            }
+                            let mut overlay = command_variables.clone();
+                            for (key, value) in &plan.assignments {
+                                overlay.insert(key.clone(), value.clone());
+                            }
+                            if child_head == "env" {
+                                // Unobserved in the executed reference; refuse
+                                // rather than invent nested env semantics.
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    ExecutionOutcome::Failed,
+                                    FlintError::new(
+                                        ErrorCode::UnsupportedConstruct,
+                                        "env does not support env as its child command",
+                                    )
+                                    .construct("env"),
+                                    &request.limits,
+                                    evidence,
+                                ).into());
+                            }
+                            if FOUNDATION_BUILTINS.contains(&child_head.as_str()) {
+                                match run_builtin_child(
+                                    &id,
+                                    &child_head,
+                                    &child_args,
+                                    &pipeline_cwd,
+                                    command_variables.get("HOME").map(String::as_str),
+                                    &filesystem,
+                                    &services,
+                                    &events,
+                                    &mut evidence,
+                                    budget,
+                                    &operation.child("env:child"),
+                                    &command_input,
+                                ).await {
+                                    Ok(result) => result,
+                                    Err(refusal) => return Ok(failed_result_with_evidence(id, refusal.outcome, refusal.error, &request.limits, evidence).into()),
+                                }
+                            } else {
+                                // The overlay reaches external children through
+                                // the same capability path any command uses.
+                                match run_xargs_capability(
+                                    &id,
+                                    &child_head,
+                                    &child_args,
+                                    &pipeline_cwd,
+                                    &overlay,
+                                    &request,
+                                    &services,
+                                    &events,
+                                    &mut evidence,
+                                    &mut cancel,
+                                    &cancel_reason,
+                                    budget,
+                                    &operation.child("env:child"),
+                                ).await {
+                                    Ok(result) => result,
+                                    Err(error) => {
+                                        let outcome = if matches!(error.code, ErrorCode::CapabilityRequired | ErrorCode::CapabilityUnknown | ErrorCode::CapabilityDenied | ErrorCode::PolicyDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed };
+                                        return Ok(failed_result_with_evidence(id, outcome, error, &request.limits, evidence).into());
+                                    }
+                                }
+                            }
+                        } else {
+                            // Print the merged environment, sorted. Assignments
+                            // live only in this merged copy: the shell's own
+                            // environment is untouched (the observed
+                            // `env Q=1; printf '%s\n' $Q` prints an empty line).
+                            let mut merged = command_variables.clone();
+                            for (key, value) in &plan.assignments {
+                                merged.insert(key.clone(), value.clone());
+                            }
+                            let mut stdout = Vec::new();
+                            for (key, value) in &merged {
+                                stdout.extend_from_slice(format!("{key}={value}\n").as_bytes());
+                            }
+                            BuiltinOutput { stdout, stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() }
+                        }
+                    } else if name == "timeout" {
+                        let plan = effects.timeout_plan.as_ref().expect("timeout interpretation").clone();
+                        if plan.child_head.is_empty() {
+                            // Unobserved shape pending C47's own matrix; mirrors
+                            // sleep's missing-operand family as a shell result.
+                            let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 1, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
+                            result.stderr = b"timeout: missing operand\n".to_vec();
+                            result
+                        } else {
+                            let seconds = match plan.seconds_raw.parse::<f64>() {
+                                Ok(value) => value,
+                                Err(_) => {
+                                    return Ok(failed_result_with_evidence(
+                                        id,
+                                        ExecutionOutcome::Failed,
+                                        FlintError::new(
+                                            ErrorCode::ExecutionFailed,
+                                            format!("timeout: invalid time interval: {}", plan.seconds_raw),
+                                        ),
+                                        &request.limits,
+                                        evidence,
+                                    ).into());
+                                }
+                            };
+                            let mut effective = std::time::Instant::now()
+                                + std::time::Duration::from_secs_f64(seconds.max(0.0));
+                            // Nested timeouts narrow: the effective deadline is
+                            // the earliest of every layer, which is why the
+                            // observed `timeout 5 timeout 1 sleep 30` fires at
+                            // one second, not five.
+                            let mut head = plan.child_head.clone();
+                            let mut child_args = plan.child_args.clone();
+                            while head == "timeout" {
+                                let inner = parse_timeout_plan(&child_args)
+                                    .expect("timeout plan parsing is infallible");
+                                if inner.child_head.is_empty() {
+                                    head = String::new();
+                                    break;
+                                }
+                                let inner_seconds = inner.seconds_raw.parse::<f64>().map_err(|_| {
+                                    FlintError::new(
+                                        ErrorCode::ExecutionFailed,
+                                        format!("timeout: invalid time interval: {}", inner.seconds_raw),
+                                    )
+                                })?;
+                                let inner_deadline = std::time::Instant::now()
+                                    + std::time::Duration::from_secs_f64(inner_seconds.max(0.0));
+                                if inner_deadline < effective {
+                                    effective = inner_deadline;
+                                }
+                                head = inner.child_head;
+                                child_args = inner.child_args;
+                            }
+                            if head.is_empty() {
+                                let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 1, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
+                                result.stderr = b"timeout: missing operand\n".to_vec();
+                                result
+                            } else if head == "sleep" {
+                                // The one long-running builtin: sleeps in slices
+                                // and reports 124 when the deadline fires, which
+                                // is exactly the timeout convention.
+                                run_sleep(&child_args, Some(effective), &pipeline_cwd)?
+                            } else if FOUNDATION_BUILTINS.contains(&head.as_str()) {
+                                match run_builtin_child(
+                                    &id,
+                                    &head,
+                                    &child_args,
+                                    &pipeline_cwd,
+                                    command_variables.get("HOME").map(String::as_str),
+                                    &filesystem,
+                                    &services,
+                                    &events,
+                                    &mut evidence,
+                                    budget,
+                                    &operation.child("timeout:child"),
+                                    &command_input,
+                                ).await {
+                                    Ok(result) => result,
+                                    Err(refusal) => return Ok(failed_result_with_evidence(id, refusal.outcome, refusal.error, &request.limits, evidence).into()),
+                                }
+                            } else {
+                                let remaining = effective
+                                    .saturating_duration_since(std::time::Instant::now());
+                                match tokio::time::timeout(
+                                    remaining,
+                                    run_xargs_capability(
+                                        &id,
+                                        &head,
+                                        &child_args,
+                                        &pipeline_cwd,
+                                        &command_variables,
+                                        &request,
+                                        &services,
+                                        &events,
+                                        &mut evidence,
+                                        &mut cancel,
+                                        &cancel_reason,
+                                        budget,
+                                        &operation.child("timeout:child"),
+                                    ),
+                                ).await {
+                                    Ok(Ok(result)) => result,
+                                    Ok(Err(error)) => {
+                                        let outcome = if matches!(error.code, ErrorCode::CapabilityRequired | ErrorCode::CapabilityUnknown | ErrorCode::CapabilityDenied | ErrorCode::PolicyDenied) { ExecutionOutcome::Denied }
+                                            else if error.code == ErrorCode::TimedOut { ExecutionOutcome::TimedOut }
+                                            else if error.code == ErrorCode::Cancelled { ExecutionOutcome::Cancelled }
+                                            else { ExecutionOutcome::Failed };
+                                        return Ok(failed_result_with_evidence(id, outcome, error, &request.limits, evidence).into());
+                                    }
+                                    Err(_elapsed) => BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 124, cwd: pipeline_cwd.clone(), mutations: Vec::new() },
+                                }
+                            }
                         }
                     } else { match run_builtin_with_effects(&name, &args, &command_input, &pipeline_cwd, &filesystem, &effects) {
                         Ok(result) => result,
@@ -3552,6 +3770,109 @@ fn run_archive_builtin(
     clippy::too_many_arguments,
     reason = "the capability boundary keeps cancellation and process-budget inputs explicit"
 )]
+/// One builtin child command dispatched with full authorization: interpret
+/// its effects, evaluate policy, record decisions, permit granted effects,
+/// collect recursive-read snapshots, then execute. `env` and `timeout`
+/// children dispatch through here so a child can never bypass the
+/// authorization its own effects require. (The xargs child loop keeps its
+/// own inline copy of this shape; converging the two is deliberately not
+/// part of this batch.)
+struct ChildRefusal {
+    error: FlintError,
+    outcome: ExecutionOutcome,
+}
+
+async fn run_builtin_child(
+    id: &str,
+    command: &str,
+    invocation: &[String],
+    pipeline_cwd: &Path,
+    home: Option<&str>,
+    filesystem: &crate::filesystem::FileSystem,
+    services: &RuntimeServices,
+    events: &broadcast::Sender<RuntimeEvent>,
+    evidence: &mut Vec<EvidenceEvent>,
+    budget: &ExecutionBudget,
+    operation: &OperationIdentity,
+    input: &[u8],
+) -> Result<BuiltinOutput, ChildRefusal> {
+    let failed = |error: FlintError| ChildRefusal { error, outcome: ExecutionOutcome::Failed };
+    let mut child_effects = match interpret_builtin_effects_with_home(command, invocation, home) {
+        Ok(effects) => effects,
+        Err(error) => return Err(failed(error)),
+    };
+    if let Err(error) = prepare_recursive_remove_effects(&mut child_effects, pipeline_cwd, filesystem) {
+        return Err(failed(error));
+    }
+    let authorizations = builtin_authorizations(id, command, &child_effects, pipeline_cwd, filesystem)
+        .map_err(failed)?;
+    for authorization in authorizations {
+        let permitted = permitted_effect(&authorization);
+        let decision = services
+            .policy
+            .evaluate(authorization)
+            .await
+            .map_err(host_error)
+            .map_err(failed)?;
+        record_evidence(
+            services,
+            events,
+            evidence,
+            budget,
+            operation,
+            EvidenceEvent {
+                execution_id: id.to_string(),
+                sequence: 0,
+                kind: "authorization_decision".into(),
+                fields: BTreeMap::from([
+                    ("command".into(), serde_json::Value::String(command.to_string())),
+                    ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into())),
+                ]),
+            },
+        )
+        .await
+        .map_err(failed)?;
+        if let PolicyDecision::Deny { code, reason, steer } = decision {
+            let mut error = FlintError::new(code, reason).construct("builtin");
+            if let Some(steer) = steer {
+                error = error.with_steer(steer);
+            }
+            return Err(ChildRefusal { error, outcome: ExecutionOutcome::Denied });
+        }
+        if let Some((kind, path)) = permitted {
+            filesystem.permit_effect(kind, &path);
+        }
+    }
+    if let Some(du_plan) = &child_effects.du_plan {
+        match collect_authorized_du_traversal(
+            id,
+            command,
+            du_plan,
+            pipeline_cwd,
+            filesystem,
+            services,
+            events,
+            evidence,
+            budget,
+            operation,
+        )
+        .await
+        {
+            Ok(snapshot) => child_effects.du_snapshot = Some(snapshot),
+            Err(error) => {
+                let outcome = if matches!(error.code, ErrorCode::PolicyDenied) {
+                    ExecutionOutcome::Denied
+                } else {
+                    ExecutionOutcome::Failed
+                };
+                return Err(ChildRefusal { error, outcome });
+            }
+        }
+    }
+    run_builtin_with_effects(command, invocation, input, pipeline_cwd, filesystem, &child_effects)
+        .map_err(failed)
+}
+
 async fn run_xargs_capability(
     execution_id: &str,
     command: &str,
@@ -3716,6 +4037,68 @@ async fn run_xargs_capability(
         mutations: Vec::new(),
     })
 }
+
+/// C42. The `env --policy` notice, byte-identical to the executed CD
+/// reference (receipt ref-c42-14, observed 2026-10-15). The allowlist it
+/// documents is host-layer environment policy: the runtime passes the
+/// shell environment it is given through to children, and the host that
+/// builds `request.environment` owns the filtering the notice describes.
+const ENV_POLICY_NOTICE: &str = r#"Flint runs commands in a sanitized environment: the host environment is
+cleared and repopulated from a fixed allowlist. A variable absent here may
+still be defined on the host. This is a filter, not a missing tool.
+
+Allowed through to child processes:
+  SystemRoot
+  WINDIR
+  TEMP
+  TMP
+  USERPROFILE
+  HOME
+  APPDATA
+  LOCALAPPDATA
+  LANG
+  LC_ALL
+  TERM
+  ProgramFiles
+  ProgramFiles(x86)
+  ProgramW6432
+  ProgramData
+  CommonProgramFiles
+  CommonProgramFiles(x86)
+  CommonProgramW6432
+  SystemDrive
+  COMSPEC
+  PATHEXT
+  PROCESSOR_ARCHITECTURE
+  NUMBER_OF_PROCESSORS
+  CARGO_HOME
+  RUSTUP_HOME
+  VSINSTALLDIR
+  VCINSTALLDIR
+  VCToolsInstallDir
+  WindowsSdkDir
+  WindowsSDKVersion
+  WindowsSdkVerBinPath
+  LIB
+  INCLUDE
+  LIBPATH
+  LIBCLANG_PATH
+  CC
+  CXX
+  AR
+  CMAKE
+  CMAKE_GENERATOR
+  CMAKE_TOOLCHAIN_FILE
+  CMAKE_BUILD_PARALLEL_LEVEL
+  SHERPA_ONNX_ARCHIVE_DIR
+  SHERPA_ONNX_LIB_DIR
+
+PATH contains Flint command aliases, healthy approved program directories,
+and Windows system directories for native child-tool discovery. Flint
+command heads still require their own manifest grants. The host PATH is
+not inherited; native descendants retain the root process restrictions.
+FLINT_ENV_FILTERED=1 marks any environment Flint has filtered.
+"#;
 
 fn external_process_environment(
     shell_environment: &BTreeMap<String, String>,

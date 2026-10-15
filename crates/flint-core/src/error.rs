@@ -20,6 +20,11 @@ pub enum ErrorCode {
     UnsupportedOption,
     CapabilityRequired,
     CapabilityUnknown,
+    /// A command head that is structurally invalid for capability
+    /// projection (for example a flag word reaching the resolver as a
+    /// command name). Distinct from `CapabilityUnknown`: the name was
+    /// never a candidate command at all.
+    CapabilityDenied,
     CapabilityDrift,
     CapabilitySpawnFailed,
     ExecutionFailed,
@@ -129,6 +134,7 @@ impl fmt::Display for ErrorCode {
             Self::UnsupportedOption => "unsupported_option",
             Self::CapabilityRequired => "capability_required",
             Self::CapabilityUnknown => "capability_unknown",
+            Self::CapabilityDenied => "capability_denied",
             Self::CapabilityDrift => "capability_drift",
             Self::CapabilitySpawnFailed => "capability_spawn_failed",
             Self::ExecutionFailed => "execution_failed",

@@ -107,19 +107,22 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
     // c36_uniq_multifile_refused. `wc` is inferred from the shared flag
     // parser rather than directly observed, and is flagged for CD to confirm.
     // These are still rejected before execution with no side effects; only the
-    // error class differs from the sweep below.
+    // error class differs from the sweep below. C38: `ls` joins them on
+    // executed evidence -- CD observed ref-c38-06 (ls -R) as
+    // unsupported_construct with the supported-list message, so an unlisted
+    // ls flag is a construct refusal, not generic option typing.
     let construct_cases = [
         "head --bad",
         "tail --bad",
         "wc --bad",
         "sort --bad",
         "uniq --bad",
+        "ls --bad",
     ];
     let cases = [
         "printf %q value",
         "cat --bad",
         "grep --bad pattern",
-        "ls --bad",
         "mkdir --bad",
         "rm --bad",
         "cp --bad",

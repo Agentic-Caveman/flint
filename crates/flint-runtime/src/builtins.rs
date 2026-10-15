@@ -51,6 +51,16 @@ pub const FOUNDATION_BUILTINS: &[&str] = &[
     ":",
     "true",
     "false",
+    // C42 command discovery and environment.
+    "which",
+    "type",
+    "env",
+    // C43 time and sequence.
+    "sleep",
+    "date",
+    "seq",
+    // C43 sleep-cancellation interplay (full semantics are C47's batch).
+    "timeout",
 ];
 
 #[derive(Debug, Clone)]
@@ -235,6 +245,13 @@ pub(crate) struct BuiltinEffects {
     pub(crate) paste_plan: Option<PastePlan>,
     pub(crate) rev_plan: Option<RevPlan>,
     pub(crate) cd_target: Option<String>,
+    // C42/C43. `env` and `timeout` dispatch children through the runtime, so
+    // their plans are read by `FlintRuntime::execute`; the rest execute
+    // directly from their argv.
+    pub(crate) env_plan: Option<EnvPlan>,
+    pub(crate) date_plan: Option<DatePlan>,
+    pub(crate) seq_plan: Option<SeqPlan>,
+    pub(crate) timeout_plan: Option<TimeoutPlan>,
 }
 
 /// One `cat` input operand, in the order the user wrote it.
@@ -874,6 +891,46 @@ pub(crate) enum TestPlan {
     },
 }
 
+/// C42. `env` with no child prints the merged environment; with assignments
+/// only it prints the merge without mutating the shell; with a child word it
+/// dispatches that command under the overlay. `--policy` (alone) prints the
+/// environment-policy notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EnvPlan {
+    pub(crate) policy: bool,
+    pub(crate) assignments: Vec<(String, String)>,
+    pub(crate) child: Option<(String, Vec<String>)>,
+}
+
+/// C43. `date` renders the current time; `-u` switches to UTC and `+FORMAT`
+/// selects an explicit strftime-style format. Unknown specifiers are refused
+/// at interpretation, before anything renders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DatePlan {
+    pub(crate) utc: bool,
+    pub(crate) format: Option<String>,
+}
+
+/// C43. `seq` keeps its operands as written: operand-count problems are shell
+/// results (status 1 plus stderr), while unparseable operands refuse as
+/// `ExecutionFailed` at execution -- the observed reference splits the two,
+/// and both outcomes stay reachable from one argv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeqPlan {
+    pub(crate) operands: Vec<String>,
+    pub(crate) shell_refusal: Option<String>,
+}
+
+/// C43/C47. `timeout` runs its child under a deadline and reports 124 when
+/// the deadline fires. The child is dispatched by the runtime, which owns
+/// both the async capability path and the authorization of builtin children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TimeoutPlan {
+    pub(crate) seconds_raw: String,
+    pub(crate) child_head: String,
+    pub(crate) child_args: Vec<String>,
+}
+
 /// Interpret the target-bearing part of a builtin argv without reading files,
 /// running commands, or mutating state.
 ///
@@ -1196,11 +1253,127 @@ pub(crate) fn interpret_builtin_effects_with_home(
             }
             effects.test_plan = Some(plan);
         }
+        // C42/C43 discovery, environment, and time commands declare no
+        // filesystem effects. `env` and `timeout` carry their plans to the
+        // runtime dispatcher, which authorizes and runs their children.
+        "which" | "type" | "sleep" => {}
+        "date" => {
+            effects.date_plan = Some(parse_date_plan(args)?);
+        }
+        "seq" => {
+            effects.seq_plan = Some(parse_seq_plan(args)?);
+        }
+        "env" => {
+            effects.env_plan = Some(parse_env_plan(args)?);
+        }
+        "timeout" => {
+            effects.timeout_plan = Some(parse_timeout_plan(args)?);
+        }
         // These commands either consume stdin, have no filesystem target, or
         // are broker-dispatched by the runtime with their own plan.
         _ => {}
     }
     Ok(effects)
+}
+
+/// C42. `env --policy` (alone) selects the notice; otherwise every `K=V`
+/// word is an assignment until the first non-assignment word, which becomes
+/// the child command and everything after it the child's argv. This is the
+/// observed reference rule: `env -u FOO echo hi` treats `-u` as the child
+/// command name, which the capability projection then refuses.
+fn parse_env_plan(args: &[String]) -> Result<EnvPlan, FlintError> {
+    if args.len() == 1 && args[0] == "--policy" {
+        return Ok(EnvPlan {
+            policy: true,
+            assignments: Vec::new(),
+            child: None,
+        });
+    }
+    let mut assignments = Vec::new();
+    let mut child: Option<(String, Vec<String>)> = None;
+    for arg in args {
+        match &mut child {
+            None => {
+                if let Some((key, value)) = arg.split_once('=') {
+                    if !key.is_empty() {
+                        assignments.push((key.to_string(), value.to_string()));
+                        continue;
+                    }
+                }
+                child = Some((arg.clone(), Vec::new()));
+            }
+            Some((_, rest)) => rest.push(arg.clone()),
+        }
+    }
+    Ok(EnvPlan {
+        policy: false,
+        assignments,
+        child,
+    })
+}
+
+/// C43. `date` accepts `-u` and one `+FORMAT`; anything else refuses with the
+/// observed supported-forms message.
+fn parse_date_plan(args: &[String]) -> Result<DatePlan, FlintError> {
+    let mut utc = false;
+    let mut format: Option<String> = None;
+    for arg in args {
+        if arg == "-u" && format.is_none() && !utc {
+            utc = true;
+            continue;
+        }
+        if let Some(spec) = arg.strip_prefix('+') {
+            if format.is_some() {
+                return Err(FlintError::new(
+                    ErrorCode::UnsupportedConstruct,
+                    format!("date supports -u and +FORMAT; got {arg}"),
+                ));
+            }
+            translate_strftime(spec, "date")?;
+            format = Some(spec.to_string());
+            continue;
+        }
+        return Err(FlintError::new(
+            ErrorCode::UnsupportedConstruct,
+            format!("date supports -u and +FORMAT; got {arg}"),
+        ));
+    }
+    Ok(DatePlan { utc, format })
+}
+
+/// C43. Operand-count problems are recorded as the shell result they become;
+/// operand VALUES are parsed at execution so an unparseable operand can still
+/// refuse as `ExecutionFailed` exactly as observed.
+fn parse_seq_plan(args: &[String]) -> Result<SeqPlan, FlintError> {
+    let shell_refusal = if args.len() > 3 {
+        Some("seq: expected 1-3 numeric operands\n".to_string())
+    } else {
+        None
+    };
+    Ok(SeqPlan {
+        operands: args.to_vec(),
+        shell_refusal,
+    })
+}
+
+/// C43/C47. `timeout DURATION COMMAND...`: the duration stays raw (parsed at
+/// dispatch so an invalid duration refuses where the reference refuses) and
+/// the child is recorded for the runtime dispatcher.
+pub(crate) fn parse_timeout_plan(args: &[String]) -> Result<TimeoutPlan, FlintError> {
+    let Some(seconds_raw) = args.first().cloned() else {
+        return Ok(TimeoutPlan {
+            seconds_raw: String::new(),
+            child_head: String::new(),
+            child_args: Vec::new(),
+        });
+    };
+    let child_head = args.get(1).cloned().unwrap_or_default();
+    let child_args = args[2.min(args.len())..].to_vec();
+    Ok(TimeoutPlan {
+        seconds_raw,
+        child_head,
+        child_args,
+    })
 }
 
 /// Interpret `cat`'s operands into the ordered input list it will execute.
@@ -2668,6 +2841,108 @@ pub(crate) fn run_builtin_with_effects(
             };
             Ok(output(Vec::new(), if success { 0 } else { 1 }, cwd))
         }
+        "which" => {
+            // Observed reference semantics: flag words are dropped, builtin
+            // operands produce a stderr note, and the status is 0 when any
+            // operand named a builtin (the builtin+unknown mix pins 0), 1
+            // when none did or no operand was given. Non-builtin operands
+            // are silent either way.
+            let operands: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
+            let mut stderr_text = String::new();
+            let mut found_builtin = false;
+            for name in &operands {
+                if FOUNDATION_BUILTINS.contains(&name.as_str()) {
+                    stderr_text.push_str(&format!("which: {name} is a Flint builtin, not a file\n"));
+                    found_builtin = true;
+                }
+            }
+            let status = if !operands.is_empty() && found_builtin { 0 } else { 1 };
+            let mut result = output(Vec::new(), status, cwd);
+            result.stderr = stderr_text.into_bytes();
+            Ok(result)
+        }
+        "type" => {
+            // Observed reference semantics: every operand reports on STDOUT
+            // (both the builtin line and `name: not found`), and the status
+            // is 0 only when every operand resolved.
+            let mut stdout_text = String::new();
+            let mut all_found = true;
+            for name in args {
+                if FOUNDATION_BUILTINS.contains(&name.as_str()) {
+                    stdout_text.push_str(&format!("{name} is a Flint builtin\n"));
+                } else {
+                    stdout_text.push_str(&format!("{name}: not found\n"));
+                    all_found = false;
+                }
+            }
+            let status = if args.is_empty() || all_found { 0 } else { 1 };
+            Ok(output(stdout_text.into_bytes(), status, cwd))
+        }
+        "sleep" => run_sleep(args, None, cwd),
+        "date" => {
+            let plan = effects.date_plan.as_ref().expect("date interpretation");
+            let now = std::time::SystemTime::now();
+            let text = match &plan.format {
+                Some(format) => render_strftime(now, format, "date", plan.utc)?,
+                None => render_strftime(now, "%a %b %e %H:%M:%S %:z %Y", "date", plan.utc)?,
+            };
+            Ok(output(format!("{text}\n").into_bytes(), 0, cwd))
+        }
+        "seq" => {
+            let plan = effects.seq_plan.as_ref().expect("seq interpretation");
+            if let Some(message) = &plan.shell_refusal {
+                let mut result = output(Vec::new(), 1, cwd);
+                result.stderr = message.clone().into_bytes();
+                return Ok(result);
+            }
+            let (start, step, end) = parse_seq_operands(&plan.operands)?;
+            let decimals = plan
+                .operands
+                .iter()
+                .map(|operand| decimals_in(operand))
+                .max()
+                .unwrap_or(0);
+            let count: i64 = if step > 0.0 {
+                if end < start {
+                    0
+                } else {
+                    ((end - start) / step).floor() as i64 + 1
+                }
+            } else if step < 0.0 {
+                if end > start {
+                    0
+                } else {
+                    ((start - end) / (-step)).floor() as i64 + 1
+                }
+            } else {
+                // A zero increment is a shell result, not an error envelope:
+                // status 1 plus the observed stderr line.
+                let mut result = output(Vec::new(), 1, cwd);
+                result.stderr = b"seq: increment must not be zero\n".to_vec();
+                return Ok(result);
+            };
+            if count > 1_000_000 {
+                return Err(FlintError::new(
+                    ErrorCode::ExecutionFailed,
+                    "seq output exceeds the 1,000,000-line builtin cap",
+                ));
+            }
+            let mut out = String::new();
+            for index in 0..count {
+                let value = start + (index as f64) * step;
+                out.push_str(&format_seq_value(value, decimals));
+                out.push('\n');
+            }
+            Ok(output(out.into_bytes(), 0, cwd))
+        }
+        // `env` prints and dispatches through the runtime (it needs the
+        // shell's environment and the capability path for children); `timeout`
+        // dispatches its child under a deadline the runtime owns.
+        "env" | "timeout" => Err(FlintError::new(
+            ErrorCode::UnsupportedConstruct,
+            format!("{name} requires runtime dispatch through FlintRuntime::execute"),
+        )
+        .construct(name)),
         "xargs" => {
             let plan = plan_xargs(args, input)?;
             let mut combined = output(Vec::new(), 0, cwd);
@@ -2711,11 +2986,203 @@ pub(crate) fn run_builtin_with_effects(
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// C43. Sleep the requested interval, in slices, so a `timeout` deadline can
+/// end the wait early. `deadline: None` sleeps the full (clamped) interval.
+///
+/// The observed reference contract: a missing operand is a status-1 shell
+/// result, an unparseable interval refuses as `ExecutionFailed`, negative
+/// values clamp to zero, and anything above 300 seconds clamps to the 300
+/// second upper bound. A deadline that fires returns exit 124 -- the
+/// convention `timeout` reports, and the only path that produces it here.
+pub(crate) fn run_sleep(
+    args: &[String],
+    deadline: Option<std::time::Instant>,
+    cwd: &Path,
+) -> Result<BuiltinOutput, FlintError> {
+    let Some(raw) = args.first() else {
+        let mut result = output(Vec::new(), 1, cwd);
+        result.stderr = b"sleep: missing operand\n".to_vec();
+        return Ok(result);
+    };
+    let text = raw.strip_suffix('s').unwrap_or(raw);
+    let seconds: f64 = text.parse().map_err(|_| {
+        FlintError::new(
+            ErrorCode::ExecutionFailed,
+            format!("sleep: invalid time interval: {raw}"),
+        )
+    })?;
+    let seconds = seconds.clamp(0.0, 300.0);
+    let start = std::time::Instant::now();
+    loop {
+        let elapsed = start.elapsed().as_secs_f64();
+        if elapsed >= seconds {
+            break;
+        }
+        if let Some(deadline) = deadline {
+            if std::time::Instant::now() >= deadline {
+                return Ok(output(Vec::new(), 124, cwd));
+            }
+        }
+        let remaining = seconds - elapsed;
+        let slice = remaining.min(0.05);
+        std::thread::sleep(std::time::Duration::from_secs_f64(slice));
+    }
+    Ok(output(Vec::new(), 0, cwd))
+}
+
+/// One piece of a strftime-style format: either a chrono specifier (already
+/// validated against the supported set) or the nanoseconds field, which has
+/// no chrono specifier and is rendered directly.
+enum StrftimePiece {
+    Chrono(String),
+    Nanos,
+}
+
+/// Translate a user `+FORMAT` into renderable pieces, refusing any specifier
+/// outside the supported set with the tool's observed refusal shape
+/// (`date does not support %Q`). The set covers everything the executed
+/// reference matrices use plus the pieces the default formats need.
+fn translate_strftime(format: &str, tool: &str) -> Result<Vec<StrftimePiece>, FlintError> {
+    let mut pieces = Vec::new();
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            pieces.push(StrftimePiece::Chrono(c.to_string()));
+            continue;
+        }
+        let Some(spec) = chars.next() else {
+            return Err(FlintError::new(
+                ErrorCode::UnsupportedConstruct,
+                format!("{tool} does not support %"),
+            ));
+        };
+        match spec {
+            'Y' | 'm' | 'd' | 'H' | 'M' | 'S' | 'a' | 'b' | 'e' | 'z' | 'Z' => {
+                pieces.push(StrftimePiece::Chrono(format!("%{spec}")));
+            }
+            ':' => match chars.next() {
+                Some('z') => pieces.push(StrftimePiece::Chrono("%:z".into())),
+                _ => {
+                    return Err(FlintError::new(
+                        ErrorCode::UnsupportedConstruct,
+                        format!("{tool} does not support %:"),
+                    ));
+                }
+            },
+            '.' => {
+                let mut digits = String::new();
+                while let Some(d) = chars.peek() {
+                    if d.is_ascii_digit() {
+                        digits.push(*d);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                match chars.next() {
+                    Some('f') => pieces.push(StrftimePiece::Chrono(format!("%.{digits}f"))),
+                    _ => {
+                        return Err(FlintError::new(
+                            ErrorCode::UnsupportedConstruct,
+                            format!("{tool} does not support %."),
+                        ));
+                    }
+                }
+            }
+            'N' => pieces.push(StrftimePiece::Nanos),
+            '%' => pieces.push(StrftimePiece::Chrono("%%".into())),
+            other => {
+                return Err(FlintError::new(
+                    ErrorCode::UnsupportedConstruct,
+                    format!("{tool} does not support %{other}"),
+                ));
+            }
+        }
+    }
+    Ok(pieces)
+}
+
+/// Render `format` against `time`, in UTC when `utc` else the shell's local
+/// zone. Used by `date` and by `ls --time-style=+FORMAT`.
+pub(crate) fn render_strftime(
+    time: std::time::SystemTime,
+    format: &str,
+    tool: &str,
+    utc: bool,
+) -> Result<String, FlintError> {
+    let pieces = translate_strftime(format, tool)?;
+    let dt: chrono::DateTime<chrono::FixedOffset> = if utc {
+        chrono::DateTime::<chrono::Utc>::from(time).fixed_offset()
+    } else {
+        chrono::DateTime::<chrono::Local>::from(time).fixed_offset()
+    };
+    let mut out = String::new();
+    for piece in pieces {
+        match piece {
+            StrftimePiece::Chrono(spec) => out.push_str(&dt.format(&spec).to_string()),
+            StrftimePiece::Nanos => out.push_str(&format!("{:09}", dt.timestamp_subsec_nanos())),
+        }
+    }
+    Ok(out)
+}
+
+/// Parse `seq`'s 1-3 operands into (start, step, end). An unparseable operand
+/// refuses as `ExecutionFailed` with the observed message.
+fn parse_seq_operands(operands: &[String]) -> Result<(f64, f64, f64), FlintError> {
+    let numbers: Vec<f64> = operands
+        .iter()
+        .map(|operand| {
+            operand.parse::<f64>().map_err(|_| {
+                FlintError::new(ErrorCode::ExecutionFailed, "seq: invalid numeric operand")
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(match numbers.len() {
+        1 => (1.0, 1.0, numbers[0]),
+        2 => (numbers[0], 1.0, numbers[1]),
+        _ => (numbers[0], numbers[1], numbers[2]),
+    })
+}
+
+/// Decimal places after the '.' in an operand as written; drives `seq`'s
+/// output precision so `seq 0 0.5 1` renders `0`, `0.5`, `1`.
+fn decimals_in(text: &str) -> usize {
+    match text.split_once('.') {
+        Some((_, fraction)) => fraction.len(),
+        None => 0,
+    }
+}
+
+/// Render one `seq` value with the operands' precision, then trim trailing
+/// zeros and a trailing dot so integral values print as integers.
+fn format_seq_value(value: f64, decimals: usize) -> String {
+    let text = format!("{:.*}", decimals, value);
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        text
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LsOptions {
     all: bool,
     almost_all: bool,
     directory: bool,
+    /// C38: `-l`/`--long` long-format rows.
+    long: bool,
+    /// C38: `-t` newest-first ordering.
+    time_sort: bool,
+    /// C38: `--time-style=full-iso` or `+FORMAT`; `locale` is refused at
+    /// parse with the observed supported-list message.
+    time_style: Option<LsTimeStyle>,
+}
+
+/// The `--time-style` renderings ls supports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LsTimeStyle {
+    FullIso,
+    Format(String),
 }
 
 fn parse_ls_args(args: &[String]) -> Result<(LsOptions, Vec<String>), FlintError> {
@@ -2725,6 +3192,31 @@ fn parse_ls_args(args: &[String]) -> Result<(LsOptions, Vec<String>), FlintError
     for arg in args {
         if options_enabled && arg == "--" {
             options_enabled = false;
+            continue;
+        }
+        if options_enabled && arg == "--time-style=locale" {
+            return Err(FlintError::new(
+                ErrorCode::UnsupportedConstruct,
+                "Flint does not support ls --time-style=locale; supported: full-iso or +FORMAT; rewrite using the supported batch-shell subset",
+            ));
+        }
+        if options_enabled && arg.starts_with("--time-style=") {
+            let value = arg["--time-style=".len()..].to_string();
+            options.time_style = Some(if value == "full-iso" {
+                LsTimeStyle::FullIso
+            } else if let Some(spec) = value.strip_prefix('+') {
+                // Validate the strftime set now so an unknown specifier
+                // refuses at parse, exactly as the date refusal does.
+                translate_strftime(spec, "ls")?;
+                LsTimeStyle::Format(spec.to_string())
+            } else {
+                return Err(FlintError::new(
+                    ErrorCode::UnsupportedConstruct,
+                    format!(
+                        "Flint does not support ls --time-style={value}; supported: full-iso or +FORMAT; rewrite using the supported batch-shell subset"
+                    ),
+                ));
+            });
             continue;
         }
         if options_enabled && arg == "-a" {
@@ -2739,11 +3231,20 @@ fn parse_ls_args(args: &[String]) -> Result<(LsOptions, Vec<String>), FlintError
             options.directory = true;
             continue;
         }
-        if options_enabled && matches!(arg.as_str(), "--all" | "--almost-all" | "--directory") {
+        if options_enabled && arg == "-l" {
+            options.long = true;
+            continue;
+        }
+        if options_enabled && arg == "-t" {
+            options.time_sort = true;
+            continue;
+        }
+        if options_enabled && matches!(arg.as_str(), "--all" | "--almost-all" | "--directory" | "--long") {
             match arg.as_str() {
                 "--all" => options.all = true,
                 "--almost-all" => options.almost_all = true,
                 "--directory" => options.directory = true,
+                "--long" => options.long = true,
                 _ => unreachable!(),
             }
             continue;
@@ -2754,8 +3255,17 @@ fn parse_ls_args(args: &[String]) -> Result<(LsOptions, Vec<String>), FlintError
                     'a' => options.all = true,
                     'A' => options.almost_all = true,
                     'd' => options.directory = true,
+                    'l' => options.long = true,
+                    't' => options.time_sort = true,
                     '1' => {}
-                    _ => return Err(unsupported_option(arg)),
+                    _ => {
+                        return Err(FlintError::new(
+                            ErrorCode::UnsupportedConstruct,
+                            format!(
+                                "Flint does not support ls flag {arg} (supported: -a --all -A --almost-all -l --long -d --directory -t -1); rewrite using the supported batch-shell subset"
+                            ),
+                        ));
+                    }
                 }
             }
             continue;
@@ -2771,10 +3281,10 @@ fn run_ls(
     cwd: &Path,
     filesystem: &FileSystem,
 ) -> Result<BuiltinOutput, FlintError> {
-    let options = *options;
+    let options = options.clone();
     let targets = interpreted_targets.to_vec();
 
-    let mut files = Vec::new();
+    let mut files: Vec<(String, Option<std::fs::Metadata>)> = Vec::new();
     let mut directories = Vec::new();
     let mut stderr = Vec::new();
     for target in targets {
@@ -2782,35 +3292,64 @@ fn run_ls(
             Ok(metadata) if metadata.is_dir() && !options.directory => {
                 directories.push(target);
             }
-            Ok(_) => files.push(target),
+            Ok(metadata) => files.push((target, Some(metadata))),
             Err(_) => stderr.push(format!(
                 "ls: cannot access '{target}': No such file or directory"
             )),
         }
     }
 
-    files.sort();
+    // `-t` orders newest-first; the name breaks ties. Byte-order sort is the
+    // default everywhere else (the observed Alpha/Beta/delta/gamma order).
+    let order_entries = |entries: &mut Vec<(String, Option<std::fs::Metadata>)>| {
+        if options.time_sort {
+            entries.sort_by(|(a, a_meta), (b, b_meta)| {
+                let a_time = a_meta.as_ref().and_then(|m| m.modified().ok());
+                let b_time = b_meta.as_ref().and_then(|m| m.modified().ok());
+                b_time.cmp(&a_time).then_with(|| a.cmp(b))
+            });
+        } else {
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        }
+    };
+    order_entries(&mut files);
     directories.sort();
+
     let section_count = usize::from(!files.is_empty()) + directories.len();
     let labelled = section_count > 1;
-    let mut sections = Vec::new();
+    let mut sections: Vec<(Option<String>, Vec<String>)> = Vec::new();
     if !files.is_empty() {
-        sections.push((None, files));
+        let mut rows = Vec::new();
+        for (name, metadata) in &files {
+            rows.push(render_ls_entry(name, metadata.as_ref(), &options)?);
+        }
+        sections.push((None, rows));
     }
     for directory in directories {
-        let mut entries = filesystem
+        let mut entries: Vec<(String, Option<std::fs::Metadata>)> = filesystem
             .read_dir(cwd, Path::new(&directory))?
             .into_iter()
             .filter_map(|entry| entry.file_name().map(|name| name.to_string_lossy().into_owned()))
             .filter(|name| {
                 options.all || options.almost_all || !name.starts_with('.')
             })
-            .collect::<Vec<_>>();
+            .map(|name| {
+                let path = Path::new(&directory).join(&name);
+                let metadata = filesystem.metadata(cwd, &path).ok();
+                (name, metadata)
+            })
+            .collect();
         if options.all {
-            entries.extend([String::from("."), String::from("..")]);
+            let dot = filesystem.metadata(cwd, Path::new(&directory)).ok();
+            entries.push((String::from("."), dot.clone()));
+            entries.push((String::from(".."), dot));
         }
-        entries.sort();
-        sections.push((labelled.then_some(directory), entries));
+        order_entries(&mut entries);
+        let mut rows = Vec::new();
+        for (name, metadata) in &entries {
+            rows.push(render_ls_entry(name, metadata.as_ref(), &options)?);
+        }
+        sections.push((labelled.then_some(directory.clone()), rows));
     }
 
     let mut out = String::new();
@@ -2833,6 +3372,49 @@ fn run_ls(
         result.stderr = format!("{}\n", stderr.join("\n")).into_bytes();
     }
     Ok(result)
+}
+
+/// One ls entry: a plain name, or a `-l` row in the observed reference shape
+/// `{mode} ? ? ? {size} {date} {name}`. Directories report size 0; the
+/// executable bit comes from a case-insensitive Windows-executable extension
+/// (the observed `tool.CMD` row).
+fn render_ls_entry(
+    name: &str,
+    metadata: Option<&std::fs::Metadata>,
+    options: &LsOptions,
+) -> Result<String, FlintError> {
+    let Some(metadata) = metadata else {
+        return Ok(name.to_string());
+    };
+    if !options.long {
+        return Ok(name.to_string());
+    }
+    let is_dir = metadata.is_dir();
+    let executable = !is_dir && executable_by_extension(name);
+    let type_char = if is_dir { 'd' } else { '-' };
+    let permission = if is_dir || executable { "rwx" } else { "rw-" };
+    let size = if is_dir { 0 } else { metadata.len() };
+    let modified = metadata
+        .modified()
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let rendered = match &options.time_style {
+        None => render_strftime(modified, "%b %e %H:%M", "ls", false)?,
+        Some(LsTimeStyle::FullIso) => render_strftime(modified, "%Y-%m-%d %H:%M:%S%.9f %z", "ls", false)?,
+        Some(LsTimeStyle::Format(spec)) => render_strftime(modified, spec, "ls", false)?,
+    };
+    Ok(format!("{type_char}{permission}?????? ? ? ? {size} {rendered} {name}"))
+}
+
+/// Windows executable extensions, matched case-insensitively: the observed
+/// `tool.CMD` row renders `-rwx` while `.txt` and `.bin` stay `-rw-`.
+fn executable_by_extension(name: &str) -> bool {
+    matches!(
+        Path::new(name)
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+            .as_deref(),
+        Some("cmd" | "bat" | "exe" | "com")
+    )
 }
 
 #[cfg(test)]
