@@ -758,6 +758,15 @@ pub(crate) struct GrepPlan {
     pub(crate) before: usize,
     pub(crate) include: Vec<String>,
     pub(crate) exclude_dir: Vec<String>,
+    /// C55: `-o` emits each non-empty match span.
+    pub(crate) only_matching: bool,
+    /// C55: `-l` names matching sources and counts FILES for status.
+    pub(crate) files_with_matches: bool,
+    /// C55: `-h` suppresses the filename prefix.
+    pub(crate) no_prefix: bool,
+    /// C55: `-E` passes the pattern through as ERE (with the observed
+    /// backreference refusal); the default and `-G` dialect is BRE.
+    pub(crate) extended: bool,
     pub(crate) pattern: Option<String>,
     pub(crate) paths: Vec<String>,
 }
@@ -1513,11 +1522,125 @@ fn parse_cd_target(args: &[String], home: Option<&str>) -> String {
         .unwrap_or_else(|| ".".to_string())
 }
 
+/// The observed CD grep supported-flag list, verbatim from the executed
+/// C55 receipt (g4/g5). `--exclude` is deliberately absent: it is dead code
+/// in the reference (the flag guard refuses it before grep() runs), so ST
+/// refuses it too instead of honoring the unreachable parser intent.
+const GREP_SUPPORTED_FLAGS: &str = "-i --ignore-case -v --invert-match -n --line-number -c --count -l --files-with-matches -h --no-filename -r -R --recursive --exclude-dir --include -E --extended-regexp -F --fixed-strings -G --basic-regexp -A --after-context -B --before-context -C --context -o --only-matching -a --text";
+
+fn grep_flag_refusal(arg: &str) -> FlintError {
+    let construct = format!("grep flag {arg} (supported: {GREP_SUPPORTED_FLAGS})");
+    FlintError::new(
+        ErrorCode::UnsupportedConstruct,
+        format!(
+            "Flint does not support {construct}; rewrite using the supported batch-shell subset"
+        ),
+    )
+    .construct(construct)
+}
+
+fn grep_count_refusal(flag: &str) -> FlintError {
+    let construct = format!("grep {flag} with a non-numeric count");
+    FlintError::new(
+        ErrorCode::UnsupportedConstruct,
+        format!(
+            "Flint does not support {construct}; rewrite using the supported batch-shell subset"
+        ),
+    )
+    .construct(construct)
+}
+
+fn parse_grep_count(text: &str, flag: &str) -> Result<usize, FlintError> {
+    if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        if let Ok(count) = text.parse::<usize>() {
+            return Ok(count);
+        }
+    }
+    Err(grep_count_refusal(flag))
+}
+
+/// C55 dialect rows (a1/a2/a6): the default and `-G` dialect is BRE, so the
+/// unescaped `( ) { } + ? |` metacharacters are literals and the escaped
+/// `\(+\){+}...` forms are the ERE operators. Translate BRE to the ERE
+/// syntax the regex crate compiles.
+fn bre_to_ere(pattern: &str) -> String {
+    let mut out = String::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some(next) if matches!(next, '(' | ')' | '{' | '}' | '+' | '?' | '|') => {
+                    chars.next();
+                    out.push(next);
+                }
+                Some(next) => {
+                    chars.next();
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            }
+            continue;
+        }
+        if matches!(ch, '(' | ')' | '{' | '}' | '+' | '?' | '|') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// C55 a4: `-E` refuses backreferences with the observed construct.
+fn find_backreference(pattern: &str) -> Option<char> {
+    let bytes = pattern.as_bytes();
+    for index in 0..bytes.len().saturating_sub(1) {
+        if bytes[index] == b'\\'
+            && bytes[index + 1].is_ascii_digit()
+            && bytes[index + 1] != b'0'
+        {
+            return Some(bytes[index + 1] as char);
+        }
+    }
+    None
+}
+
+/// `-F -o` spans: non-overlapping fixed-string occurrences, ASCII
+/// case-insensitive when `-i` is set.
+fn fixed_spans(needle: &str, hay: &str, insensitive: bool) -> Vec<(usize, usize)> {
+    let needle_bytes = needle.as_bytes();
+    let hay_bytes = hay.as_bytes();
+    let mut spans = Vec::new();
+    if needle_bytes.is_empty() {
+        return spans;
+    }
+    let mut start = 0usize;
+    while start + needle_bytes.len() <= hay_bytes.len() {
+        let candidate = &hay_bytes[start..start + needle_bytes.len()];
+        let hit = if insensitive {
+            candidate
+                .iter()
+                .zip(needle_bytes)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        } else {
+            candidate == needle_bytes
+        };
+        if hit {
+            spans.push((start, start + needle_bytes.len()));
+            start += needle_bytes.len();
+        } else {
+            start += 1;
+        }
+    }
+    spans
+}
+
 fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
     // C54: combined short flags (`-rn`, `-rc`) are observed CD run forms;
     // `A`/`B`/`C` take a context length attached (`-A1`) or as the next
-    // argument (`-A 1`). `--include=`/`--exclude-dir=` carry the recursive
-    // filters. Unknown options still refuse, and `--` stays refused.
+    // argument (`-A 1`). C55 pins the full observed surface: `-o`, `-l`,
+    // `-h`, the -E/-F/-G dialects, and the verbatim refusal for anything
+    // outside the advertised list — including `--exclude`, which is dead
+    // code in the CD reference (g4/g5) and must refuse, not filter.
     let mut plan = GrepPlan {
         number: false,
         insensitive: false,
@@ -1530,6 +1653,10 @@ fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
         before: 0,
         include: Vec::new(),
         exclude_dir: Vec::new(),
+        only_matching: false,
+        files_with_matches: false,
+        no_prefix: false,
+        extended: false,
         pattern: None,
         paths: Vec::new(),
     };
@@ -1537,12 +1664,62 @@ fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
     let mut index = 0usize;
     while index < args.len() {
         let value = args[index].as_str();
+        let mut consumed_next = false;
         if let Some(rest) = value.strip_prefix("--include=") {
             plan.include.push(rest.to_string());
+        } else if value == "--include" {
+            match args.get(index + 1) {
+                Some(next) => {
+                    plan.include.push(next.clone());
+                    consumed_next = true;
+                }
+                None => return Err(grep_flag_refusal(value)),
+            }
         } else if let Some(rest) = value.strip_prefix("--exclude-dir=") {
             plan.exclude_dir.push(rest.to_string());
+        } else if value == "--exclude-dir" {
+            match args.get(index + 1) {
+                Some(next) => {
+                    plan.exclude_dir.push(next.clone());
+                    consumed_next = true;
+                }
+                None => return Err(grep_flag_refusal(value)),
+            }
+        } else if value == "--ignore-case" {
+            plan.insensitive = true;
+        } else if value == "--invert-match" {
+            plan.invert = true;
+        } else if value == "--line-number" {
+            plan.number = true;
+        } else if value == "--count" {
+            plan.count = true;
+        } else if value == "--files-with-matches" {
+            plan.files_with_matches = true;
+        } else if value == "--no-filename" {
+            plan.no_prefix = true;
+        } else if value == "--recursive" {
+            plan.recursive = true;
+        } else if value == "--extended-regexp" {
+            plan.extended = true;
+        } else if value == "--fixed-strings" {
+            plan.fixed = true;
+        } else if value == "--basic-regexp" {
+            // The basic dialect is the default translation.
+        } else if value == "--only-matching" {
+            plan.only_matching = true;
+        } else if value == "--text" {
+            plan.text_mode = true;
+        } else if let Some(rest) = value.strip_prefix("--after-context=") {
+            plan.after = parse_grep_count(rest, "--after-context")?;
+        } else if let Some(rest) = value.strip_prefix("--before-context=") {
+            plan.before = parse_grep_count(rest, "--before-context")?;
+        } else if let Some(rest) = value.strip_prefix("--context=") {
+            let count = parse_grep_count(rest, "--context")?;
+            plan.after = count;
+            plan.before = count;
         } else if value.starts_with("--") {
-            return Err(unsupported_option(value));
+            // C55 g4/g5: refused with the verbatim observed construct.
+            return Err(grep_flag_refusal(value));
         } else if value.starts_with('-') && value.len() > 1 {
             let chars: Vec<char> = value.chars().skip(1).collect();
             let mut cursor = 0usize;
@@ -1551,33 +1728,39 @@ fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
                     'n' => plan.number = true,
                     'i' => plan.insensitive = true,
                     'v' => plan.invert = true,
-                    'E' => {}
+                    'E' => plan.extended = true,
                     'F' => plan.fixed = true,
-                    'r' => plan.recursive = true,
+                    'G' => {}
+                    'R' | 'r' => plan.recursive = true,
                     'c' => plan.count = true,
                     'a' => plan.text_mode = true,
+                    'o' => plan.only_matching = true,
+                    'l' => plan.files_with_matches = true,
+                    'h' => plan.no_prefix = true,
                     'A' | 'B' | 'C' => {
+                        let flag = chars[cursor];
                         let rest: String = chars[cursor + 1..].iter().collect();
                         let (count, ate_next) = if !rest.is_empty() {
                             if !rest.bytes().all(|byte| byte.is_ascii_digit()) {
-                                return Err(unsupported_option(value));
+                                return Err(grep_count_refusal(&format!("-{flag}")));
                             }
                             (
                                 rest.parse::<usize>()
-                                    .map_err(|_| unsupported_option(value))?,
+                                    .map_err(|_| grep_count_refusal(&format!("-{flag}")))?,
                                 false,
                             )
                         } else {
                             match args.get(index + 1) {
-                                Some(next) => (
-                                    next.parse::<usize>()
-                                        .map_err(|_| unsupported_option(value))?,
-                                    true,
-                                ),
-                                None => return Err(unsupported_option(value)),
+                                Some(next) => match next.parse::<usize>() {
+                                    Ok(count) => (count, true),
+                                    Err(_) => {
+                                        return Err(grep_count_refusal(&format!("-{flag}")))
+                                    }
+                                },
+                                None => return Err(grep_flag_refusal(value)),
                             }
                         };
-                        match chars[cursor] {
+                        match flag {
                             'A' => plan.after = count,
                             'B' => plan.before = count,
                             _ => {
@@ -1586,11 +1769,11 @@ fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
                             }
                         }
                         if ate_next {
-                            index += 1;
+                            consumed_next = true;
                         }
                         break;
                     }
-                    _ => return Err(unsupported_option(value)),
+                    _ => return Err(grep_flag_refusal(value)),
                 }
                 cursor += 1;
             }
@@ -1600,7 +1783,7 @@ fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
         } else {
             plan.paths.push(value.to_string());
         }
-        index += 1;
+        index += consumed_next as usize + 1;
     }
     Ok(plan)
 }
@@ -2507,18 +2690,41 @@ pub(crate) fn run_builtin_with_effects(
                     return Ok(output_with_stderr(b"grep: missing pattern\n".to_vec(), 1, cwd))
                 }
             };
-            let expanded = if plan.insensitive {
-                format!("(?i){pattern}")
-            } else {
-                pattern.clone()
-            };
             let regex = if plan.fixed {
                 None
             } else {
-                Some(
-                    Regex::new(&expanded)
-                        .map_err(|e| FlintError::new(ErrorCode::ParseError, e.to_string()))?,
-                )
+                if plan.extended {
+                    if let Some(digit) = find_backreference(pattern) {
+                        let construct =
+                            format!("grep -E backreference {digit} (no backreference support)");
+                        return Err(FlintError::new(
+                            ErrorCode::UnsupportedConstruct,
+                            format!(
+                                "Flint does not support grep -E backreference \\{digit} (no backreference support); rewrite using the supported batch-shell subset"
+                            ),
+                        )
+                        .construct(construct));
+                    }
+                }
+                // C55 a1/a2/a6: the default dialect is BRE; -E passes through.
+                let source = if plan.extended {
+                    pattern.clone()
+                } else {
+                    bre_to_ere(pattern)
+                };
+                let expanded = if plan.insensitive {
+                    format!("(?i){source}")
+                } else {
+                    source
+                };
+                // C55 a7: an invalid pattern is the observed ExecutionFailed
+                // refusal carrying the regex crate's parse error.
+                Some(Regex::new(&expanded).map_err(|e| {
+                    FlintError::new(
+                        ErrorCode::ExecutionFailed,
+                        format!("grep: invalid regex: {e}"),
+                    )
+                })?)
             };
             let line_matches = |line: &[u8]| -> bool {
                 let text = String::from_utf8_lossy(line);
@@ -2658,6 +2864,20 @@ pub(crate) fn run_builtin_with_effects(
                             }
                         }
                     } else {
+                        // C55 g1: `--include` filters explicit file operands
+                        // by basename glob exactly like walk entries; a
+                        // filtered operand produces no source and no target.
+                        if !plan.include.is_empty() {
+                            let base =
+                                p.file_name().and_then(|name| name.to_str()).unwrap_or("");
+                            if !plan
+                                .include
+                                .iter()
+                                .any(|pattern| crate::search::wildcard(pattern, base))
+                            {
+                                continue;
+                            }
+                        }
                         // Embedded counts a metadata-valid target for prefix
                         // selection even if its later open/read fails. Keep
                         // that distinction from missing and directory
@@ -2682,10 +2902,12 @@ pub(crate) fn run_builtin_with_effects(
             // leaves only one searchable target does not force a filename
             // prefix onto that remaining target. Recursive mode always
             // prefixes (CD T01/T04).
-            let show_names = plan.recursive || searchable_targets > 1;
+            let show_names = !plan.no_prefix && (plan.recursive || searchable_targets > 1);
             let mut out = Vec::new();
             let mut matched_any = false;
-            for source in sources {
+            // C55 f4: the `--` separator state is global across sources.
+            let mut prev_group: Option<(usize, usize)> = None;
+            for (source_index, source) in sources.iter().enumerate() {
                 let lines: Vec<&[u8]> =
                     source.bytes.split_inclusive(|b| *b == b'\n').collect();
                 let selected: Vec<usize> = lines
@@ -2708,6 +2930,20 @@ pub(crate) fn run_builtin_with_effects(
                     matched_any |= !selected.is_empty();
                     continue;
                 }
+                if plan.files_with_matches {
+                    // C55 c1-c6: `-l` names each source with a selection —
+                    // `(standard input)` for stdin (c3), matching binaries
+                    // named like text (c5) — and its status counts FILES
+                    // (c4: no match is status 1 with no output).
+                    if !selected.is_empty() {
+                        let name =
+                            source.display.as_deref().unwrap_or(source.binary_name.as_str());
+                        out.extend_from_slice(name.as_bytes());
+                        out.push(b'\n');
+                        matched_any = true;
+                    }
+                    continue;
+                }
                 let is_binary = !plan.text_mode && source.bytes.contains(&0);
                 if is_binary {
                     if !selected.is_empty() {
@@ -2716,6 +2952,50 @@ pub(crate) fn run_builtin_with_effects(
                         );
                         matched_any = true;
                     }
+                    continue;
+                }
+                if plan.only_matching {
+                    // C55 b1-b6: `-o` emits each non-empty match span and
+                    // ignores context entirely (b3); a zero-length match
+                    // still selects its line but emits nothing (b6); `-c`
+                    // already counted selected lines above (b4).
+                    for &index in &selected {
+                        let raw = String::from_utf8_lossy(lines[index]);
+                        let text = raw.trim_end_matches('\n');
+                        if let Some(re) = &regex {
+                            for found in re.find_iter(text) {
+                                if found.is_empty() {
+                                    continue;
+                                }
+                                if show_names {
+                                    if let Some(display) = &source.display {
+                                        out.extend_from_slice(display.as_bytes());
+                                        out.push(b':');
+                                    }
+                                }
+                                if plan.number {
+                                    out.extend(format!("{}:", index + 1).as_bytes());
+                                }
+                                out.extend_from_slice(found.as_str().as_bytes());
+                                out.push(b'\n');
+                            }
+                        } else {
+                            for (start, end) in fixed_spans(pattern, text, plan.insensitive) {
+                                if show_names {
+                                    if let Some(display) = &source.display {
+                                        out.extend_from_slice(display.as_bytes());
+                                        out.push(b':');
+                                    }
+                                }
+                                if plan.number {
+                                    out.extend(format!("{}:", index + 1).as_bytes());
+                                }
+                                out.extend_from_slice(text[start..end].as_bytes());
+                                out.push(b'\n');
+                            }
+                        }
+                    }
+                    matched_any |= !selected.is_empty();
                     continue;
                 }
                 if plan.after == 0 && plan.before == 0 {
@@ -2745,10 +3025,21 @@ pub(crate) fn run_builtin_with_effects(
                             _ => groups.push((start, end)),
                         }
                     }
-                    for (position, &(start, end)) in groups.iter().enumerate() {
-                        if position > 0 {
+                    for &(start, end) in groups.iter() {
+                        // C55 f1-f5: the `--` separator logic is global across
+                        // the whole output stream — disjoint groups separate
+                        // (f1), touching windows merge (f2), and the
+                        // separator carries across files (f4).
+                        let needs_separator = match prev_group {
+                            Some((prev_source, prev_end)) => {
+                                prev_source != source_index || start > prev_end + 1
+                            }
+                            None => false,
+                        };
+                        if needs_separator {
                             out.extend_from_slice(b"--\n");
                         }
+                        prev_group = Some((source_index, end));
                         for index in start..=end {
                             let is_selected = selected.contains(&index);
                             if show_names {

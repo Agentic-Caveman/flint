@@ -123,7 +123,6 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
     let cases = [
         "printf %q value",
         "cat --bad",
-        "grep --bad pattern",
         "mkdir --bad",
         "rm --bad",
         "cp --bad",
@@ -215,5 +214,23 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
     assert!(
         error.message.contains("find does not support --bad"),
         "{error:?}"
+    );
+
+    // C55: grep is the second exception to the unlisted-option sweep. The
+    // executed reference refuses unknown flags with the owned-surface
+    // construct listing the supported set — the same refusal the g4/g5 rows
+    // pin for `--exclude`, which is dead code behind the flag guard.
+    let result = host
+        .runtime()
+        .execute(request("grep --bad pattern", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Failed, "grep --bad");
+    let error = result.runtime_error.unwrap();
+    assert_eq!(error.code, ErrorCode::UnsupportedConstruct, "grep --bad");
+    assert_eq!(
+        error.message,
+        "Flint does not support grep flag --bad (supported: -i --ignore-case -v --invert-match -n --line-number -c --count -l --files-with-matches -h --no-filename -r -R --recursive --exclude-dir --include -E --extended-regexp -F --fixed-strings -G --basic-regexp -A --after-context -B --before-context -C --context -o --only-matching -a --text); rewrite using the supported batch-shell subset",
+        "grep --bad"
     );
 }
