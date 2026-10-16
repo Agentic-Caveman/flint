@@ -1415,12 +1415,13 @@ async fn findstr_remains_an_external_capability_candidate() {
 async fn granted_genuine_externals_run_whatever_their_spelling() {
     // Legitimate external programs stay eligible for explicit capability
     // resolution regardless of casing or executable suffix: `powershell.exe`
-    // is a real host (never a refused cmdlet), `sed` is an ordinary utility
-    // absent from the builtin registry, `findstr` is a real Windows
+    // is a real host (never a refused cmdlet), `robocopy` is a real Windows
+    // utility outside the builtin registry, `findstr` is a real Windows
     // executable, and `Tool.exe` proves an uppercase, suffixed registry name
-    // is not malformed metadata.
+    // is not malformed metadata. (`sed` and `awk` left this list in C57:
+    // owned builtins outrank grants, pinned in the c15 and c57 tests.)
     let executable = std::env::current_exe().unwrap();
-    for command in ["powershell.exe", "sed", "findstr", "Tool.exe"] {
+    for command in ["powershell.exe", "robocopy", "findstr", "Tool.exe"] {
         let workspace = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let registry = serde_json::json!({
@@ -1988,15 +1989,17 @@ async fn c15_alias_family_preserves_the_grant_and_execution_paths() {
             // Real acquisition evidence: the resolver knows these tools exist.
             resolution: CapabilityResolution::KnownUnavailable(CapabilityRequest {
                 execution_id: "c15".into(),
-                command: "sed".into(),
+                command: "robocopy".into(),
             }),
         },
         Arc::new(Mutex::new(Vec::new())),
     );
 
     // Half one: a real known-but-not-granted capability still asks for a grant,
-    // because a redirect must not swallow the approval path.
-    for script in ["sed -n 1p notes.txt", "ripgrep needle ."] {
+    // because a redirect must not swallow the approval path. (`sed` left this
+    // list in C57: it is an owned builtin now, so an ungranted invocation is
+    // an owned shell result rather than a capability denial — pinned below.)
+    for script in ["robocopy src dst", "ripgrep needle ."] {
         let result = runtime
             .execute(request(script, workspace.path(), state.path()))
             .await
@@ -2064,6 +2067,54 @@ async fn c15_alias_family_preserves_the_grant_and_execution_paths() {
     assert_eq!(result.outcome, ExecutionOutcome::Denied, "{result:?}");
     assert_eq!(result.runtime_error.unwrap().code, ErrorCode::PolicyDenied);
     assert!(result.stdout.retained.is_empty());
+
+    // C57: sed and awk are owned builtins too. An old external grant must not
+    // externalize an owned head — the builtin wins and the grant stays unused
+    // (the same precedence the C53 curl block pins for owned refusals).
+    let sed_workspace = tempfile::tempdir().unwrap();
+    let sed_state = tempfile::tempdir().unwrap();
+    let sed_registry = serde_json::json!({
+        "schemaVersion": 1,
+        "commands": {
+            "sed": {
+                "executable": executable,
+                "sha256": file_sha256(&executable),
+                "environment": { "FLINT_EXTERNAL_PROBE": "1" }
+            }
+        }
+    });
+    std::fs::write(
+        sed_state.path().join("capabilities-v1.json"),
+        serde_json::to_vec(&sed_registry).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        sed_workspace.path().join("data.txt"),
+        b"alpha 12\nbeta 7\ngamma 25\n",
+    )
+    .unwrap();
+    let sed_host = LocalHost::open(LocalHostOptions {
+        workspace_root: sed_workspace.path().into(),
+        state_root: sed_state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    let sed_result = sed_host
+        .runtime()
+        .execute(request(
+            "sed 's/a/@/g' data.txt",
+            sed_workspace.path(),
+            sed_state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sed_result.outcome, ExecutionOutcome::Completed, "{sed_result:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&sed_result.stdout.retained),
+        "@lph@ 12\nbet@ 7\ng@mm@ 25\n"
+    );
 }
 
 /// K02 (G-02): the standalone `CapabilityRegistry` was removed as dead

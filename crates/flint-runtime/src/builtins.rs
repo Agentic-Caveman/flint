@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "text_coreutils.rs"]
 mod text_coreutils;
+#[path = "sed_awk.rs"]
+mod sed_awk;
 
 pub const FOUNDATION_BUILTINS: &[&str] = &[
     "printf",
@@ -74,6 +76,9 @@ pub const FOUNDATION_BUILTINS: &[&str] = &[
     // C46 process inspection and scoped signaling.
     "ps",
     "kill",
+    // C57/C58 owned language boundaries.
+    "sed",
+    "awk",
 ];
 
 #[derive(Debug, Clone)]
@@ -218,7 +223,7 @@ fn output_with_stderr(stderr: Vec<u8>, code: i32, cwd: &Path) -> BuiltinOutput {
 /// first operand of `head a b` are both targets that such a heuristic can miss.
 /// This value is computed before the builtin runs, then the same value is fed
 /// to authorization and execution.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct BuiltinEffects {
     pub(crate) reads: Vec<String>,
     pub(crate) writes: Vec<String>,
@@ -239,6 +244,8 @@ pub(crate) struct BuiltinEffects {
     pub(crate) cut_plan: Option<text_coreutils::CutPlan>,
     pub(crate) tr_plan: Option<text_coreutils::TrPlan>,
     pub(crate) tee_plan: Option<text_coreutils::TeePlan>,
+    pub(crate) sed_plan: Option<sed_awk::SedInvocation>,
+    pub(crate) awk_plan: Option<sed_awk::AwkInvocation>,
     pub(crate) grep_plan: Option<GrepPlan>,
     pub(crate) ls_plan: Option<LsPlan>,
     pub(crate) mkdir_plan: Option<MkdirPlan>,
@@ -1288,6 +1295,33 @@ pub(crate) fn interpret_builtin_effects_with_home(
         // C46: ps observes and kill signals only Flint's own registry — no
         // filesystem effects for either.
         "ps" | "kill" => {}
+        // C57. sed declares its file operand as a read; -i additionally
+        // declares the in-place write and any -i.bak backup write before
+        // execution.
+        "sed" => {
+            let invocation = sed_awk::parse_sed_args(args)?;
+            if let Some(file) = &invocation.file {
+                effects.reads.push(file.clone());
+            }
+            if invocation.plan.in_place {
+                if let Some(file) = &invocation.file {
+                    effects.writes.push(file.clone());
+                    if !invocation.plan.backup_suffix.is_empty() {
+                        effects.writes.push(format!("{file}{}", invocation.plan.backup_suffix));
+                    }
+                }
+            }
+            effects.sed_plan = Some(invocation);
+        }
+        // C58. awk declares only its file operand as a read — the executed
+        // receipt confirmed a redirection program refuses and writes nothing.
+        "awk" => {
+            let invocation = sed_awk::parse_awk_args(args)?;
+            if let Some(file) = &invocation.file {
+                effects.reads.push(file.clone());
+            }
+            effects.awk_plan = Some(invocation);
+        }
         "test" | "[" => {
             let plan = parse_test_plan(args)?;
             if let TestPlan::File { path, .. } = &plan {
@@ -3109,6 +3143,69 @@ pub(crate) fn run_builtin_with_effects(
                     cwd,
                 ))
             }
+        }
+        "sed" => {
+            // C57. Missing program and -i-without-file are status-1 shell
+            // results; a missing or unreadable operand is the status-2
+            // "can't read" form; everything else runs the plan.
+            let invocation = effects.sed_plan.as_ref().expect("sed interpretation");
+            if !invocation.has_program {
+                return Ok(output_with_stderr(b"sed: missing expression\n".to_vec(), 1, cwd));
+            }
+            if invocation.plan.in_place && invocation.file.is_none() {
+                return Ok(output_with_stderr(b"sed: -i requires a file operand\n".to_vec(), 1, cwd));
+            }
+            let input_bytes: Vec<u8> = match &invocation.file {
+                Some(file) => match filesystem.read(cwd, Path::new(file)) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return Ok(output_with_stderr(
+                            format!("sed: can't read {file}: No such file or directory\n").into_bytes(),
+                            2,
+                            cwd,
+                        ));
+                    }
+                },
+                None => input.to_vec(),
+            };
+            let input = String::from_utf8_lossy(&input_bytes).into_owned();
+            let result = sed_awk::run_sed(&invocation.plan, &input);
+            if invocation.plan.in_place {
+                let file = invocation.file.as_ref().expect("checked above");
+                if !invocation.plan.backup_suffix.is_empty() {
+                    filesystem.write(cwd, Path::new(&format!("{file}{}", invocation.plan.backup_suffix)), &input_bytes, false)?;
+                }
+                filesystem.write(cwd, Path::new(file), result.as_bytes(), false)?;
+                Ok(output(Vec::new(), 0, cwd))
+            } else {
+                Ok(output(result.into_bytes(), 0, cwd))
+            }
+        }
+        "awk" => {
+            // C58. A missing program is a status-1 shell result; a missing
+            // or non-regular operand is the status-2 fatal form (the
+            // executed directory row uses the same wording); FILENAME is the
+            // operand as written, or `-` for stdin.
+            let invocation = effects.awk_plan.as_ref().expect("awk interpretation");
+            if !invocation.has_program {
+                return Ok(output_with_stderr(b"awk: missing program\n".to_vec(), 1, cwd));
+            }
+            let (input_bytes, filename): (Vec<u8>, String) = match &invocation.file {
+                Some(file) => match filesystem.read(cwd, Path::new(file)) {
+                    Ok(bytes) => (bytes, file.clone()),
+                    Err(_) => {
+                        return Ok(output_with_stderr(
+                            format!("awk: fatal: cannot open file `{file}' for reading: No such file or directory\n").into_bytes(),
+                            2,
+                            cwd,
+                        ));
+                    }
+                },
+                None => (input.to_vec(), "-".to_string()),
+            };
+            let input = String::from_utf8_lossy(&input_bytes).into_owned();
+            let result = sed_awk::run_awk(&invocation.rules, &input, &filename, invocation.separator);
+            Ok(output(result.into_bytes(), 0, cwd))
         }
         "which" => {
             // Observed reference semantics: flag words are dropped, builtin
