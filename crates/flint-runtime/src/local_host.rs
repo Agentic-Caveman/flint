@@ -215,8 +215,12 @@ fn load_capabilities(path: &Path) -> Result<BTreeMap<String, CapabilityGrant>, F
                     ))
                 }
             };
+            // C56 supplement (receipt a9eaff0b): grant keys canonicalize to
+            // lowercase at load time, matching CD's canonicalized manifest
+            // resolution; the grant's  keeps the authored spelling
+            // for evidence.
             result.insert(
-                name.clone(),
+                name.to_ascii_lowercase(),
                 CapabilityGrant {
                     command: name.clone(),
                     executable,
@@ -303,9 +307,13 @@ struct LocalCapabilities {
 #[async_trait]
 impl CapabilityResolver for LocalCapabilities {
     async fn resolve(&self, request: CapabilityRequest) -> Result<CapabilityResolution, HostError> {
+        // C56 supplement (receipt a9eaff0b): CD's manifest canonicalizes the
+        // command before the grant lookup, so a granted key matches in every
+        // spelling (the executed `Tool.exe` grant runs from `tool.exe`).
+        let canonical = request.command.to_ascii_lowercase();
         Ok(self
             .capabilities
-            .get(&request.command)
+            .get(&canonical)
             .cloned()
             .map(CapabilityResolution::Granted)
             .unwrap_or(CapabilityResolution::Unknown))
@@ -314,7 +322,9 @@ impl CapabilityResolver for LocalCapabilities {
     /// C15: a plain map lookup, used to decide whether a preference row's
     /// destination is actionable without recording a capability request.
     fn probe(&self, command: &str) -> CapabilityProbe {
-        if self.capabilities.contains_key(command) {
+        // C56 supplement: the grant lookup is case-insensitive, matching CD's
+        // canonicalized manifest resolution.
+        if self.capabilities.contains_key(&command.to_ascii_lowercase()) {
             CapabilityProbe::Granted
         } else {
             CapabilityProbe::Unknown

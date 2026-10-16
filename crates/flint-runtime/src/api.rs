@@ -858,12 +858,18 @@ async fn execute_request(
                     let (key, value) = assignment.split_once('=').unwrap();
                     command_variables.insert(key.to_string(), value.to_string());
                 }
-                let name = canonical_fetch_head(words.first().map(String::as_str).unwrap_or_default()).to_string();
+                // C56 supplement (receipt a9eaff0b): CD's executor lowercases
+                // the head before registry lookup (executor.rs:2702), so the
+                // CANONICAL head drives registry/dispatch/capability paths;
+                // the RAW spelling drives the compatibility refusals, whose
+                // observed messages preserve the user's spelling (h1-h5).
+                let raw_head = words.first().map(String::as_str).unwrap_or_default().to_string();
+                let name = canonical_fetch_head(words.first().map(String::as_str).unwrap_or_default());
                 let args = words.into_iter().skip(1).collect::<Vec<_>>();
                 let external_grant = if !name.is_empty()
                     && !FOUNDATION_BUILTINS.contains(&name.as_str())
                 {
-                    if let Some(error) = head_refusal(&name) {
+                    if let Some(error) = head_refusal(&raw_head) {
                         let outcome = head_refusal_outcome(&error);
                         return Ok(failed_result_with_evidence(
                             id,
@@ -874,7 +880,7 @@ async fn execute_request(
                         )
                         .into());
                     }
-                    if let Some(error) = unsupported_command_error(&name) {
+                    if let Some(error) = unsupported_command_error(&raw_head) {
                         return Ok(failed_result_with_evidence(
                             id,
                             ExecutionOutcome::Failed,
@@ -1531,13 +1537,17 @@ async fn execute_request(
                             Ok(plan) => plan,
                             Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence).into()),
                         };
-                        if FOUNDATION_BUILTINS.contains(&plan.command.as_str()) {
+                        // C56 supplement: the xargs child head lowercases for
+                        // the registry lookup and builtin dispatch (CD
+                        // executor.rs:2702); the plan keeps the raw spelling.
+                        let xargs_head = plan.command.to_ascii_lowercase();
+                        if FOUNDATION_BUILTINS.contains(&xargs_head.as_str()) {
                             let mut combined = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
                             let mut any_child_failed = false;
                             for (batch_index, invocation) in plan.invocations.into_iter().enumerate() {
                                 let invocation_operation = operation.child(format!("xargs:{batch_index}"));
                                 let mut invocation_effects = match interpret_builtin_effects_with_home(
-                                    &plan.command,
+                                    &xargs_head,
                                     &invocation,
                                     command_variables.get("HOME").map(String::as_str),
                                 ) {
@@ -1563,7 +1573,7 @@ async fn execute_request(
                                     let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
                                     record_evidence(&services, &events, &mut evidence, budget, &invocation_operation, EvidenceEvent {
                                         execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
-                                        fields: BTreeMap::from([("command".into(), serde_json::Value::String(plan.command.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
+                                        fields: BTreeMap::from([("command".into(), serde_json::Value::String(xargs_head.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
                                     }).await?;
                                     if let PolicyDecision::Deny { code, reason, steer } = decision {
                                         let mut error = FlintError::new(code, reason).construct("builtin");
@@ -1707,7 +1717,12 @@ async fn execute_request(
                             for (key, value) in &plan.assignments {
                                 overlay.insert(key.clone(), value.clone());
                             }
-                            if child_head == "env" {
+                            // C56 supplement: the child head lowercases for
+                            // the registry lookup and dispatch (CD
+                            // executor.rs:2702); head_refusal above already saw
+                            // the raw spelling.
+                            let child_canonical = child_head.to_ascii_lowercase();
+                            if child_canonical == "env" {
                                 // Unobserved in the executed reference; refuse
                                 // rather than invent nested env semantics.
                                 return Ok(failed_result_with_evidence(
@@ -1722,10 +1737,10 @@ async fn execute_request(
                                     evidence,
                                 ).into());
                             }
-                            if FOUNDATION_BUILTINS.contains(&child_head.as_str()) {
+                            if FOUNDATION_BUILTINS.contains(&child_canonical.as_str()) {
                                 match run_builtin_child(
                                     &id,
-                                    &child_head,
+                                    &child_canonical,
                                     &child_args,
                                     &pipeline_cwd,
                                     command_variables.get("HOME").map(String::as_str),
@@ -1745,7 +1760,7 @@ async fn execute_request(
                                 // the same capability path any command uses.
                                 match run_xargs_capability(
                                     &id,
-                                    &child_head,
+                                    &child_canonical,
                                     &child_args,
                                     &pipeline_cwd,
                                     &overlay,
@@ -1840,19 +1855,23 @@ async fn execute_request(
                                 head = inner.child_head;
                                 child_args = inner.child_args;
                             }
+                            // C56 supplement: the timeout child head lowercases
+                            // for the registry lookup and dispatch (CD
+                            // executor.rs:2702).
+                            let head_canonical = head.to_ascii_lowercase();
                             if head.is_empty() {
                                 let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 1, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
                                 result.stderr = b"timeout: missing command operand\n".to_vec();
                                 result
-                            } else if head == "sleep" {
+                            } else if head_canonical == "sleep" {
                                 // The one long-running builtin: sleeps in slices
                                 // and reports 124 when the deadline fires, which
                                 // is exactly the timeout convention.
                                 run_sleep(&child_args, Some(effective), &pipeline_cwd)?
-                            } else if FOUNDATION_BUILTINS.contains(&head.as_str()) {
+                            } else if FOUNDATION_BUILTINS.contains(&head_canonical.as_str()) {
                                 match run_builtin_child(
                                     &id,
-                                    &head,
+                                    &head_canonical,
                                     &child_args,
                                     &pipeline_cwd,
                                     command_variables.get("HOME").map(String::as_str),
@@ -3594,13 +3613,20 @@ fn is_fetch_command(name: &str) -> bool {
     matches!(name, "fetch" | "curl" | "wget")
 }
 
-fn canonical_fetch_head(name: &str) -> &str {
-    if name.eq_ignore_ascii_case("curl") || name.eq_ignore_ascii_case("curl.exe") {
-        "curl"
-    } else if name.eq_ignore_ascii_case("wget") || name.eq_ignore_ascii_case("wget.exe") {
-        "wget"
+/// C56 supplement (receipt a9eaff0b): CD's executor lowercases the command
+/// head before registry lookup (executor.rs:2702 `to_ascii_lowercase`), so
+/// head matching is case-insensitive BY DESIGN -- `DEL`, `Del`, `DIR`, and
+/// `ECHO` all dispatch on CD. The canonical head is therefore the lowercased
+/// spelling (with the curl/wget fetch aliases), uniformly for every dispatch
+/// path: main pipeline, xargs children, env children, and timeout children.
+fn canonical_fetch_head(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower == "curl" || lower == "curl.exe" {
+        "curl".to_string()
+    } else if lower == "wget" || lower == "wget.exe" {
+        "wget".to_string()
     } else {
-        name
+        lower
     }
 }
 

@@ -9,11 +9,12 @@
 //! paths are matched with the workspace prefix normalized to `<TMP>`.
 //! CD lineage: main 3813d5a9, builtins.rs d01e1272, executor.rs 33dffec7.
 //!
-//! Unobserved divergences are documented, not silently absorbed: uppercase
-//! DOS spellings were not in CD's matrix (ST keeps its case-sensitive
-//! registry, pinned in `host_wiring_contract`), and the `designed_out` rows
-//! (`dir /b`, `del /q`, `md /q`) are intentionally absent here exactly as
-//! they were on CD.
+//! C56 supplement (receipt `a9eaff0b`): CD's executor lowercases the head
+//! before registry lookup (executor.rs:2702), and the executed supplement
+//! observed DEL, Del, DIR, and ECHO dispatching -- pinned below as the s1-s4
+//! rows. The earlier ST-side case-sensitive registry note was superseded by
+//! that observation. The `designed_out` rows (`dir /b`, `del /q`, `md /q`)
+//! remain intentionally absent exactly as they were on CD.
 
 use flint_core::error::ErrorCode;
 use flint_runtime::{ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions};
@@ -361,4 +362,19 @@ async fn c56_alias_rows_match_the_executed_reference() {
             message: "Flint does not support PowerShell cmdlet ForEach-Object; rewrite using the supported batch-shell subset",
         },
         &[]).await;
+
+    // ---- C56 supplement (receipt a9eaff0b): case-insensitive dispatch ----
+    // CD's executor lowercases the head before registry lookup
+    // (executor.rs:2702); the executed supplement observed DEL, Del, DIR,
+    // and ECHO dispatching on CD.
+    check("c56-s1", "DEL victim.txt",
+        Expect::Ok { status: 0, stdout: "", stderr: "" },
+        &[absent("victim.txt")]).await;
+    check("c56-s2", "Del victim.txt",
+        Expect::Ok { status: 0, stdout: "", stderr: "" },
+        &[absent("victim.txt")]).await;
+    check("c56-s3", "DIR lsdir",
+        Expect::Ok { status: 0, stdout: "a1.txt\nb1.txt\n", stderr: "" }, &[]).await;
+    check("c56-s4", "ECHO hi",
+        Expect::Ok { status: 0, stdout: "hi\n", stderr: "" }, &[]).await;
 }

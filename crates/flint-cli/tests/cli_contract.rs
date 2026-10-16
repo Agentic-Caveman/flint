@@ -388,15 +388,6 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             None,
             Some("PowerShell cmdlet Get-Date"),
         ),
-        (
-            "DEL file.txt",
-            77,
-            "denied",
-            "capability_unknown",
-            "unknown_command",
-            None,
-            None,
-        ),
     ];
 
     for (script, exit_code, outcome, error_code, steer_kind, suggested_command, want_construct) in cases {
@@ -478,6 +469,36 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
         assert_eq!(value["result"]["outcome"], "completed", "dir redirect");
         assert!(value["result"]["runtimeError"].is_null(), "dir redirect");
         assert!(workspace.path().join("denied.out").exists(), "redirect target must exist");
+    }
+
+    // C56 supplement (receipt a9eaff0b): `DEL` dispatches the owned del
+    // builtin -- CD's executor lowercases the head before registry lookup
+    // (executor.rs:2702) and the supplement observed DEL executing on CD.
+    // The C15-era refusal row is superseded by the observed cross-side
+    // dispatch shape.
+    {
+        std::fs::write(workspace.path().join("file.txt"), "D\n").unwrap();
+        let output = cli()
+            .args([
+                "--json",
+                "run",
+                "DEL file.txt",
+                "--cwd",
+                workspace.path().to_str().unwrap(),
+                "--state-dir",
+                state.path().to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "DEL dispatch");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["ok"], true, "DEL dispatch");
+        assert_eq!(value["result"]["outcome"], "completed", "DEL dispatch");
+        assert!(value["result"]["runtimeError"].is_null(), "DEL dispatch");
+        assert!(
+            !workspace.path().join("file.txt").exists(),
+            "DEL must delete its target"
+        );
     }
 
     if error_code == "unsupported_construct" && suggested_command.is_none() {

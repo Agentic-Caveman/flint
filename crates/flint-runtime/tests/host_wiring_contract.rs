@@ -618,7 +618,11 @@ async fn c15_classification_precedes_redirection_policy() {
             .iter()
             .map(|request| request.command.as_str())
             .collect::<Vec<_>>(),
-        ["frobnicate-3000", "NewTool.exe"]
+        // C56 supplement (receipt a9eaff0b): the resolver receives the
+        // CANONICAL head -- CD's executor lowercases before resolve
+        // (executor.rs:2702). The C15 executed rows are unaffected:
+        // unconfigured names are unknown in every spelling.
+        ["frobnicate-3000", "newtool.exe"]
     );
 }
 
@@ -803,6 +807,10 @@ async fn identical_requests_receive_distinct_execution_ids() {
     }
 }
 
+// C13: the granted-spawn path proves the resolve-authorize-swap identity
+// stable -- the resolver's command, the authorized external process, and the
+// spawned executable carry one identity end to end (the C13 ST -> CD
+// invariant, capability spawn).
 #[tokio::test]
 async fn local_capability_registry_runs_a_pinned_external_process() {
     let workspace = tempfile::tempdir().unwrap();
@@ -1178,6 +1186,9 @@ async fn external_output_limit_terminates_the_producer() {
     );
 }
 
+// C16: cancellation, timeout, and the output limit terminate the whole
+// external process tree -- no descendant survives the owning execution
+// (the C16 ST -> CD invariant, process execution).
 #[tokio::test]
 async fn cancellation_terminates_the_external_process_tree() {
     let workspace = tempfile::tempdir().unwrap();
@@ -1419,20 +1430,33 @@ async fn c56_dos_aliases_dispatch_as_owned_builtins() {
 }
 
 #[tokio::test]
-async fn uppercase_dos_spellings_stay_external_candidates() {
-    // ST's registry match is case-sensitive (the C15-executed FINDSTR pin):
-    // uppercase DOS spellings are not the owned heads, so they fall through
-    // to the honest unknown. CD's C56 matrix did not observe uppercase
-    // spellings; if CD's canonicalized dispatch executes them instead, that
-    // is an unobserved divergence to settle with a CD probe -- not silently.
-    for (script, canonical) in [
-        ("DEL file.txt", "del"),
-        ("Copy a.txt b.txt", "copy"),
-        ("MD sub", "md"),
-        ("DiR", "dir"),
+async fn uppercase_dos_spellings_dispatch_as_owned_builtins() {
+    // C56 supplement (receipt a9eaff0b): CD's executor lowercases the head
+    // before registry lookup (executor.rs:2702 `to_ascii_lowercase`), and the
+    // executed supplement observed DEL, Del, DIR, and ECHO dispatching on
+    // CD. The earlier ST-side case-sensitive registry pin was documented as
+    // a contingency pending exactly this CD probe; it is superseded.
+    // Uppercase spellings of OWNED heads dispatch; unconfigured words stay
+    // unknown in every case (the C15 pin, unaffected).
+    for (script, setup, verify) in [
+        (
+            "DEL file.txt",
+            vec![("file.txt", "D\n")],
+            vec![("file.txt", false)],
+        ),
+        (
+            "Copy a.txt b.txt",
+            vec![("a.txt", "A\n")],
+            vec![("a.txt", true), ("b.txt", true)],
+        ),
+        ("MD sub", vec![], vec![("sub", true)]),
+        ("DiR", vec![], vec![]),
     ] {
         let workspace = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
+        for (name, content) in &setup {
+            std::fs::write(workspace.path().join(name), content).unwrap();
+        }
         let requests = Arc::new(Mutex::new(Vec::new()));
         let runtime = runtime(
             RecordingPolicy {
@@ -1449,25 +1473,29 @@ async fn uppercase_dos_spellings_stay_external_candidates() {
             .execute(request(script, workspace.path(), state.path()))
             .await
             .unwrap();
-        assert_eq!(result.outcome, ExecutionOutcome::Denied, "{script}");
-        let error = result.runtime_error.unwrap();
-        assert_eq!(error.code, ErrorCode::CapabilityUnknown, "{script}");
-        assert_eq!(
-            error.message,
-            format!("unknown or unsupported command: {canonical}"),
-            "{script}"
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{script}");
+        assert!(result.runtime_error.is_none(), "{script}");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "{script}: owned dispatch must never consult the resolver"
         );
-        assert_eq!(requests.lock().unwrap()[0].command, script.split(' ').next().unwrap(), "{script}");
+        for (name, exists) in &verify {
+            assert_eq!(
+                workspace.path().join(name).exists(),
+                *exists,
+                "{script}: {name}"
+            );
+        }
     }
 }
 
 #[tokio::test]
-async fn findstr_dispatches_as_an_owned_grep_shim_and_uppercase_stays_external() {
+async fn findstr_dispatches_as_an_owned_grep_shim_in_every_spelling() {
     // C56 executed reference (the_cave/convergence_reference/c56/ a10-b4):
-    // lowercase `findstr` is an owned grep shim (/I -> -i, /N -> -n) and must
-    // never reach the resolver. ST's registry match is case-sensitive, so
-    // uppercase `FINDSTR` stays an ordinary external candidate -- the honest
-    // unknown outcome of the C15 pin, kept.
+    // `findstr` is an owned grep shim (/I -> -i, /N -> -n) and must never
+    // reach the resolver. C56 supplement (receipt a9eaff0b): the shim
+    // matches in EVERY spelling -- CD's executor lowercases the head before
+    // registry lookup (executor.rs:2702).
     // Owned half: the shim executes as grep; the resolver is never consulted.
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
@@ -1503,22 +1531,27 @@ async fn findstr_dispatches_as_an_owned_grep_shim_and_uppercase_stays_external()
         "owned findstr must not reach the resolver"
     );
 
-    // External half: uppercase FINDSTR is not the registry spelling.
-    let workspace = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
+    // C56 supplement (receipt a9eaff0b): uppercase FINDSTR dispatches the
+    // same owned shim -- CD's executor lowercases the head before registry
+    // lookup (executor.rs:2702), so the shim matches in every spelling. The
+    // resolver is never consulted.
     let result = runtime
         .execute(request(
-            "FINDSTR /I pattern notes.txt",
+            "FINDSTR /I needle f.txt",
             workspace.path(),
             state.path(),
         ))
         .await
         .unwrap();
-    assert_eq!(result.outcome, ExecutionOutcome::Denied);
-    let error = result.runtime_error.unwrap();
-    assert_eq!(error.code, ErrorCode::CapabilityUnknown);
-    assert_eq!(error.steer.unwrap().kind, "unknown_command");
-    assert_eq!(requests.lock().unwrap()[0].command, "FINDSTR");
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout.retained),
+        "needle here\n"
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "owned findstr must not reach the resolver in any spelling"
+    );
 }
 
 #[tokio::test]
