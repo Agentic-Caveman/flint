@@ -28,7 +28,10 @@ use std::sync::{Arc, Mutex};
 
 /// The C44 owned heads: implemented in `builtins.rs`, expected to be reachable
 /// through the public runtime without consulting capability resolution.
-const OWNED_HEADS: [&str; 4] = ["nl", "comm", "paste", "rev"];
+const OWNED_HEADS: [&str; 13] = [
+    "nl", "comm", "paste", "rev", "move", "ren", "rename", "copy", "del", "erase", "md",
+    "dir", "findstr",
+];
 
 fn request(script: &str, cwd: &Path, state_root: &Path) -> ExecutionRequest {
     ExecutionRequest {

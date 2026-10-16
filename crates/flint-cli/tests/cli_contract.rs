@@ -197,6 +197,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "capability_unknown",
             "unknown_command",
             None,
+            None,
         ),
         (
             "echo ok && frobnicate-3000",
@@ -204,6 +205,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "denied",
             "capability_unknown",
             "unknown_command",
+            None,
             None,
         ),
         (
@@ -213,6 +215,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "capability_unknown",
             "unknown_command",
             None,
+            None,
         ),
         (
             "echo $(frobnicate-3000)",
@@ -220,6 +223,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "denied",
             "capability_unknown",
             "unknown_command",
+            None,
             None,
         ),
         (
@@ -229,6 +233,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "capability_unknown",
             "unknown_command",
             None,
+            None,
         ),
         (
             "printf x | xargs frobnicate-3000",
@@ -236,6 +241,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "denied",
             "capability_unknown",
             "unknown_command",
+            None,
             None,
         ),
         (
@@ -245,6 +251,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "capability_unknown",
             "unknown_command",
             None,
+            None,
         ),
         (
             "newtool",
@@ -252,6 +259,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "denied",
             "capability_unknown",
             "unknown_command",
+            None,
             None,
         ),
         (
@@ -261,6 +269,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "capability_unknown",
             "unknown_command",
             None,
+            None,
         ),
         (
             "NewTool.exe",
@@ -268,6 +277,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "denied",
             "capability_unknown",
             "unknown_command",
+            None,
             None,
         ),
         (
@@ -277,6 +287,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "capability_unknown",
             "unknown_command",
             None,
+            None,
         ),
         (
             r#"powershell.exe -NoProfile -Command "Get-ChildItem""#,
@@ -284,6 +295,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "denied",
             "capability_unknown",
             "unknown_command",
+            None,
             None,
         ),
         (
@@ -293,6 +305,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "unsupported_construct",
             "unsupported_construct",
             None,
+            Some("command"),
         ),
         (
             "echo ok && read value",
@@ -301,6 +314,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "unsupported_construct",
             "unsupported_construct",
             None,
+            Some("command"),
         ),
         (
             "printf x | read value",
@@ -309,6 +323,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "unsupported_construct",
             "unsupported_construct",
             None,
+            Some("command"),
         ),
         (
             "printf x | source file",
@@ -317,6 +332,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "unsupported_construct",
             "unsupported_construct",
             None,
+            Some("command"),
         ),
         (
             "echo $(source file)",
@@ -325,6 +341,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "unsupported_construct",
             "unsupported_construct",
             None,
+            Some("command"),
         ),
         (
             "name=source; $name file",
@@ -333,6 +350,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "unsupported_construct",
             "unsupported_construct",
             None,
+            Some("command"),
         ),
         (
             "printf x | xargs source file",
@@ -341,6 +359,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "unsupported_construct",
             "unsupported_construct",
             None,
+            Some("command"),
         ),
         (
             "Get-ChildItem src",
@@ -349,6 +368,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "unsupported_construct",
             "unsupported_construct",
             Some("ls"),
+            Some("PowerShell cmdlet Get-ChildItem"),
         ),
         (
             "get-childitem src",
@@ -357,6 +377,7 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "unsupported_construct",
             "unsupported_construct",
             Some("ls"),
+            Some("PowerShell cmdlet get-childitem"),
         ),
         (
             "Get-Date",
@@ -365,26 +386,20 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             "unsupported_construct",
             "unsupported_construct",
             None,
-        ),
-        (
-            "dir > denied.out",
-            64,
-            "failed",
-            "unsupported_construct",
-            "unsupported_construct",
-            Some("ls"),
+            Some("PowerShell cmdlet Get-Date"),
         ),
         (
             "DEL file.txt",
-            64,
-            "failed",
-            "unsupported_construct",
-            "unsupported_construct",
-            Some("rm"),
+            77,
+            "denied",
+            "capability_unknown",
+            "unknown_command",
+            None,
+            None,
         ),
     ];
 
-    for (script, exit_code, outcome, error_code, steer_kind, suggested_command) in cases {
+    for (script, exit_code, outcome, error_code, steer_kind, suggested_command, want_construct) in cases {
         let output = cli()
             .args([
                 "--json",
@@ -412,7 +427,10 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
             suggested_command.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null),
             "{script}"
         );
-        assert_eq!(value["result"]["runtimeError"]["construct"], "command", "{script}");
+        let want_construct = want_construct
+            .map(serde_json::Value::from)
+            .unwrap_or(serde_json::Value::Null);
+        assert_eq!(value["result"]["runtimeError"]["construct"], want_construct, "{script}");
         let evidence = value["result"]["evidence"].as_array().unwrap();
         if error_code == "capability_unknown" {
             assert!(
@@ -437,7 +455,32 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
                 "{script}"
             );
         }
-        if error_code == "unsupported_construct" && suggested_command.is_none() {
+            // C56 supersession: `dir` is now an OWNED alias (CD a8), so this
+    // C15-era refusal row executes instead. CD has not observed a
+    // redirect on the owned alias (flagged to the CD owner); ST pins
+    // its own observed shape here.
+    {
+        let output = cli()
+            .args([
+                "--json",
+                "run",
+                "dir > denied.out",
+                "--cwd",
+                workspace.path().to_str().unwrap(),
+                "--state-dir",
+                state.path().to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "dir redirect");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["ok"], true, "dir redirect");
+        assert_eq!(value["result"]["outcome"], "completed", "dir redirect");
+        assert!(value["result"]["runtimeError"].is_null(), "dir redirect");
+        assert!(workspace.path().join("denied.out").exists(), "redirect target must exist");
+    }
+
+    if error_code == "unsupported_construct" && suggested_command.is_none() {
             assert_eq!(
                 value["result"]["runtimeError"]["steer"]["details"]["supportedAlternative"],
                 "rewrite using Flint's supported shell subset",
@@ -646,10 +689,10 @@ fn c15_cli_reports_the_alias_redirect_matrix() {
 fn ambient_path_cannot_alter_classification() {
     // Executables planted on the PATH the production entry point sees must
     // not change how a command is classified: an unconfigured ordinary
-    // command stays an unknown command, a cmd-internal DOS verb stays a
-    // recognized compatibility refusal (C56 owns executing it), and a
-    // PowerShell cmdlet head stays refused. Classification consults grants,
-    // never the environment.
+    // command stays an unknown command, the now-OWNED `dir` alias executes
+    // as ls (C56 a8), and a PowerShell cmdlet head stays refused.
+    // Classification consults grants and host-declared evidence, never the
+    // environment.
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let planted = tempfile::tempdir().unwrap();
@@ -682,24 +725,35 @@ fn ambient_path_cannot_alter_classification() {
         "unknown_command"
     );
 
-    for (script, suggested) in [("dir", "ls"), ("Get-Content notes.txt", "cat")] {
-        let refused = run(script);
-        assert_eq!(refused.status.code(), Some(64), "{script}");
-        let value: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
-        assert_eq!(
-            value["result"]["runtimeError"]["code"],
-            "unsupported_construct",
-            "{script}"
-        );
-        assert_eq!(
-            value["result"]["runtimeError"]["steer"]["kind"],
-            "unsupported_construct",
-            "{script}"
-        );
-        assert_eq!(
-            value["result"]["runtimeError"]["steer"]["command"],
-            suggested,
-            "{script}"
-        );
-    }
+    // C56 supersession: `dir` is now an OWNED alias (CD a8) and executes
+    // as ls regardless of what ambient PATH plants -- the planted dir.cmd
+    // stays inert. CD has not observed the owned alias under a planted
+    // same-name executable; ST pins its own observed shape.
+    let owned_dir = run("dir");
+    assert_eq!(owned_dir.status.code(), Some(0), "dir");
+    let value: serde_json::Value = serde_json::from_slice(&owned_dir.stdout).unwrap();
+    assert_eq!(value["result"]["outcome"], "completed", "dir");
+    assert!(value["result"]["runtimeError"].is_null(), "dir");
+
+    // The PowerShell cmdlet head stays a compatibility refusal (CD h1),
+    // and the planted Get-Content.exe must not turn it into an external
+    // candidate.
+    let refused = run("Get-Content notes.txt");
+    assert_eq!(refused.status.code(), Some(64), "Get-Content notes.txt");
+    let value: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(
+        value["result"]["runtimeError"]["code"],
+        "unsupported_construct",
+        "Get-Content notes.txt"
+    );
+    assert_eq!(
+        value["result"]["runtimeError"]["steer"]["kind"],
+        "unsupported_construct",
+        "Get-Content notes.txt"
+    );
+    assert_eq!(
+        value["result"]["runtimeError"]["steer"]["command"],
+        "cat",
+        "Get-Content notes.txt"
+    );
 }

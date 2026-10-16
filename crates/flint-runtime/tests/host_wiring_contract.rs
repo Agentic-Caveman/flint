@@ -314,7 +314,10 @@ async fn unknown_commands_keep_diagnostics_across_dispatch_routes() {
         let steer = error.steer.unwrap();
         assert_eq!(steer.kind, "unknown_command", "{script}");
         assert_eq!(steer.details.get("command").map(String::as_str), Some("missing-tool"));
-        assert_eq!(error.construct.as_deref(), Some("command"), "{script}");
+        // CD's executed C56 g3 envelope: the unknown-command refusal
+        // carries NO construct marker (observed construct empty for
+        // `cls`; the C15-era "command" tag was ST-side taxonomy).
+        assert_eq!(error.construct.as_deref(), None, "{script}");
 
         assert!(
             result
@@ -440,31 +443,58 @@ async fn unsupported_shell_commands_never_reach_capability_resolution() {
         Arc::new(Mutex::new(Vec::new())),
     );
 
-    for (script, steer_kind, suggested_command) in [
-        ("command -v cargo", "unsupported_construct", None),
-        ("echo ok && read value", "unsupported_construct", None),
-        ("printf x | read value", "unsupported_construct", None),
-        ("[[ -f file ]]", "unsupported_construct", None),
-        ("eval 'echo ok'", "unsupported_construct", None),
-        ("set -e", "unsupported_construct", None),
-        ("source file", "unsupported_construct", None),
-        ("name=source; $name file", "unsupported_construct", None),
-        ("echo $(source file)", "unsupported_construct", None),
-        ("printf x | xargs source file", "unsupported_construct", None),
-        ("printf x | xargs Get-ChildItem", "unsupported_construct", Some("ls")),
-        ("Get-ChildItem src", "unsupported_construct", Some("ls")),
-        ("get-childitem src", "unsupported_construct", Some("ls")),
-        ("FOREACH-OBJECT", "unsupported_construct", None),
-        ("GET-CONTENT file", "unsupported_construct", Some("cat")),
-        ("gEt-DaTe", "unsupported_construct", None),
-        ("GET-LOCATION", "unsupported_construct", Some("pwd")),
-        ("OUT-STRING", "unsupported_construct", None),
-        ("SELECT-OBJECT", "unsupported_construct", None),
-        ("select-string needle", "unsupported_construct", Some("grep")),
-        ("START-PROCESS tool", "unsupported_construct", None),
-        ("echo ok && GET-LOCATION", "unsupported_construct", Some("pwd")),
-        ("printf x | xargs Select-String needle", "unsupported_construct", Some("grep")),
-        ("printf x | xargs ForEach-Object", "unsupported_construct", None),
+    // C56: the PowerShell refusals carry the cmdlet construct CD's executed
+    // reference observed (h1-h5), not the generic "command" construct.
+    for (script, steer_kind, suggested_command, construct) in [
+        ("command -v cargo", "unsupported_construct", None, "command"),
+        ("echo ok && read value", "unsupported_construct", None, "command"),
+        ("printf x | read value", "unsupported_construct", None, "command"),
+        ("[[ -f file ]]", "unsupported_construct", None, "command"),
+        ("eval 'echo ok'", "unsupported_construct", None, "command"),
+        ("set -e", "unsupported_construct", None, "command"),
+        ("source file", "unsupported_construct", None, "command"),
+        ("name=source; $name file", "unsupported_construct", None, "command"),
+        ("echo $(source file)", "unsupported_construct", None, "command"),
+        ("printf x | xargs source file", "unsupported_construct", None, "command"),
+        (
+            "printf x | xargs Get-ChildItem",
+            "unsupported_construct",
+            Some("ls"),
+            "PowerShell cmdlet Get-ChildItem",
+        ),
+        (
+            "Get-ChildItem src",
+            "unsupported_construct",
+            Some("ls"),
+            "PowerShell cmdlet Get-ChildItem",
+        ),
+        (
+            "get-childitem src",
+            "unsupported_construct",
+            Some("ls"),
+            "PowerShell cmdlet get-childitem",
+        ),
+        ("FOREACH-OBJECT", "unsupported_construct", None, "PowerShell cmdlet FOREACH-OBJECT"),
+        ("GET-CONTENT file", "unsupported_construct", Some("cat"), "PowerShell cmdlet GET-CONTENT"),
+        ("gEt-DaTe", "unsupported_construct", None, "PowerShell cmdlet gEt-DaTe"),
+        ("GET-LOCATION", "unsupported_construct", Some("pwd"), "PowerShell cmdlet GET-LOCATION"),
+        ("OUT-STRING", "unsupported_construct", None, "PowerShell cmdlet OUT-STRING"),
+        ("SELECT-OBJECT", "unsupported_construct", None, "PowerShell cmdlet SELECT-OBJECT"),
+        ("select-string needle", "unsupported_construct", Some("grep"), "PowerShell cmdlet select-string"),
+        ("START-PROCESS tool", "unsupported_construct", None, "PowerShell cmdlet START-PROCESS"),
+        ("echo ok && GET-LOCATION", "unsupported_construct", Some("pwd"), "PowerShell cmdlet GET-LOCATION"),
+        (
+            "printf x | xargs Select-String needle",
+            "unsupported_construct",
+            Some("grep"),
+            "PowerShell cmdlet Select-String",
+        ),
+        (
+            "printf x | xargs ForEach-Object",
+            "unsupported_construct",
+            None,
+            "PowerShell cmdlet ForEach-Object",
+        ),
     ] {
         let result = runtime
             .execute(request(script, workspace.path(), state.path()))
@@ -483,7 +513,7 @@ async fn unsupported_shell_commands_never_reach_capability_resolution() {
                 "{script}"
             );
         }
-        assert_eq!(error.construct.as_deref(), Some("command"), "{script}");
+        assert_eq!(error.construct.as_deref(), Some(construct), "{script}");
         assert!(
             result
                 .evidence
@@ -534,12 +564,15 @@ async fn c15_classification_precedes_redirection_policy() {
             "unsupported_construct",
             Some("cat"),
         ),
+        // C56: `dir` is an owned builtin now, so the redirection policy is
+        // what denies it -- the classification-precedes-redirection pin
+        // survives for the still-refused heads above.
         (
             "dir > denied.out",
-            ExecutionOutcome::Failed,
-            ErrorCode::UnsupportedConstruct,
-            "unsupported_construct",
-            Some("ls"),
+            ExecutionOutcome::Denied,
+            ErrorCode::PolicyDenied,
+            "policy_denial",
+            None,
         ),
         (
             "frobnicate-3000 > denied.out",
@@ -563,12 +596,21 @@ async fn c15_classification_precedes_redirection_policy() {
         assert_eq!(result.outcome, outcome, "{script}");
         let error = result.runtime_error.unwrap();
         assert_eq!(error.code, code, "{script}");
-        let steer = error.steer.unwrap();
-        assert_eq!(steer.kind, steer_kind, "{script}");
-        assert_eq!(steer.command.as_deref(), suggested_command, "{script}");
+        match error.steer {
+            Some(steer) => {
+                assert_eq!(steer.kind, steer_kind, "{script}");
+                assert_eq!(steer.command.as_deref(), suggested_command, "{script}");
+            }
+            None => assert!(
+                suggested_command.is_none(),
+                "{script}: unexpected steer-less refusal"
+            ),
+        }
     }
 
-    assert!(policy_requests.lock().unwrap().is_empty());
+    // C56: the owned dir redirection DOES consult the policy -- the refused
+    // heads above still never reach it.
+    assert_eq!(policy_requests.lock().unwrap().len(), 1);
     assert_eq!(
         resolver_requests
             .lock()
@@ -584,11 +626,16 @@ async fn c15_classification_precedes_redirection_policy() {
 async fn unconfigured_local_commands_are_unknown_even_when_capitalized() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let host = LocalHost::open(LocalHostOptions {
-        workspace_root: workspace.path().into(),
-        state_root: state.path().into(),
-        noninteractive: true,
-    })
+    // Controlled PATH as in CD's C15 probe: the casing pins are about name
+    // classification, not about this machine's installed binaries.
+    let host = LocalHost::open_with_path_entries(
+        LocalHostOptions {
+            workspace_root: workspace.path().into(),
+            state_root: state.path().into(),
+            noninteractive: true,
+        },
+        Some(Vec::new()),
+    )
     .await
     .unwrap();
 
@@ -1318,86 +1365,86 @@ fn file_sha256(path: &Path) -> String {
 }
 
 #[tokio::test]
-async fn unsupported_dos_commands_never_reach_capability_resolution() {
-    // cmd.exe internal commands that Code Dweller owns as compatibility
-    // aliases are recognized DOS compatibility forms, not arbitrary external
-    // capability candidates. C56 owns executing the aliases; until then the
-    // boundary is a refusal with the Flint builtin to use instead, and no
-    // resolver request may be issued for them. `findstr` is deliberately not
-    // in this set: it is a real Windows executable.
-    let workspace = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let runtime = runtime(
-        RecordingPolicy {
-            requests: Arc::new(Mutex::new(Vec::new())),
-            decision: PolicyDecision::Allow,
-        },
-        RecordingResolver {
-            requests: requests.clone(),
-            resolution: CapabilityResolution::Unknown,
-        },
-        Arc::new(Mutex::new(Vec::new())),
-    );
-
-    for (script, suggested_command) in [
-        ("del file.txt", "rm"),
-        ("DEL file.txt", "rm"),
-        ("erase file.txt", "rm"),
-        ("copy a.txt b.txt", "cp"),
-        ("Copy a.txt b.txt", "cp"),
-        ("move a.txt b.txt", "mv"),
-        ("ren a.txt b.txt", "mv"),
-        ("rename a.txt b.txt", "mv"),
-        ("md sub", "mkdir"),
-        ("MD sub", "mkdir"),
-        ("dir", "ls"),
-        ("DiR", "ls"),
-        // Classification applies at dispatch, not only to the first literal
-        // word of the script.
-        ("echo ok && del file.txt", "rm"),
-        ("del file.txt | cat", "rm"),
-        ("echo $(dir)", "ls"),
-        ("verb=move; $verb a.txt b.txt", "mv"),
-        ("printf x | xargs erase file.txt", "rm"),
+async fn c56_dos_aliases_dispatch_as_owned_builtins() {
+    // C56 executed reference (the_cave/convergence_reference/c56/): the
+    // cmd.exe internal verbs are OWNED builtins now -- they dispatch through
+    // FOUNDATION_BUILTINS, execute through their POSIX equivalents'
+    // machinery, and never reach capability resolution. CD's matrix observed
+    // the lowercase spellings; ST's registry match is case-sensitive, so an
+    // uppercase spelling stays an ordinary external candidate (pinned in the
+    // uppercase test below).
+    for script in [
+        "del file.txt",
+        "erase file.txt",
+        "copy a.txt b.txt",
+        "move a.txt b.txt",
+        "ren a.txt b.txt",
+        "rename a.txt b.txt",
+        "md sub",
+        "dir",
+        // Dispatch reachability is not limited to the first literal word.
+        "echo ok && md sub2",
+        "md sub3 | cat",
+        "echo $(dir)",
+        "verb=move; $verb a.txt c.txt",
+        "printf file.txt | xargs del",
     ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("file.txt"), "data\n").unwrap();
+        std::fs::write(workspace.path().join("a.txt"), "A\n").unwrap();
+        std::fs::write(workspace.path().join("b.txt"), "B\n").unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = runtime(
+            RecordingPolicy {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                decision: PolicyDecision::Allow,
+            },
+            RecordingResolver {
+                requests: requests.clone(),
+                resolution: CapabilityResolution::Unknown,
+            },
+            Arc::new(Mutex::new(Vec::new())),
+        );
         let result = runtime
             .execute(request(script, workspace.path(), state.path()))
             .await
             .unwrap();
-        assert_eq!(result.outcome, ExecutionOutcome::Failed, "{script}");
-        let error = result.runtime_error.unwrap();
-        assert_eq!(error.code, ErrorCode::UnsupportedConstruct, "{script}");
-        let steer = error.steer.unwrap();
-        assert_eq!(steer.kind, "unsupported_construct", "{script}");
-        assert_eq!(steer.command.as_deref(), Some(suggested_command), "{script}");
-        assert!(requests.lock().unwrap().is_empty(), "{script}");
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{script}");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "{script} reached the resolver"
+        );
     }
 }
 
 #[tokio::test]
-async fn findstr_remains_an_external_capability_candidate() {
-    // Unlike the cmd-internal verbs, `findstr.exe` ships with Windows, so an
-    // unconfigured `findstr` is an ordinary unknown command — the resolver is
-    // consulted and the honest unknown outcome is returned — and an explicit
-    // grant must stay possible (proven by the granted-matrix test below).
-    // Ambient PATH containing `findstr.exe` must not change this.
-    let workspace = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let runtime = runtime(
-        RecordingPolicy {
-            requests: Arc::new(Mutex::new(Vec::new())),
-            decision: PolicyDecision::Allow,
-        },
-        RecordingResolver {
-            requests: requests.clone(),
-            resolution: CapabilityResolution::Unknown,
-        },
-        Arc::new(Mutex::new(Vec::new())),
-    );
-
-    for script in ["findstr pattern notes.txt", "FINDSTR /I pattern notes.txt"] {
+async fn uppercase_dos_spellings_stay_external_candidates() {
+    // ST's registry match is case-sensitive (the C15-executed FINDSTR pin):
+    // uppercase DOS spellings are not the owned heads, so they fall through
+    // to the honest unknown. CD's C56 matrix did not observe uppercase
+    // spellings; if CD's canonicalized dispatch executes them instead, that
+    // is an unobserved divergence to settle with a CD probe -- not silently.
+    for (script, canonical) in [
+        ("DEL file.txt", "del"),
+        ("Copy a.txt b.txt", "copy"),
+        ("MD sub", "md"),
+        ("DiR", "dir"),
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = runtime(
+            RecordingPolicy {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                decision: PolicyDecision::Allow,
+            },
+            RecordingResolver {
+                requests: requests.clone(),
+                resolution: CapabilityResolution::Unknown,
+            },
+            Arc::new(Mutex::new(Vec::new())),
+        );
         let result = runtime
             .execute(request(script, workspace.path(), state.path()))
             .await
@@ -1405,10 +1452,73 @@ async fn findstr_remains_an_external_capability_candidate() {
         assert_eq!(result.outcome, ExecutionOutcome::Denied, "{script}");
         let error = result.runtime_error.unwrap();
         assert_eq!(error.code, ErrorCode::CapabilityUnknown, "{script}");
-        assert_eq!(error.steer.unwrap().kind, "unknown_command", "{script}");
+        assert_eq!(
+            error.message,
+            format!("unknown or unsupported command: {canonical}"),
+            "{script}"
+        );
+        assert_eq!(requests.lock().unwrap()[0].command, script.split(' ').next().unwrap(), "{script}");
     }
-    assert_eq!(requests.lock().unwrap()[0].command, "findstr");
-    assert_eq!(requests.lock().unwrap()[1].command, "FINDSTR");
+}
+
+#[tokio::test]
+async fn findstr_dispatches_as_an_owned_grep_shim_and_uppercase_stays_external() {
+    // C56 executed reference (the_cave/convergence_reference/c56/ a10-b4):
+    // lowercase `findstr` is an owned grep shim (/I -> -i, /N -> -n) and must
+    // never reach the resolver. ST's registry match is case-sensitive, so
+    // uppercase `FINDSTR` stays an ordinary external candidate -- the honest
+    // unknown outcome of the C15 pin, kept.
+    // Owned half: the shim executes as grep; the resolver is never consulted.
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("f.txt"), "needle here\nsecond line\n").unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let runtime = runtime(
+        RecordingPolicy {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            decision: PolicyDecision::Allow,
+        },
+        RecordingResolver {
+            requests: requests.clone(),
+            resolution: CapabilityResolution::Unknown,
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let result = runtime
+        .execute(request(
+            "findstr needle f.txt",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout.retained),
+        "needle here\n"
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "owned findstr must not reach the resolver"
+    );
+
+    // External half: uppercase FINDSTR is not the registry spelling.
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let result = runtime
+        .execute(request(
+            "FINDSTR /I pattern notes.txt",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Denied);
+    let error = result.runtime_error.unwrap();
+    assert_eq!(error.code, ErrorCode::CapabilityUnknown);
+    assert_eq!(error.steer.unwrap().kind, "unknown_command");
+    assert_eq!(requests.lock().unwrap()[0].command, "FINDSTR");
 }
 
 #[tokio::test]
@@ -1416,12 +1526,12 @@ async fn granted_genuine_externals_run_whatever_their_spelling() {
     // Legitimate external programs stay eligible for explicit capability
     // resolution regardless of casing or executable suffix: `powershell.exe`
     // is a real host (never a refused cmdlet), `robocopy` is a real Windows
-    // utility outside the builtin registry, `findstr` is a real Windows
-    // executable, and `Tool.exe` proves an uppercase, suffixed registry name
-    // is not malformed metadata. (`sed` and `awk` left this list in C57:
-    // owned builtins outrank grants, pinned in the c15 and c57 tests.)
+    // utility outside the builtin registry, and `Tool.exe` proves an
+    // uppercase, suffixed registry name is not malformed metadata. (`sed` and
+    // `awk` left this list in C57 and `findstr` in C56: owned builtins
+    // outrank grants, pinned in the c15, c57 and c56 tests.)
     let executable = std::env::current_exe().unwrap();
-    for command in ["powershell.exe", "robocopy", "findstr", "Tool.exe"] {
+    for command in ["powershell.exe", "robocopy", "Tool.exe"] {
         let workspace = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let registry = serde_json::json!({
@@ -2136,11 +2246,19 @@ async fn k02_an_empty_capability_registry_never_manufactures_known_unavailable()
         br#"{"schemaVersion":1,"commands":{}}"#,
     )
     .unwrap();
-    let host = LocalHost::open(LocalHostOptions {
-        workspace_root: workspace.path().into(),
-        state_root: state.path().into(),
-        noninteractive: true,
-    })
+    // CD's own K02 probe pins these outcomes under a CONTROLLED effective
+    // PATH (StandaloneHost::with_effective_path, executor.rs:5420). ST mirrors
+    // that control: without it the ambient PATH (which has npm/pip on this
+    // machine) would turn these into CD's C56 g5 CapabilityRequired
+    // PATH-evidence outcome instead of the honest unknown.
+    let host = LocalHost::open_with_path_entries(
+        LocalHostOptions {
+            workspace_root: workspace.path().into(),
+            state_root: state.path().into(),
+            noninteractive: true,
+        },
+        Some(Vec::new()),
+    )
     .await
     .unwrap();
 
@@ -2207,9 +2325,11 @@ async fn k02_an_explicit_grant_cannot_rescue_a_refused_compatibility_form() {
     .unwrap();
 
     for (script, suggested_command) in [
-        ("move a.txt b.txt", Some("mv")),
-        ("dir", Some("ls")),
-        ("del file.txt", Some("rm")),
+        // C56: move/dir/del left this list -- they are owned builtins now
+        // (CD executed reference, the_cave/convergence_reference/c56/), so a
+        // grant is not even consulted; dispatch precedes resolution. The
+        // grant-rescue pin survives for the still-refused compatibility
+        // forms below.
         ("Get-ChildItem src", Some("ls")),
         // C30: `exit` left this list -- it is an owned builtin now, and the
         // executed reference gives it real termination semantics.
@@ -2282,16 +2402,20 @@ async fn k02_preference_destination_gating_reads_only_the_live_registry() {
 
     // The identical registry, emptied, withholds the preference: an
     // unreachable destination would only trade one dead end for another.
+    // Controlled PATH as in the K02 probe (see the empty-registry test).
     std::fs::write(
         &capability_file,
         br#"{"schemaVersion":1,"commands":{}}"#,
     )
     .unwrap();
-    let host = LocalHost::open(LocalHostOptions {
-        workspace_root: workspace.path().into(),
-        state_root: state.path().into(),
-        noninteractive: true,
-    })
+    let host = LocalHost::open_with_path_entries(
+        LocalHostOptions {
+            workspace_root: workspace.path().into(),
+            state_root: state.path().into(),
+            noninteractive: true,
+        },
+        Some(Vec::new()),
+    )
     .await
     .unwrap();
     let result = host

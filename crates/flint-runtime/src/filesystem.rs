@@ -638,7 +638,7 @@ pub fn is_null(path: &Path) -> bool {
     path == Path::new("/dev/null") || path.to_string_lossy().eq_ignore_ascii_case("NUL")
 }
 
-fn absolute(cwd: &Path, path: &Path) -> PathBuf {
+pub(crate) fn absolute(cwd: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) }
 }
 

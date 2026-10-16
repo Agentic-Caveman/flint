@@ -30,6 +30,18 @@ pub const FOUNDATION_BUILTINS: &[&str] = &[
     "comm",
     "paste",
     "rev",
+    // C56 DOS/Windows alias heads (CD executed reference,
+    // the_cave/convergence_reference/c56/). They dispatch through their POSIX
+    // equivalents' machinery; slash tokens stay operands, never flags.
+    "move",
+    "ren",
+    "rename",
+    "copy",
+    "del",
+    "erase",
+    "md",
+    "dir",
+    "findstr",
     "cut",
     "tr",
     "tee",
@@ -223,6 +235,17 @@ fn output_with_stderr(stderr: Vec<u8>, code: i32, cwd: &Path) -> BuiltinOutput {
 /// first operand of `head a b` are both targets that such a heuristic can miss.
 /// This value is computed before the builtin runs, then the same value is fed
 /// to authorization and execution.
+/// C56: the DOS `del`/`erase` alias plan. Unlike `rm`, authorization declares
+/// only the top operand paths as Delete -- never tree contents, even when
+/// `-r` is given (CD's del|erase gate authorizes path-Delete only; the
+/// recursive removal happens inside the filesystem layer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DelPlan {
+    pub(crate) recursive: bool,
+    pub(crate) force: bool,
+    pub(crate) paths: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct BuiltinEffects {
     pub(crate) reads: Vec<String>,
@@ -253,6 +276,7 @@ pub(crate) struct BuiltinEffects {
     pub(crate) rm_plan: Option<RmPlan>,
     pub(crate) cp_plan: Option<CpPlan>,
     pub(crate) mv_plan: Option<MvPlan>,
+    pub(crate) del_plan: Option<DelPlan>,
     pub(crate) diff_plan: Option<DiffPlan>,
     pub(crate) du_plan: Option<DuPlan>,
     pub(crate) du_snapshot: Option<DuTraversalSnapshot>,
@@ -1234,7 +1258,7 @@ pub(crate) fn interpret_builtin_effects_with_home(
             }));
             effects.sha256_plan = Some(plan);
         }
-        "ls" => {
+        "ls" | "dir" => {
             let (options, paths) = parse_ls_args(args)?;
             let targets = if paths.is_empty() {
                 vec![".".into()]
@@ -1244,7 +1268,7 @@ pub(crate) fn interpret_builtin_effects_with_home(
             effects.reads = targets.clone();
             effects.ls_plan = Some(LsPlan { options, targets });
         }
-        "mkdir" => {
+        "mkdir" | "md" => {
             let plan = parse_mkdir_plan(args)?;
             effects.writes = plan.paths.clone();
             effects.mkdir_plan = Some(plan);
@@ -1267,7 +1291,10 @@ pub(crate) fn interpret_builtin_effects_with_home(
             }
             effects.cp_plan = Some(plan);
         }
-        "mv" => {
+        // C56: the DOS move/ren/rename aliases share mv's plan and declared
+        // effects verbatim (CD's mv|move|ren|rename gate: Delete source +
+        // Write destination when two operands are present).
+        "mv" | "move" | "ren" | "rename" => {
             let plan = parse_mv_plan(args)?;
             if let Some((source, destination)) = &plan.paths {
                 effects.reads.push(source.clone());
@@ -1275,6 +1302,71 @@ pub(crate) fn interpret_builtin_effects_with_home(
                 effects.writes.push(destination.clone());
             }
             effects.mv_plan = Some(plan);
+        }
+        // C56: `copy` aliases cp but is narrower -- every dash-flag is refused
+        // (CD d4: "cp flag -r (supported: )"), slash tokens stay operands
+        // (CD c1: three operands -> the cp arity failure), and the arity
+        // failure is deferred to execution exactly like cp's.
+        "copy" => {
+            for arg in args {
+                if arg == "--" {
+                    break;
+                }
+                if !arg.starts_with('-') || arg == "-" {
+                    continue;
+                }
+                let construct = format!("cp flag {arg} (supported: )");
+                return Err(FlintError::new(
+                    ErrorCode::UnsupportedConstruct,
+                    format!(
+                        "Flint does not support {construct}; rewrite using the supported batch-shell subset"
+                    ),
+                )
+                .construct(construct));
+            }
+            let operands: Vec<String> = args
+                .iter()
+                .filter(|arg| !arg.starts_with('-') || arg.as_str() == "-")
+                .cloned()
+                .collect();
+            let plan = CpPlan {
+                recursive: false,
+                paths: (operands.len() == 2)
+                    .then(|| (operands[0].clone(), operands[1].clone())),
+            };
+            if let Some((source, destination)) = &plan.paths {
+                effects.reads.push(source.clone());
+                effects.writes.push(destination.clone());
+            }
+            effects.cp_plan = Some(plan);
+        }
+        // C56: `del`/`erase` keep their own flag scan (no unknown-flag
+        // rejection -- CD ignores unrecognized dash clusters) and declare
+        // Delete on the top operands only, never tree contents.
+        "del" | "erase" => {
+            let recursive = args.iter().any(|arg| {
+                arg == "--recursive"
+                    || (arg.starts_with('-') && arg != "-" && arg[1..].contains(['r', 'R']))
+            });
+            let force = args.iter().any(|arg| {
+                arg == "--force"
+                    || (arg.starts_with('-') && arg != "-" && arg[1..].contains('f'))
+            });
+            let paths: Vec<String> = args
+                .iter()
+                .filter(|arg| !arg.starts_with('-') || arg.as_str() == "-")
+                .cloned()
+                .collect();
+            effects.deletes = paths.clone();
+            effects.del_plan = Some(DelPlan { recursive, force, paths });
+        }
+        // C56: `findstr` is an owned grep shim; /I -> -i and /N -> -n are
+        // translated before grep's parser runs (CD a10-b4).
+        "findstr" => {
+            let translated = findstr_to_grep_args(args);
+            let plan = parse_grep_plan(&translated)?;
+            effects.reads = plan.paths.clone();
+            effects.grep_plan = Some(plan);
         }
         "find" => {
             let plan = crate::find::parse_find(args)?;
@@ -2359,6 +2451,23 @@ fn printf_bytes(format: &str, values: &[String]) -> Result<(Vec<u8>, Vec<u8>, i3
 ///
 /// Recursive `du` is intentionally unavailable here: descendant reads must be
 /// authorized and snapshotted by `FlintRuntime::execute` before execution.
+/// C56: DOS `findstr` aliased to grep with its common slash-flags translated
+/// (/I -> -i, /N -> -n; the uppercase mapping accepts lowercase /i too).
+/// `/S` and `/R` have no honest map -- Flint's grep reads explicit operands,
+/// so silently dropping them would return incomplete results. They pass
+/// through untranslated and fail as grep pattern/operands, exactly as the
+/// executed CD reference observed (b5/b6: literal pattern "/S", missing
+/// operand "needle", status 2).
+pub fn findstr_to_grep_args(args: &[String]) -> Vec<String> {
+    args.iter()
+        .map(|arg| match arg.to_ascii_uppercase().as_str() {
+            "/I" => "-i".to_string(),
+            "/N" => "-n".to_string(),
+            _ => arg.clone(),
+        })
+        .collect()
+}
+
 pub fn run_builtin(
     name: &str,
     args: &[String],
@@ -2680,7 +2789,7 @@ pub(crate) fn run_builtin_with_effects(
         }
         "sort" => text_coreutils::sort(effects.sort_plan.as_ref().expect("sort interpretation"), filesystem, cwd, input),
         "uniq" => text_coreutils::uniq(effects.uniq_plan.as_ref().expect("uniq interpretation"), filesystem, cwd, input),
-        "grep" => {
+        "grep" | "findstr" => {
             let plan = effects.grep_plan.as_ref().expect("grep interpretation");
             let pattern = match &plan.pattern {
                 Some(pattern) => pattern,
@@ -3152,11 +3261,11 @@ pub(crate) fn run_builtin_with_effects(
             result.stderr = stderr;
             Ok(result)
         }
-        "ls" => {
+        "ls" | "dir" => {
             let plan = effects.ls_plan.as_ref().expect("ls interpretation");
             run_ls(&plan.options, &plan.targets, cwd, filesystem)
         }
-        "mkdir" => {
+        "mkdir" | "md" => {
             let plan = effects.mkdir_plan.as_ref().expect("mkdir interpretation");
             let mut mutations = Vec::new();
             for path in &plan.paths {
@@ -3215,7 +3324,7 @@ pub(crate) fn run_builtin_with_effects(
             let mutations = filesystem.copy(cwd, Path::new(source), Path::new(destination), plan.recursive)?;
             let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
         }
-        "mv" => {
+        "mv" | "move" | "ren" | "rename" => {
             let plan = effects.mv_plan.as_ref().expect("mv interpretation");
             let Some((source, destination)) = &plan.paths else {
                 // Embedded: `mv: expected source and destination` is a shell
@@ -3227,6 +3336,64 @@ pub(crate) fn run_builtin_with_effects(
                 ));
             };
             let mutations = filesystem.rename(cwd, Path::new(source), Path::new(destination))?;
+            let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
+        }
+        // C56: `copy` executes cp's non-recursive path, but a missing source
+        // is reported as CD's read-entry failure with the absolute path (f3).
+        "copy" => {
+            let plan = effects.cp_plan.as_ref().expect("copy interpretation");
+            let Some((source, destination)) = &plan.paths else {
+                // Embedded: `cp: expected source and destination` is a shell
+                // result (status 1), not a Flint refusal.
+                return Ok(output_with_stderr(
+                    b"cp: expected source and destination\n".to_vec(),
+                    1,
+                    cwd,
+                ));
+            };
+            if let Err(error) =
+                filesystem.resolve_entry(cwd, Path::new(source), crate::filesystem::EffectKind::Read)
+            {
+                let target = crate::filesystem::absolute(cwd, Path::new(source));
+                return Err(FlintError::new(
+                    ErrorCode::ExecutionFailed,
+                    format!(
+                        "Flint could not open read entry {}: {}",
+                        target.display(),
+                        error.message
+                    ),
+                ));
+            }
+            let mutations = filesystem.copy(cwd, Path::new(source), Path::new(destination), false)?;
+            let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
+        }
+        // C56: `del`/`erase` remove through the filesystem layer with the
+        // alias's own force/recursive flags; failures carry CD's io wording
+        // ("Flint could not remove {path}: ...", d2/e2).
+        "del" | "erase" => {
+            let plan = effects.del_plan.as_ref().expect("del interpretation");
+            let mut mutations = Vec::new();
+            for path in &plan.paths {
+                match filesystem.remove(cwd, Path::new(path), plan.recursive, plan.force) {
+                    Ok(mutation) => mutations.push(mutation),
+                    Err(error) => {
+                        let target = crate::filesystem::absolute(cwd, Path::new(path));
+                        let detail = if error.io_failure == Some(IoFailure::NotFound) {
+                            "target does not exist".to_string()
+                        } else {
+                            error.message.clone()
+                        };
+                        return Err(FlintError::new(
+                            ErrorCode::ExecutionFailed,
+                            format!(
+                                "Flint could not remove {}: {}",
+                                target.display(),
+                                detail
+                            ),
+                        ));
+                    }
+                }
+            }
             let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
         }
         "find" => {

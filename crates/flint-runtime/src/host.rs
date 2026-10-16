@@ -140,6 +140,14 @@ pub trait CapabilityResolver: Send + Sync {
     fn probe(&self, _command: &str) -> CapabilityProbe {
         CapabilityProbe::Unknown
     }
+
+    /// C56: PATH evidence for the capability-required classification. A real
+    /// executable that merely lacks a manifest entry is requestable
+    /// (`CapabilityRequired`), not unknown. The default is `None`; the local
+    /// resolver implements the real search.
+    fn find_executable_on_path(&self, _command: &str) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 #[async_trait]
 pub trait EvidenceSink: Send + Sync {

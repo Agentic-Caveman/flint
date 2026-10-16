@@ -1001,6 +1001,32 @@ async fn execute_request(
                                 )
                                 .into());
                             }
+                            // C56 (g5): CD's manifest resolution consults PATH
+                            // evidence before the honest unknown. A real
+                            // executable that merely lacks a manifest entry is
+                            // requestable (CapabilityRequired), not unknown.
+                            if services
+                                .capabilities
+                                .find_executable_on_path(&name)
+                                .is_some()
+                            {
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    ExecutionOutcome::Denied,
+                                    FlintError::new(
+                                        ErrorCode::CapabilityRequired,
+                                        format!(
+                                            "external command is not present in the Flint capability manifest: {name}"
+                                        ),
+                                    )
+                                    .with_steer(
+                                        Steer::new("request_capability").detail("command", &name),
+                                    ),
+                                    &request.limits,
+                                    evidence,
+                                )
+                                .into());
+                            }
                             return Ok(failed_result_with_evidence(
                                 id,
                                 ExecutionOutcome::Denied,
@@ -2492,12 +2518,12 @@ fn capability_resolution_name(resolution: &CapabilityResolution) -> &'static str
 /// - PowerShell cmdlet heads (the frozen convergence set) follow PowerShell's
 ///   case-insensitive convention; four map onto Flint builtins and five are
 ///   refused with a rewrite steer.
-/// - DOS/CMD verbs cover exactly the cmd.exe internal commands Code Dweller
-///   owns as compatibility aliases. C56 owns their execution; until then the
-///   boundary is a refusal with the Flint builtin to use instead. Matching is
-///   case-insensitive because CMD verbs are. `findstr` is deliberately absent:
-///   it is a real Windows executable (`System32\findstr.exe`), so it remains
-///   an ordinary external capability candidate rather than a refused alias.
+/// - DOS/CMD verbs (move/ren/rename/copy/del/erase/md/dir/findstr) are owned
+///   builtins as of C56: they dispatch through FOUNDATION_BUILTINS and never
+///   reach this classification (CD executed reference,
+///   the_cave/convergence_reference/c56/). ST's registry match is
+///   case-sensitive, so uppercase spellings (FINDSTR) stay external
+///   candidates -- the C15-executed casing pin, kept.
 ///
 /// The tables never consult ambient PATH. `dir.exe` on a Git-for-Windows
 /// install or `rename.exe` from an MSYS2 checkout must not turn a cmd-internal
@@ -2591,9 +2617,11 @@ fn unsupported_command_error(command: &str) -> Option<FlintError> {
         return Some(
             FlintError::new(
                 ErrorCode::UnsupportedConstruct,
-                format!("PowerShell cmdlet {command} is unsupported; use {builtin}"),
+                format!(
+                    "Flint does not support PowerShell cmdlet {command}; rewrite using the supported batch-shell subset"
+                ),
             )
-            .construct("command")
+            .construct(format!("PowerShell cmdlet {command}"))
             .with_steer(
                 Steer::new("unsupported_construct")
                     .command(builtin)
@@ -2602,32 +2630,10 @@ fn unsupported_command_error(command: &str) -> Option<FlintError> {
         );
     }
 
-    let dos_alias = [
-        ("move", "mv"),
-        ("ren", "mv"),
-        ("rename", "mv"),
-        ("copy", "cp"),
-        ("del", "rm"),
-        ("erase", "rm"),
-        ("md", "mkdir"),
-        ("dir", "ls"),
-    ]
-    .iter()
-    .find_map(|(head, builtin)| command.eq_ignore_ascii_case(head).then_some(*builtin));
-    if let Some(builtin) = dos_alias {
-        return Some(
-            FlintError::new(
-                ErrorCode::UnsupportedConstruct,
-                format!("DOS command {command} is unsupported; use {builtin}"),
-            )
-            .construct("command")
-            .with_steer(
-                Steer::new("unsupported_construct")
-                    .command(builtin)
-                    .detail("command", command),
-            ),
-        );
-    }
+    // C56: the DOS/CMD verbs (move/ren/rename/copy/del/erase/md/dir/findstr)
+    // are owned builtins now -- they dispatch through FOUNDATION_BUILTINS and
+    // never reach this classification (CD executed reference,
+    // the_cave/convergence_reference/c56/).
 
     let shell_form = matches!(
         command,
@@ -2649,11 +2655,18 @@ fn unsupported_command_error(command: &str) -> Option<FlintError> {
     let message = if shell_form {
         format!("{command} shell semantics are unsupported by Flint")
     } else {
-        format!("PowerShell cmdlet {command} is unsupported by Flint")
+        format!(
+            "Flint does not support PowerShell cmdlet {command}; rewrite using the supported batch-shell subset"
+        )
+    };
+    let construct = if shell_form {
+        "command".to_string()
+    } else {
+        format!("PowerShell cmdlet {command}")
     };
     Some(
         FlintError::new(ErrorCode::UnsupportedConstruct, message)
-            .construct("command")
+            .construct(construct)
             .with_steer(
                 Steer::new("unsupported_construct")
                     .detail("command", command)
@@ -2788,10 +2801,14 @@ fn preference_destination_is_actionable(
 /// resolver has not returned a grant, so an explicit capability grant keeps its
 /// authority over the redirect.
 fn alias_redirect_error(command: &str) -> Option<FlintError> {
+    // C56 g2: CD's manifest resolution reports the CANONICAL name ('cmd' for
+    // a `cmd.exe` invocation). Canonicalize here so the message matches while
+    // the resolver request payload keeps the raw head (the C15 pin).
+    let canonical = canonical_command_name(command);
     let row = ALIAS_STEERS
         .iter()
-        .find(|row| row.commands.iter().any(|name| name.eq_ignore_ascii_case(command)))?;
-    Some(compatibility_steer_error(command, row, "builtin_alias"))
+        .find(|row| row.commands.iter().any(|name| name.eq_ignore_ascii_case(&canonical)))?;
+    Some(compatibility_steer_error(&canonical, row, "builtin_alias"))
 }
 
 /// C15: the preference-aware steer, or `None` when trusted evidence says this
@@ -2864,14 +2881,13 @@ fn compatibility_steer_error(
     if row.runnable {
         steer = steer.command(row.use_instead);
     }
+    // CD's manifest resolution renders every alias row with this message and
+    // no construct (C56 g1/g2: "Flint redirects unsupported command 'cmd' to
+    // a supported path", construct empty).
     FlintError::new(
         ErrorCode::UnsupportedConstruct,
-        format!(
-            "{command} is a recognized Flint compatibility form; use {} instead",
-            row.use_instead
-        ),
+        format!("Flint redirects unsupported command '{command}' to a supported path"),
     )
-    .construct("command")
     .with_steer(steer)
 }
 
@@ -2879,11 +2895,12 @@ fn unknown_capability_error(command: &str) -> FlintError {
     // The executed capshape probe pinned the diagnostic verbatim:
     // `unknown or unsupported command: foo` for both `FOO` and `foo.exe`.
     let canonical = canonical_command_name(command);
+    // C56 g3: CD's manifest unknown error carries NO construct (observed
+    // construct empty for `cls`).
     FlintError::new(
         ErrorCode::CapabilityUnknown,
         format!("unknown or unsupported command: {canonical}"),
     )
-    .construct("command")
     .with_steer(Steer::new("unknown_command").detail("command", command))
 }
 
