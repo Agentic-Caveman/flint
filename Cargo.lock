@@ -436,6 +436,7 @@ version = "0.1.0"
 dependencies = [
  "flint-core",
  "flint-runtime",
+ "serde",
  "serde_json",
  "sha2",
  "tar",

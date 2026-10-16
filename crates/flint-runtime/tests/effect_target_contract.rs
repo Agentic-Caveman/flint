@@ -446,6 +446,9 @@ async fn archive_creation_preserves_nested_members_for_zip_and_tar() {
     }
 }
 
+// C49: archive creation aligns to the pinned P05 profile -- deterministic
+// bytes, entry order, modes, timestamps, and record size, with unsafe member
+// operands refused (the C49 CD -> ST lane).
 #[tokio::test]
 async fn archive_creation_matches_p05_layout_metadata_and_bytes() {
     let workspace = tempfile::tempdir().unwrap();

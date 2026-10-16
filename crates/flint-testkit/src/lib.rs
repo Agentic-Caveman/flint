@@ -1,3 +1,5 @@
+pub mod census;
+
 pub use flint_runtime::*;
 
 pub fn fixture_workspace() -> tempfile::TempDir {

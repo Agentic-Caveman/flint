@@ -4,6 +4,9 @@ use flint_runtime::{
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+// C25: the exact `-n`/dash-argument matrix -- only a leading `-n` disables
+// the trailing newline, every other dash argument stays argv text
+// (reconciled both sides per the C25 completion record).
 #[tokio::test]
 async fn echo_recognizes_only_exact_leading_n_and_preserves_dash_arguments() {
     let workspace = tempfile::tempdir().unwrap();

@@ -72,6 +72,9 @@ async fn builtin_options_and_pipeline_semantics_are_executable() {
     assert_eq!(run(&host, "wc -l -w -c words.txt", workspace.path(), state.path()).await, b" 2  4 26 words.txt\n");
 }
 
+// C31: `cp -r` executes recursively (only cp accepts -r) and the typed
+// refusals below cover `test`/`cp` option shapes; the C31 ST -> CD lane
+// verified these forms and effects converge with no standalone change.
 #[tokio::test]
 async fn filesystem_options_cwd_isolation_redirection_and_null_are_executable() {
     let workspace = tempfile::tempdir().unwrap();

@@ -1079,6 +1079,8 @@ async fn fetch_caps_large_output_and_marks_truncation_in_the_file() {
     assert!(output.ends_with(MARKER));
 }
 
+// C49: the zip/tar round trip through the filesystem broker pins the same
+// entries and metadata the creation profile fixes.
 #[tokio::test]
 async fn zip_and_tar_round_trip_through_the_filesystem_broker() {
     let workspace = tempfile::tempdir().unwrap(); let state = tempfile::tempdir().unwrap();
