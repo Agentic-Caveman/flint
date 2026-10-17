@@ -97,3 +97,76 @@ fn source_verification_and_reproducible_build_requirements_cannot_be_weakened() 
         assert!(parse_selection(&bad).is_err(), "accepted {bad}");
     }
 }
+
+#[test]
+fn published_metadata_must_correspond_to_the_selected_source() {
+    let selection = parse_selection(INPUT).unwrap();
+    let component = &selection.components[0];
+    let artifact = &component.artifacts[0];
+    let expected = match &artifact.verification { SourceVerification::Sha256 { value, .. } => value, _ => unreachable!() };
+    let name = artifact.url.rsplit('/').next().unwrap();
+    let metadata = format!("{expected}  {name}\n");
+    selection.verify_published_metadata(&component.id, &artifact.target, metadata.as_bytes()).unwrap();
+    assert!(selection.verify_published_metadata(&component.id, &artifact.target,
+        format!("{}  {name}\n", "b".repeat(64)).as_bytes()).is_err());
+    assert!(selection.verify_published_metadata(&component.id, &artifact.target,
+        format!("{metadata}{}  {name}\n", "b".repeat(64)).as_bytes()).is_err());
+
+    let component = &selection.components[1];
+    let artifact = &component.artifacts[0];
+    let integrity = match &artifact.verification { SourceVerification::SriSha512 { value, .. } => value, _ => unreachable!() };
+    let metadata = json!({"version": component.version, "dist": {"tarball": artifact.url, "integrity": integrity}});
+    selection.verify_published_metadata(&component.id, &artifact.target, metadata.to_string().as_bytes()).unwrap();
+    let mut wrong = metadata.clone();
+    wrong["version"] = "5.2.0".into();
+    assert!(selection.verify_published_metadata(&component.id, &artifact.target, wrong.to_string().as_bytes()).is_err());
+}
+
+#[test]
+fn downloaded_bytes_must_match_the_expected_sha_or_sri() {
+    use base64::Engine;
+    use sha2::{Digest, Sha512};
+    let bytes = b"verified fixture";
+    let sha = SourceVerification::Sha256 { value: flint_symbols::sha256_hex(bytes), metadata_url: "https://nodejs.org/checksums".into() };
+    let sri = SourceVerification::SriSha512 {
+        value: format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode(Sha512::digest(bytes))),
+        metadata_url: "https://registry.npmjs.org/fixture/1.0.0".into(),
+    };
+    for verification in [sha, sri] {
+        verification.verify_bytes(bytes).unwrap();
+        assert!(verification.verify_bytes(b"changed fixture").is_err());
+    }
+}
+
+#[test]
+fn github_rust_go_and_checksum_db_metadata_are_bound_to_exact_selected_records() {
+    let selection = parse_selection(INPUT).unwrap();
+    let checksum = |artifact: &flint_symbols::selection::SelectedArtifact| match &artifact.verification {
+        SourceVerification::Sha256 { value, .. } | SourceVerification::GoModule { value, .. } => value.clone(),
+        _ => unreachable!(),
+    };
+    let ra = &selection.components[4].artifacts[0];
+    let asset = json!({"name": ra.url.rsplit('/').next().unwrap(), "browser_download_url": ra.url, "digest": format!("sha256:{}", checksum(ra))});
+    selection.verify_published_metadata("rust-analyzer", &ra.target, json!({"assets": [asset.clone()]}).to_string().as_bytes()).unwrap();
+    let mut changed_asset = asset.clone();
+    changed_asset["digest"] = format!("sha256:{}", "b".repeat(64)).into();
+    assert!(selection.verify_published_metadata("rust-analyzer", &ra.target,
+        json!({"assets": [asset, changed_asset]}).to_string().as_bytes()).is_err());
+
+    let rust = &selection.components[5].artifacts[0];
+    let rust_metadata = format!("[pkg.rust.target.x86_64-pc-windows-msvc]\nxz_url = {:?}\nxz_hash = {:?}\n", rust.url, checksum(rust));
+    selection.verify_published_metadata("rust-toolchain", &rust.target, rust_metadata.as_bytes()).unwrap();
+    assert!(selection.verify_published_metadata("rust-toolchain", &rust.target, rust_metadata.replace(&checksum(rust), &"b".repeat(64)).as_bytes()).is_err());
+
+    let go = &selection.components[6].artifacts[0];
+    let go_record = json!({"version": "go1.26.5", "files": [{"filename": go.url.rsplit('/').next().unwrap(), "sha256": checksum(go)}]});
+    selection.verify_published_metadata("go-toolchain", &go.target, json!([go_record.clone()]).to_string().as_bytes()).unwrap();
+    assert!(selection.verify_published_metadata("go-toolchain", &go.target, json!([go_record.clone(), go_record]).to_string().as_bytes()).is_err());
+
+    let gopls = &selection.components[7].artifacts[0];
+    let lookup = format!("57080297\ngolang.org/x/tools/gopls v0.23.0 {}\ngolang.org/x/tools/gopls v0.23.0/go.mod {}\n",
+        checksum(gopls), selection.gopls_build.go_mod_checksum);
+    selection.verify_published_metadata("gopls", &gopls.target, lookup.as_bytes()).unwrap();
+    assert!(selection.verify_published_metadata("gopls", &gopls.target,
+        lookup.replace(&selection.gopls_build.go_mod_checksum, "h1:wrong").as_bytes()).is_err());
+}

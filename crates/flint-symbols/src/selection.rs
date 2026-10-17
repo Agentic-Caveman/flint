@@ -61,6 +61,105 @@ pub enum SourceVerification {
     GoModule { value: String, metadata_url: String },
 }
 
+impl SourceVerification {
+    pub fn metadata_url(&self) -> &str {
+        match self {
+            Self::Sha256 { metadata_url, .. } | Self::SriSha512 { metadata_url, .. }
+                | Self::GoModule { metadata_url, .. } => metadata_url,
+        }
+    }
+
+    pub fn verify_bytes(&self, bytes: &[u8]) -> Result<(), SymbolError> {
+        use base64::Engine;
+        use sha2::{Digest, Sha512};
+        let (expected, actual) = match self {
+            Self::Sha256 { value, .. } => (value, crate::sha256_hex(bytes)),
+            Self::SriSha512 { value, .. } => (value, format!("sha512-{}",
+                base64::engine::general_purpose::STANDARD.encode(Sha512::digest(bytes)))),
+            Self::GoModule { .. } => return Err(invalid("Go module checksums require normalized ZIP-entry hashing")),
+        };
+        if *expected != actual {
+            return Err(SymbolError::new(SymbolErrorCode::ComponentInstallFailed, "upstream source digest mismatch"));
+        }
+        Ok(())
+    }
+}
+
+impl ComponentSelection {
+    pub fn verify_published_metadata(&self, id: &str, target: &str, metadata: &[u8]) -> Result<(), SymbolError> {
+        if metadata.len() > 16 * 1024 * 1024 { return Err(invalid("source metadata exceeds 16 MiB")); }
+        let component = self.components.iter().find(|component| component.id == id)
+            .ok_or_else(|| invalid("component is absent from selection"))?;
+        let artifact = component.artifacts.iter().find(|artifact| artifact.target == target)
+            .ok_or_else(|| invalid("target is absent from selection"))?;
+        let expected = match &artifact.verification {
+            SourceVerification::Sha256 { value, .. } | SourceVerification::SriSha512 { value, .. }
+                | SourceVerification::GoModule { value, .. } => value,
+        };
+        let text = std::str::from_utf8(metadata).map_err(|_| invalid("source metadata is not UTF-8"))?;
+        let json = || serde_json::from_str::<serde_json::Value>(text)
+            .map_err(|error| invalid(format!("invalid published source JSON: {error}")));
+        let name = artifact.url.rsplit('/').next().unwrap_or_default();
+        let matches = match id {
+            "node-runtime" => {
+                let records: Vec<Vec<_>> = text.lines().map(|line| line.split_whitespace().collect())
+                    .filter(|fields: &Vec<_>| fields.get(1) == Some(&name)).collect();
+                records.len() == 1 && records[0].len() == 2 && records[0][0] == expected
+            }
+            "typescript-language-server" | "typescript" | "pyright" => {
+                let value = json()?;
+                value["version"] == component.version && value["dist"]["tarball"] == artifact.url
+                    && value["dist"]["integrity"] == *expected
+            }
+            "rust-analyzer" => {
+                let value = json()?;
+                value["assets"].as_array().is_some_and(|assets| {
+                    let records: Vec<_> = assets.iter().filter(|asset| asset["name"] == name).collect();
+                    records.len() == 1 && records[0]["browser_download_url"] == artifact.url
+                        && records[0]["digest"] == format!("sha256:{expected}")
+                })
+            }
+            "rust-toolchain" => {
+                let value: toml::Value = toml::from_str(text)
+                    .map_err(|error| invalid(format!("invalid Rust release manifest: {error}")))?;
+                value.get("pkg").and_then(|pkg| pkg.get("rust"))
+                    .and_then(|rust| rust.get("target")).and_then(toml::Value::as_table)
+                    .is_some_and(|targets| {
+                        let records: Vec<_> = targets.values().filter(|record|
+                            record.get("xz_url").and_then(toml::Value::as_str) == Some(artifact.url.as_str())).collect();
+                        records.len() == 1 && records[0].get("xz_hash").and_then(toml::Value::as_str) == Some(expected.as_str())
+                    })
+            }
+            "go-toolchain" => {
+                let value = json()?;
+                value.as_array().is_some_and(|versions| {
+                    let records: Vec<_> = versions.iter().filter(|version| version["version"] == format!("go{}", component.version)).collect();
+                    records.len() == 1 && records[0]["files"].as_array().is_some_and(|files| {
+                        let artifacts: Vec<_> = files.iter().filter(|file| file["filename"] == name).collect();
+                        artifacts.len() == 1 && artifacts[0]["sha256"] == *expected
+                    })
+                })
+            }
+            "gopls" => {
+                let source = format!("{} {} {expected}", self.gopls_build.module, self.gopls_build.version);
+                let go_mod = format!("{} {}/go.mod {}", self.gopls_build.module,
+                    self.gopls_build.version, self.gopls_build.go_mod_checksum);
+                let source_prefix = format!("{} {} ", self.gopls_build.module, self.gopls_build.version);
+                let mod_prefix = format!("{} {}/go.mod ", self.gopls_build.module, self.gopls_build.version);
+                let sources: Vec<_> = text.lines().filter(|line| line.starts_with(&source_prefix)).collect();
+                let modules: Vec<_> = text.lines().filter(|line| line.starts_with(&mod_prefix)).collect();
+                sources == [source.as_str()] && modules == [go_mod.as_str()]
+            }
+            _ => false,
+        };
+        if !matches {
+            return Err(SymbolError::new(SymbolErrorCode::ComponentInstallFailed,
+                format!("published metadata disagrees with selected {id} on {target}")));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GoBuildRecipe {
