@@ -16,6 +16,7 @@ pub mod limits;
 pub mod manifest;
 mod normalize;
 pub mod session;
+pub mod selection;
 pub mod tools;
 pub mod rename;
 mod name_path;

@@ -4,6 +4,16 @@
 
 **Recorded:** 2026-08-12.
 
+**S16 machine input:** `packaging/symbols/component-selection-v1.json`, SHA-256
+`5dea9038a41d451e509bc47d8bdd6e05f8136fae7af85392d87b3ceb15213efc`.
+The input retains all eight components and three targets from this matrix. Its
+strict parser does not admit artifacts; materialization must still verify actual
+source bytes, extracted files, reviewed notices, and real-server conformance.
+The fixed gopls build epoch is `1783464814`, taken from the official module's
+`v0.23.0.info` time (`2026-07-07T18:53:34Z`). Node archive roots are stripped;
+the npm and Go roots remain part of their installed paths; Rust payload selection
+and the source-built gopls layout are explicit input fields.
+
 **Scope:** Exact v1 component identities, approved target artifacts, verification,
 entrypoints, licenses, offline behavior, and update gates for standalone Flint Symbol
 Intelligence. This document is provider-neutral: it specifies bytes and verification,
