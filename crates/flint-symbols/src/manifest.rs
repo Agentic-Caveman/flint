@@ -40,6 +40,7 @@ pub struct ComponentManifest {
     pub server_version: String,
     pub target: String,
     pub source: String,
+    pub artifact_sha256: String,
     pub archive_format: ArchiveFormat,
     /// Extraction root inside the component directory; v1 requires ".".
     pub extraction_root: String,
@@ -90,6 +91,7 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
         "serverVersion",
         "target",
         "source",
+        "artifactSha256",
         "archiveFormat",
         "extractionRoot",
         "files",
@@ -109,6 +111,7 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
                 | "serverVersion"
                 | "target"
                 | "source"
+                | "artifactSha256"
                 | "archiveFormat"
                 | "extractionRoot"
                 | "files"
@@ -140,6 +143,10 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
     crate::catalog::validate_literal_version(&server_version)?;
     let target = get_str("target")?;
     let source = get_str("source")?;
+    let artifact_sha256 = get_str("artifactSha256")?;
+    if !crate::catalog::is_lower_hex_digest(&artifact_sha256) {
+        return Err(invalid("artifactSha256 must be 64 lowercase hex digits"));
+    }
 
     let archive_format = match get_str("archiveFormat")?.as_str() {
         "tar_xz" | "tar-xz" => ArchiveFormat::TarXz,
@@ -214,6 +221,7 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
         server_version,
         target,
         source,
+        artifact_sha256,
         archive_format,
         extraction_root,
         files,
@@ -256,6 +264,9 @@ pub fn validate_against_catalog(
     }
     if manifest.target != record.target {
         return Err(invalid("manifest target disagrees with the catalog"));
+    }
+    if manifest.entrypoint != record.entrypoint {
+        return Err(invalid("manifest entrypoint disagrees with the catalog"));
     }
     Ok(())
 }

@@ -1,7 +1,7 @@
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use flint_core::{ErrorCode, FlintError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -99,12 +99,25 @@ enum PlannedEntry {
 }
 
 pub(crate) fn extract_zip(bytes: &[u8], entry_limit: u64, byte_limit: u64) -> Result<Vec<ArchiveEntry>, FlintError> {
+    extract_zip_entries(bytes, entry_limit, byte_limit, false)
+}
+
+#[cfg(feature = "symbols")]
+pub(crate) fn extract_component_zip(bytes: &[u8], entry_limit: u64, byte_limit: u64) -> Result<Vec<ArchiveEntry>, FlintError> {
+    extract_zip_entries(bytes, entry_limit, byte_limit, true)
+}
+
+fn extract_zip_entries(bytes: &[u8], entry_limit: u64, byte_limit: u64, reject_duplicates: bool) -> Result<Vec<ArchiveEntry>, FlintError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(archive_error)?;
     if archive.len() as u64 > entry_limit { return Err(limit_error("archive entry limit exceeded")); }
     let mut entries = BTreeMap::new(); let mut total = 0u64;
+    let mut names = BTreeSet::new();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(archive_error)?;
         let path = safe_path(entry.name())?;
+        if reject_duplicates && !names.insert(path.to_string_lossy().to_ascii_lowercase()) {
+            return Err(unsafe_entry("duplicate normalized component member"));
+        }
         let kind = entry.unix_mode().map(|mode| mode & 0o170000).unwrap_or(0);
         if entry.is_dir() || kind == 0o040000 {
             insert_entry(&mut entries, path, PlannedEntry::Directory)?;
@@ -120,12 +133,20 @@ pub(crate) fn extract_zip(bytes: &[u8], entry_limit: u64, byte_limit: u64) -> Re
 }
 
 pub(crate) fn extract_tar(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64) -> Result<Vec<ArchiveEntry>, FlintError> {
+    extract_tar_entries(bytes, gzip, entry_limit, byte_limit, false)
+}
+
+fn extract_tar_entries(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64, reject_duplicates: bool) -> Result<Vec<ArchiveEntry>, FlintError> {
     let reader: Box<dyn Read> = if gzip { Box::new(flate2::read::GzDecoder::new(bytes)) } else { Box::new(Cursor::new(bytes)) };
     let mut archive = tar::Archive::new(reader); let mut entries = BTreeMap::new(); let mut count = 0u64; let mut total = 0u64;
+    let mut names = BTreeSet::new();
     for entry in archive.entries().map_err(archive_error)? {
         let mut entry = entry.map_err(archive_error)?; count = count.checked_add(1).ok_or_else(|| limit_error("archive entry count overflow"))?; if count > entry_limit { return Err(limit_error("archive entry limit exceeded")); }
         let kind = entry.header().entry_type();
         let path = safe_path(&entry.path().map_err(archive_error)?.to_string_lossy())?;
+        if reject_duplicates && !names.insert(path.to_string_lossy().to_ascii_lowercase()) {
+            return Err(unsafe_entry("duplicate normalized component member"));
+        }
         if kind.is_dir() { insert_entry(&mut entries, path, PlannedEntry::Directory)?; continue; }
         if !kind.is_file() { return Err(unsafe_entry("link or special TAR entry")); }
         total = total.checked_add(entry.size()).ok_or_else(|| limit_error("archive size overflow"))?; if total > byte_limit { return Err(limit_error("archive expansion limit exceeded")); }
@@ -149,7 +170,7 @@ pub(crate) fn extract_tar_xz(bytes: &[u8], entry_limit: u64, byte_limit: u64) ->
     if decompressed.len() as u64 > byte_limit {
         return Err(limit_error("xz decompression limit exceeded"));
     }
-    extract_tar(&decompressed, false, entry_limit, byte_limit)
+    extract_tar_entries(&decompressed, false, entry_limit, byte_limit, true)
 }
 
 pub(crate) fn list_zip(bytes: &[u8], entry_limit: u64) -> Result<Vec<String>, FlintError> {
@@ -258,6 +279,19 @@ fn archive_error(error: impl std::fmt::Display) -> FlintError { FlintError::new(
 #[cfg(test)]
 mod c48_tests {
     use super::*;
+
+    #[cfg(feature = "symbols")]
+    #[test]
+    fn component_zip_rejects_case_collisions_without_changing_command_extraction() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for name in ["Entry", "entry"] {
+            writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(b"same").unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        assert!(extract_zip(&bytes, 10, 100).is_ok());
+        assert!(extract_component_zip(&bytes, 10, 100).is_err());
+    }
 
     #[cfg(feature = "symbols")]
     #[test]

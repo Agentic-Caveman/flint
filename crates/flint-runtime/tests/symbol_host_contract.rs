@@ -13,9 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const TARGET: &str = if cfg!(target_os = "windows") {
-    "x86_64-pc-windows-msvc"
+    "windows-x86_64"
 } else {
-    "x86_64-unknown-linux-gnu"
+    "linux-glibc-x86_64"
 };
 
 struct Fixture {
@@ -60,6 +60,7 @@ impl Fixture {
             "serverVersion": "5.3.0",
             "target": TARGET,
             "source": format!("fixture://{archive_sha256}"),
+            "artifactSha256": archive_sha256,
             "archiveFormat": "tar_xz",
             "extractionRoot": ".",
             "files": [
@@ -165,6 +166,46 @@ fn build_fixture() -> Fixture {
         artifact: Vec::new(),
     }
     .valid()
+}
+
+#[tokio::test]
+async fn an_altered_archive_is_rejected_even_when_its_extracted_files_match() {
+    let fixture = build_fixture().corrupted_artifact();
+    let state = tempfile::tempdir().unwrap();
+    let installer = ComponentInstaller::new(state.path());
+    let result = installer.install(
+        &fixture.catalog, "typescript-language-server", TARGET,
+        &InMemoryProvider::new(&fixture), 1000,
+    ).await;
+    assert!(result.is_err(), "archive identity must be checked before extraction");
+    assert!(!installer.component_dir("typescript-language-server", "5.3.0", TARGET).exists());
+}
+
+#[tokio::test]
+async fn duplicate_component_archive_members_refuse_before_activation() {
+    let mut fixture = build_fixture();
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, bytes) in [
+        ("package/lib/cli.mjs", fixture.entrypoint_bytes()),
+        ("package/lib/cli.mjs", fixture.entrypoint_bytes()),
+        ("NOTICE", fixture.notice_bytes()),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, name, bytes.as_slice()).unwrap();
+    }
+    let mut writer = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::default()).unwrap();
+    writer.write_all(&builder.into_inner().unwrap()).unwrap();
+    fixture.artifact = writer.finish().unwrap();
+    fixture.manifest = fixture.manifest_document(&sha256_hex(&fixture.artifact)).into_bytes();
+    fixture.catalog = fixture.catalog_document(&sha256_hex(&fixture.manifest));
+    let state = tempfile::tempdir().unwrap();
+    let installer = ComponentInstaller::new(state.path());
+    assert!(installer.install(&fixture.catalog, "typescript-language-server", TARGET,
+        &InMemoryProvider::new(&fixture), 1000).await.is_err());
+    assert!(!installer.component_dir("typescript-language-server", "5.3.0", TARGET).exists());
 }
 
 #[tokio::test]

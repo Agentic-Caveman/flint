@@ -18,7 +18,10 @@ pub const ALLOWLISTED_COMPONENTS: &[&str] = &[
     "pyright",
     "rust-analyzer",
     "gopls",
-    "node",
+    "node-runtime",
+    "typescript",
+    "rust-toolchain",
+    "go-toolchain",
 ];
 
 /// Reviewed SPDX license expressions permitted in v1.
@@ -36,9 +39,9 @@ const REVIEWED_LICENSES: &[&str] = &[
 
 /// Exact v1 target keys.
 const KNOWN_TARGETS: &[&str] = &[
-    "x86_64-pc-windows-msvc",
-    "x86_64-unknown-linux-gnu",
-    "aarch64-unknown-linux-gnu",
+    "windows-x86_64",
+    "linux-glibc-x86_64",
+    "linux-glibc-aarch64",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

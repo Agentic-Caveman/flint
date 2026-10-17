@@ -820,6 +820,13 @@ unknown dependencies. A catalog entry is executable only after its target and ex
 runtime dependencies match the current platform. The local component matrix supplies
 the v1 source-of-truth version/target table that the first catalog must encode.
 
+The v1 catalog uses the component matrix's eight IDs (`node-runtime`,
+`typescript-language-server`, `typescript`, `pyright`, `rust-analyzer`,
+`rust-toolchain`, `go-toolchain`, `gopls`) and Flint target keys
+`windows-x86_64`, `linux-glibc-x86_64`, `linux-glibc-aarch64`. Upstream Rust target
+triples describe source assets and are not catalog target keys. Runtime
+dependencies identify `node-runtime`, rather than a separate `node` component.
+
 ### 14.2 Provider-neutral immutable artifacts
 
 An installer provider accepts one of the following, all yielding exactly the
@@ -841,7 +848,7 @@ The recommended object layout is:
 ```text
 /lsp/<component>/<server-version>/<target>/manifest.json
 /lsp/<component>/<server-version>/<target>/<artifact>
-/lsp/node/<node-version>/<target>/manifest.json
+/lsp/node-runtime/<node-version>/<target>/manifest.json
 ```
 
 It is a layout convention, not a dependency on a particular storage service. A new tested
@@ -857,6 +864,13 @@ extraction root, every installed relative path and SHA-256, entrypoint digest, n
 and installed marker schema. It is invalid if it contains an absolute path, `..`, a
 platform device name, duplicate normalized path, link/special entry, invalid entrypoint,
 or a component identity that disagrees with the catalog.
+
+`artifactSha256` is a required 64-character lowercase hexadecimal field pinning
+the exact provider-returned artifact bytes. Verify it before decompression, even
+when a modified container would extract the same file contents. The manifest's
+entrypoint must also equal the catalog's entrypoint. Component archives reject
+duplicate normalized members before activation; ordinary Flint archive commands
+retain their separately documented duplicate-file behavior.
 
 The installer must stage into a clean sibling directory, validate archive traversal and
 all hashes before activation, create the installed marker atomically, and then atomically

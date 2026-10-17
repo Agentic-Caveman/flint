@@ -284,7 +284,7 @@ fn unpack(
     match format {
         TarXz => crate::archive::extract_tar_xz(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT)
             .map(component_files),
-        Zip => crate::archive::extract_zip(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT)
+        Zip => crate::archive::extract_component_zip(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT)
             .map(component_files),
         Files => {
             // Inline container: {"files": [{"path": "...", "base64": "..."}]}.

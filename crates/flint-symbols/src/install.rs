@@ -58,6 +58,10 @@ pub async fn verify_component<P: ComponentArtifactProvider + ?Sized>(
     let manifest = parse_manifest(manifest_text)?;
     validate_against_catalog(&manifest, record)?;
     let artifact = provider.fetch_artifact(record).await?;
+    let actual = sha256_hex(&artifact);
+    if actual != manifest.artifact_sha256 {
+        return Err(digest_mismatch("artifact", &manifest.artifact_sha256, &actual));
+    }
     Ok(VerifiedComponent {
         manifest,
         artifact,

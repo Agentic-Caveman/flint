@@ -12,12 +12,12 @@ fn record(overrides: serde_json::Value) -> serde_json::Value {
         "serverVersion": "5.3.0",
         "adapterVersion": 1,
         "protocolProfile": "flint-symbols-v1",
-        "target": "x86_64-pc-windows-msvc",
-        "artifactSource": {"kind": "https", "url": "https://registry.example/lsp/typescript-language-server/5.3.0/x86_64-pc-windows-msvc/manifest.json"},
+        "target": "windows-x86_64",
+        "artifactSource": {"kind": "https", "url": "https://registry.example/lsp/typescript-language-server/5.3.0/windows-x86_64/manifest.json"},
         "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "entrypoint": "package/lib/cli.mjs",
         "argv": ["--stdio"],
-        "runtimeComponent": "node",
+        "runtimeComponent": "node-runtime",
         "license": "Apache-2.0 OR MIT",
         "sourceUrl": "https://github.com/typescript-language-server/typescript-language-server"
     });
@@ -49,7 +49,7 @@ fn valid_catalog() -> String {
     catalog_with(vec![
         record(json!({})),
         record(json!({
-            "componentId": "node",
+            "componentId": "node-runtime",
             "language": "shared",
             "serverVersion": "24.19.0",
             "runtimeComponent": null,
@@ -64,13 +64,25 @@ fn valid_catalog() -> String {
 fn a_valid_catalog_parses_and_selects_with_runtime_dependencies() {
     let catalog = parse_catalog(&valid_catalog()).unwrap();
     assert_eq!(catalog.records.len(), 2);
-    let selected = catalog.select("typescript-language-server", "x86_64-pc-windows-msvc").unwrap();
-    assert_eq!(selected.runtime_component.as_deref(), Some("node"));
+    let selected = catalog.select("typescript-language-server", "windows-x86_64").unwrap();
+    assert_eq!(selected.runtime_component.as_deref(), Some("node-runtime"));
     assert_eq!(selected.language, CatalogLanguage::Language(flint_symbols::LanguageKey::TypeScript));
     // A missing runtime dependency makes the server non-executable.
     let broken = catalog_with(vec![record(json!({}))]);
-    let error = parse_catalog(&broken).unwrap().select("typescript-language-server", "x86_64-pc-windows-msvc").unwrap_err();
+    let error = parse_catalog(&broken).unwrap().select("typescript-language-server", "windows-x86_64").unwrap_err();
     assert_eq!(error.code, flint_symbols::SymbolErrorCode::ComponentMissing);
+}
+
+#[test]
+fn the_catalog_owns_the_complete_normative_component_and_target_vocabulary() {
+    for target in ["windows-x86_64", "linux-glibc-x86_64", "linux-glibc-aarch64"] {
+        let records = ["node-runtime", "typescript", "rust-toolchain", "go-toolchain"]
+            .into_iter().map(|id| record(json!({
+                "componentId": id, "target": target, "language": "shared", "runtimeComponent": null,
+            }))).collect();
+        let catalog = parse_catalog(&catalog_with(records)).unwrap();
+        assert_eq!(catalog.records.len(), 4);
+    }
 }
 
 #[test]
@@ -154,8 +166,9 @@ fn manifests_validate_paths_entrypoints_and_catalog_agreement() {
         "schemaVersion": 1,
         "componentId": "typescript-language-server",
         "serverVersion": "5.3.0",
-        "target": "x86_64-pc-windows-msvc",
-        "source": "https://registry.example/lsp/typescript-language-server/5.3.0/x86_64-pc-windows-msvc/artifact.tar.xz",
+        "target": "windows-x86_64",
+        "artifactSha256": format!("{:064x}", 7),
+        "source": "https://registry.example/lsp/typescript-language-server/5.3.0/windows-x86_64/artifact.tar.xz",
         "archiveFormat": "tar_xz",
         "extractionRoot": ".",
         "files": [
@@ -170,13 +183,24 @@ fn manifests_validate_paths_entrypoints_and_catalog_agreement() {
 
     let parsed = parse_manifest(&manifest).unwrap();
     assert_eq!(parsed.files.len(), 2);
+    let catalog = parse_catalog(&valid_catalog()).unwrap();
+    let mut selected = catalog.select("typescript-language-server", "windows-x86_64").unwrap().clone();
+    flint_symbols::validate_against_catalog(&parsed, &selected).unwrap();
+    selected.entrypoint = "package/other.mjs".into();
+    assert!(flint_symbols::validate_against_catalog(&parsed, &selected).is_err());
+    let mut missing_hash: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    missing_hash.as_object_mut().unwrap().remove("artifactSha256");
+    assert!(parse_manifest(&missing_hash.to_string()).is_err());
+    missing_hash["artifactSha256"] = json!("bad");
+    assert!(parse_manifest(&missing_hash.to_string()).is_err());
 
     // Duplicate normalized paths are rejected (case-folded).
     let duplicate = json!({
         "schemaVersion": 1,
         "componentId": "typescript-language-server",
         "serverVersion": "5.3.0",
-        "target": "x86_64-pc-windows-msvc",
+        "target": "windows-x86_64",
+        "artifactSha256": format!("{:064x}", 7),
         "source": "s",
         "archiveFormat": "files",
         "extractionRoot": ".",
@@ -196,7 +220,8 @@ fn manifests_validate_paths_entrypoints_and_catalog_agreement() {
         "schemaVersion": 1,
         "componentId": "typescript-language-server",
         "serverVersion": "5.3.0",
-        "target": "x86_64-pc-windows-msvc",
+        "target": "windows-x86_64",
+        "artifactSha256": format!("{:064x}", 7),
         "source": "s",
         "archiveFormat": "files",
         "extractionRoot": ".",
