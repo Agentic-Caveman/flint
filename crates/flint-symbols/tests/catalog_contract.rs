@@ -74,6 +74,20 @@ fn a_valid_catalog_parses_and_selects_with_runtime_dependencies() {
 }
 
 #[test]
+fn a_serialized_catalog_round_trips_through_its_own_wire_schema() {
+    for source in [
+        flint_symbols::ArtifactSource::Https("https://registry.example/pinned/1.0.0/artifact".into()),
+        flint_symbols::ArtifactSource::OfflineBundle,
+        flint_symbols::ArtifactSource::InMemory,
+    ] {
+        let mut catalog = parse_catalog(&valid_catalog()).unwrap();
+        catalog.records[0].artifact_source = source;
+        let wire = serde_json::to_string(&catalog).unwrap();
+        assert_eq!(parse_catalog(&wire).unwrap(), catalog);
+    }
+}
+
+#[test]
 fn the_catalog_owns_the_complete_normative_component_and_target_vocabulary() {
     for target in ["windows-x86_64", "linux-glibc-x86_64", "linux-glibc-aarch64"] {
         let records = ["node-runtime", "typescript", "rust-toolchain", "go-toolchain"]

@@ -288,7 +288,7 @@ fn unpack(
     artifact: &[u8],
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, flint_core::FlintError> {
     use flint_symbols::ArchiveFormat::*;
-    match manifest.archive_format {
+    let files = match manifest.archive_format {
         TarXz => {
             let omissions = approved_node_link_omissions(manifest);
             if omissions.is_empty() {
@@ -299,27 +299,107 @@ fn unpack(
         },
         Zip => crate::archive::extract_component_zip(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT)
             .map(component_files),
+        TarGzip => crate::archive::extract_component_tar_gzip(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT)
+            .map(component_files),
+        Gzip => crate::archive::extract_component_gzip(artifact, Path::new(&manifest.entrypoint), ARCHIVE_BYTE_LIMIT)
+            .map(component_files),
         Files => {
             // Inline container: {"files": [{"path": "...", "base64": "..."}]}.
             #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct InlineFile {
                 path: String,
                 base64: String,
             }
             #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct InlineContainer {
                 files: Vec<InlineFile>,
             }
             let container: InlineContainer = serde_json::from_slice(artifact)
                 .map_err(|error| internal(format!("inline artifact invalid: {error}")))?;
             let mut entries = Vec::new();
+            let mut bytes = 0u64;
+            if container.files.len() as u64 > ARCHIVE_ENTRY_LIMIT { return Err(internal("inline component entry limit exceeded")); }
             for file in container.files {
                 let decoded = decode_base64(&file.base64).map_err(symbols_error)?;
+                bytes = bytes.checked_add(decoded.len() as u64).ok_or_else(|| internal("inline component size overflow"))?;
+                if bytes > ARCHIVE_BYTE_LIMIT { return Err(internal("inline component byte limit exceeded")); }
                 entries.push((PathBuf::from(&file.path), decoded));
             }
             Ok(entries)
         }
+    }?;
+    normalize_component_files(manifest, files)
+}
+
+fn normalize_component_files(
+    manifest: &flint_symbols::ComponentManifest,
+    files: Vec<(PathBuf, Vec<u8>)>,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, flint_core::FlintError> {
+    use flint_symbols::selection::InstallLayout;
+    let mut normalized = std::collections::BTreeMap::new();
+    let root = Path::new(&manifest.archive_root);
+    let rust_std = if manifest.layout == InstallLayout::RustPayloads {
+        let triple = match manifest.target.as_str() {
+            "windows-x86_64" => "x86_64-pc-windows-msvc",
+            "linux-glibc-x86_64" => "x86_64-unknown-linux-gnu",
+            "linux-glibc-aarch64" => "aarch64-unknown-linux-gnu",
+            _ => return Err(internal("unsupported Rust payload target")),
+        };
+        let name = format!("rust-std-{triple}");
+        let components = files.iter().find(|(path, _)| path == &root.join("components"))
+            .ok_or_else(|| internal("Rust distribution components file missing"))?;
+        let text = std::str::from_utf8(&components.1).map_err(|_| internal("invalid Rust components file"))?;
+        if ["rustc", "cargo", name.as_str()].iter().any(|name| !text.lines().any(|line| line == *name)) {
+            return Err(internal("Rust distribution is missing a required payload"));
+        }
+        Some(name)
+    } else { None };
+    let mut rust_payloads = std::collections::BTreeSet::new();
+    for (path, bytes) in files {
+        let relative = if root == Path::new(".") { path.as_path() }
+            else { path.strip_prefix(root).map_err(|_| internal("component member is outside archiveRoot"))? };
+        let destination = match manifest.layout {
+            InstallLayout::Preserve => path.clone(),
+            InstallLayout::StripRoot => relative.to_path_buf(),
+            InstallLayout::RustPayloads => {
+                let mut parts = relative.components();
+                let first = parts.next().ok_or_else(|| internal("empty Rust payload member"))?;
+                let payload = first.as_os_str().to_str().ok_or_else(|| internal("non-UTF-8 Rust payload"))?;
+                if payload == "rustc" || payload == "cargo" || Some(payload) == rust_std.as_deref() {
+                    let rest = parts.as_path();
+                    if rest == Path::new("manifest.in") || rest.as_os_str().is_empty() { continue; }
+                    rust_payloads.insert(payload.to_string());
+                    rest.to_path_buf()
+                } else if ["LICENSE-APACHE", "LICENSE-MIT", "COPYRIGHT"].contains(&payload) && parts.next().is_none() {
+                    relative.to_path_buf()
+                } else { continue; }
+            }
+            InstallLayout::BuildGoModule => return Err(internal("Go source modules must be built before installation")),
+        };
+        match normalized.entry(destination) {
+            std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(bytes); }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                if manifest.layout != InstallLayout::RustPayloads || entry.get() != &bytes {
+                    return Err(internal("component layout produced duplicate files"));
+                }
+            }
+        }
     }
+    if rust_std.is_some() {
+        let suffix = if manifest.target == "windows-x86_64" { ".exe" } else { "" };
+        if rust_payloads.len() != 3 || ["cargo", "rustc"].iter()
+            .any(|name| !normalized.contains_key(&PathBuf::from(format!("bin/{name}{suffix}")))) {
+            return Err(internal("Rust payload is missing a required executable or library"));
+        }
+    }
+    for embedded in &manifest.embedded_files {
+        if normalized.insert(PathBuf::from(&embedded.path), embedded.content.as_bytes().to_vec()).is_some() {
+            return Err(internal("embedded component file collides with an archive member"));
+        }
+    }
+    Ok(normalized.into_iter().collect())
 }
 
 fn component_files(entries: Vec<crate::archive::ArchiveEntry>) -> Vec<(PathBuf, Vec<u8>)> {
@@ -366,9 +446,8 @@ pub fn component_digest(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn node_link_exception_requires_the_exact_approved_component_identity() {
-        let mut manifest = flint_symbols::ComponentManifest {
+    fn node_manifest() -> flint_symbols::ComponentManifest {
+        flint_symbols::ComponentManifest {
             schema_version: 1,
             component_id: "node-runtime".into(),
             server_version: "v24.19.0".into(),
@@ -377,8 +456,15 @@ mod tests {
             artifact_sha256: "14b342e71204f811bde6153be8e04b62aef63c236fef92b55f9c83154b409647".into(),
             archive_format: flint_symbols::ArchiveFormat::TarXz,
             extraction_root: ".".into(), files: Vec::new(), entrypoint: "bin/node".into(),
+            archive_root: ".".into(), layout: flint_symbols::selection::InstallLayout::Preserve,
+            embedded_files: Vec::new(),
             entrypoint_sha256: "a".repeat(64), notices: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn node_link_exception_requires_the_exact_approved_component_identity() {
+        let mut manifest = node_manifest();
         let omissions = approved_node_link_omissions(&manifest);
         assert_eq!(omissions.len(), 3);
         assert_eq!(omissions[Path::new("node-v24.19.0-linux-x64/bin/npm")], "../lib/node_modules/npm/bin/npm-cli.js");
@@ -390,5 +476,35 @@ mod tests {
         manifest.server_version = "v24.19.0".into();
         manifest.component_id = "typescript-language-server".into();
         assert!(approved_node_link_omissions(&manifest).is_empty());
+    }
+
+    #[test]
+    fn rust_layout_selects_only_the_three_verified_payloads() {
+        let mut manifest = node_manifest();
+        manifest.component_id = "rust-toolchain".into();
+        manifest.server_version = "1.97.1".into();
+        manifest.archive_root = "rust-1.97.1-x86_64-unknown-linux-gnu".into();
+        manifest.layout = flint_symbols::selection::InstallLayout::RustPayloads;
+        let file = |path: &str, bytes: &[u8]| (Path::new(&manifest.archive_root).join(path), bytes.to_vec());
+        let files = vec![
+            file("components", b"rustc\ncargo\nrust-std-x86_64-unknown-linux-gnu\nrust-docs\n"),
+            file("rustc/bin/rustc", b"compiler"),
+            file("cargo/bin/cargo", b"cargo"),
+            file("rust-std-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/lib/std.rlib", b"std"),
+            file("rustc/manifest.in", b"bin/rustc\n"),
+            file("rust-docs/share/doc/ignored", b"excluded"),
+            file("COPYRIGHT", b"copyright"),
+            file("rustc/share/common", b"same"),
+            file("cargo/share/common", b"same"),
+        ];
+        let output = normalize_component_files(&manifest, files.clone()).unwrap();
+        assert_eq!(output.len(), 5);
+        assert!(output.iter().any(|(path, bytes)| path == Path::new("bin/rustc") && bytes == b"compiler"));
+        assert!(!output.iter().any(|(path, _)| path.to_string_lossy().contains("ignored")));
+        let mut conflict = files.clone();
+        conflict.last_mut().unwrap().1 = b"different".to_vec();
+        assert!(normalize_component_files(&manifest, conflict).is_err());
+        let missing: Vec<_> = files.into_iter().filter(|(path, _)| !path.ends_with("bin/cargo")).collect();
+        assert!(normalize_component_files(&manifest, missing).is_err());
     }
 }

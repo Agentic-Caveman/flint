@@ -877,6 +877,20 @@ values mean false). The installer applies verified executable permissions to the
 staged files before activation on Unix; verification refuses loss of those
 permissions. Ordinary archive-command permissions are unaffected.
 
+The installer also understands bounded `tar_gzip` and single-file `gzip`
+artifacts required by the component matrix. Manifests may explicitly record
+`archiveRoot` and `layout` (`preserve`, `strip_root`, or the Rust distribution's
+`rust_payloads` selection); omission retains the early fixture's `.`/`preserve`
+behavior. Root normalization never accepts an outside-root member. Rust payload
+selection requires the distribution's `components` record, Cargo, rustc, and the
+selected target standard library; conflicting normalized files refuse.
+
+Small UTF-8 attribution files may be carried as `embeddedFiles` entries with
+`path` and `content`, only when declared as notices and hash/size-matched in the
+same file inventory. They may not collide with extracted members. Bound this
+metadata to 64 files and 8 MiB total. This lets a manifest include exact reviewed
+licenses for an upstream binary asset without replacing that asset's pinned bytes.
+
 The installer must stage into a clean sibling directory, validate archive traversal and
 all hashes before activation, create the installed marker atomically, and then atomically
 switch the verified component into its version/target location. It must preserve the old

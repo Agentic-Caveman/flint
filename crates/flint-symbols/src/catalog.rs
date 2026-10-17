@@ -58,21 +58,29 @@ pub struct CatalogRecord {
     pub manifest_sha256: String,
     pub entrypoint: String,
     pub argv: Vec<String>,
-    /// Exact managed runtime identity where required (for example `node`).
+    /// Exact managed runtime identity where required (for example `node-runtime`).
     pub runtime_component: Option<String>,
     pub license: String,
     pub source_url: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogLanguage {
     Language(LanguageKey),
     Shared,
 }
 
+impl Serialize for CatalogLanguage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Language(language) => language.serialize(serializer),
+            Self::Shared => serializer.serialize_str("shared"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case", tag = "kind", content = "url")]
+#[serde(rename_all = "kebab-case", tag = "kind", content = "url")]
 pub enum ArtifactSource {
     /// Immutable HTTPS object at a catalog-trusted origin.
     Https(String),
@@ -86,6 +94,7 @@ pub enum ArtifactSource {
 #[serde(rename_all = "camelCase")]
 pub struct Catalog {
     pub schema_version: u32,
+    #[serde(rename = "components")]
     pub records: Vec<CatalogRecord>,
 }
 

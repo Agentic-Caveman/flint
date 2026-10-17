@@ -19,8 +19,17 @@ pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 #[serde(rename_all = "snake_case")]
 pub enum ArchiveFormat {
     TarXz,
+    TarGzip,
+    Gzip,
     Zip,
     Files,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EmbeddedFile {
+    pub path: String,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +55,9 @@ pub struct ComponentManifest {
     pub archive_format: ArchiveFormat,
     /// Extraction root inside the component directory; v1 requires ".".
     pub extraction_root: String,
+    pub archive_root: String,
+    pub layout: crate::selection::InstallLayout,
+    pub embedded_files: Vec<EmbeddedFile>,
     pub files: Vec<FileEntry>,
     pub entrypoint: String,
     pub entrypoint_sha256: String,
@@ -116,6 +128,9 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
                 | "artifactSha256"
                 | "archiveFormat"
                 | "extractionRoot"
+                | "archiveRoot"
+                | "layout"
+                | "embeddedFiles"
                 | "files"
                 | "entrypoint"
                 | "entrypointSha256"
@@ -152,6 +167,8 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
 
     let archive_format = match get_str("archiveFormat")?.as_str() {
         "tar_xz" | "tar-xz" => ArchiveFormat::TarXz,
+        "tar_gzip" => ArchiveFormat::TarGzip,
+        "gzip" => ArchiveFormat::Gzip,
         "zip" => ArchiveFormat::Zip,
         "files" => ArchiveFormat::Files,
         other => return Err(invalid(format!("unknown archiveFormat: {other}"))),
@@ -159,6 +176,26 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
     let extraction_root = get_str("extractionRoot")?;
     if extraction_root != "." {
         return Err(invalid("v1 extractionRoot must be \".\""));
+    }
+    let archive_root = match object.get("archiveRoot") {
+        None => ".".to_string(),
+        Some(value) => value.as_str().ok_or_else(|| invalid("archiveRoot must be a string"))?.to_string(),
+    };
+    if archive_root != "." { crate::catalog::validate_safe_relative_path(&archive_root)?; }
+    let layout = object.get("layout").map(|value| serde_json::from_value(value.clone()))
+        .transpose().map_err(|error| invalid(format!("invalid component layout: {error}")))?
+        .unwrap_or(crate::selection::InstallLayout::Preserve);
+    if layout == crate::selection::InstallLayout::BuildGoModule
+        || (layout == crate::selection::InstallLayout::StripRoot && archive_root == ".")
+        || (layout == crate::selection::InstallLayout::RustPayloads
+            && (component_id != "rust-toolchain" || archive_format != ArchiveFormat::TarXz)) {
+        return Err(invalid("invalid installed component layout"));
+    }
+    let embedded_files: Vec<EmbeddedFile> = object.get("embeddedFiles")
+        .map(|value| serde_json::from_value(value.clone())).transpose()
+        .map_err(|error| invalid(format!("invalid embedded files: {error}")))?.unwrap_or_default();
+    if embedded_files.len() > 64 || embedded_files.iter().map(|file| file.content.len()).sum::<usize>() > 8 * 1024 * 1024 {
+        return Err(invalid("embedded notice limit exceeded"));
     }
 
     let mut seen_normalized = BTreeMap::new();
@@ -233,12 +270,30 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
         artifact_sha256,
         archive_format,
         extraction_root,
+        archive_root,
+        layout,
+        embedded_files,
         files,
         entrypoint,
         entrypoint_sha256,
         notices,
     };
     validate_entrypoint(&manifest)?;
+    let mut embedded_paths = std::collections::BTreeSet::new();
+    for embedded in &manifest.embedded_files {
+        if !manifest.notices.contains(&embedded.path) || embedded.content.is_empty() {
+            return Err(invalid("embeddedFiles must contain nonempty declared notices"));
+        }
+        crate::catalog::validate_safe_relative_path(&embedded.path)?;
+        if !embedded_paths.insert(embedded.path.to_ascii_lowercase()) {
+            return Err(invalid("duplicate embedded component file"));
+        }
+        let map = manifest.file_map();
+        let file = map.get(embedded.path.as_str()).ok_or_else(|| invalid("embedded file is absent from inventory"))?;
+        if file.size != embedded.content.len() as u64 || file.sha256 != sha256_hex(embedded.content.as_bytes()) {
+            return Err(invalid("embedded file disagrees with its inventory"));
+        }
+    }
     Ok(manifest)
 }
 
@@ -246,6 +301,11 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
 /// must agree.
 fn validate_entrypoint(manifest: &ComponentManifest) -> Result<(), SymbolError> {
     let map = manifest.file_map();
+    if manifest.notices.is_empty() { return Err(invalid("component notices are required")); }
+    for notice in &manifest.notices {
+        crate::catalog::validate_safe_relative_path(notice)?;
+        if !map.contains_key(notice.as_str()) { return Err(invalid("notice is absent from the file inventory")); }
+    }
     let entry = map
         .get(manifest.entrypoint.as_str())
         .ok_or_else(|| {

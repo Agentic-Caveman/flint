@@ -32,8 +32,7 @@ impl Fixture {
         b"Apache-2.0 OR MIT notices live here.\n".to_vec()
     }
 
-    /// Build a real tar.xz archive containing the manifest's files.
-    fn build_tar_xz(&self) -> Vec<u8> {
+    fn build_tar(&self) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         for (name, bytes) in [
             ("package/lib/cli.mjs", self.entrypoint_bytes()),
@@ -47,7 +46,12 @@ impl Fixture {
                 .append_data(&mut header, name, bytes.as_slice())
                 .unwrap();
         }
-        let tar = builder.into_inner().unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    /// Build a real tar.xz archive containing the manifest's files.
+    fn build_tar_xz(&self) -> Vec<u8> {
+        let tar = self.build_tar();
         let mut writer = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::default()).unwrap();
         writer.write_all(&tar).unwrap();
         writer.finish().unwrap()
@@ -206,6 +210,71 @@ async fn duplicate_component_archive_members_refuse_before_activation() {
     assert!(installer.install(&fixture.catalog, "typescript-language-server", TARGET,
         &InMemoryProvider::new(&fixture), 1000).await.is_err());
     assert!(!installer.component_dir("typescript-language-server", "5.3.0", TARGET).exists());
+}
+
+#[tokio::test]
+async fn component_root_normalization_and_embedded_notices_share_the_verified_inventory() {
+    let mut fixture = build_fixture();
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, bytes) in [
+        ("bundle/package/lib/cli.mjs", fixture.entrypoint_bytes()),
+        ("bundle/NOTICE", fixture.notice_bytes()),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, name, bytes.as_slice()).unwrap();
+    }
+    let mut writer = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::default()).unwrap();
+    writer.write_all(&builder.into_inner().unwrap()).unwrap();
+    fixture.artifact = writer.finish().unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&fixture.manifest).unwrap();
+    manifest["artifactSha256"] = sha256_hex(&fixture.artifact).into();
+    manifest["archiveRoot"] = "bundle".into();
+    manifest["layout"] = "strip_root".into();
+    manifest["embeddedFiles"] = serde_json::json!([{"path": "LICENSE", "content": "reviewed license\n"}]);
+    manifest["files"].as_array_mut().unwrap().push(serde_json::json!({
+        "path": "LICENSE", "sha256": sha256_hex(b"reviewed license\n"), "size": 17,
+    }));
+    manifest["notices"].as_array_mut().unwrap().push("LICENSE".into());
+    fixture.manifest = serde_json::to_vec(&manifest).unwrap();
+    fixture.catalog = fixture.catalog_document(&sha256_hex(&fixture.manifest));
+    let state = tempfile::tempdir().unwrap();
+    let installer = ComponentInstaller::new(state.path());
+    installer.install(&fixture.catalog, "typescript-language-server", TARGET,
+        &InMemoryProvider::new(&fixture), 1000).await.unwrap();
+    let installed = installer.component_dir("typescript-language-server", "5.3.0", TARGET);
+    assert!(!installed.join("bundle").exists());
+    assert_eq!(std::fs::read(installed.join("package/lib/cli.mjs")).unwrap(), fixture.entrypoint_bytes());
+    assert_eq!(std::fs::read(installed.join("LICENSE")).unwrap(), b"reviewed license\n");
+}
+
+#[tokio::test]
+async fn gzip_and_tgz_components_install_all_declared_content() {
+    for format in ["gzip", "tar_gzip"] {
+        let mut fixture = build_fixture();
+        let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        writer.write_all(&if format == "gzip" { fixture.entrypoint_bytes() } else { fixture.build_tar() }).unwrap();
+        fixture.artifact = writer.finish().unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fixture.manifest).unwrap();
+        manifest["artifactSha256"] = sha256_hex(&fixture.artifact).into();
+        manifest["archiveFormat"] = format.into();
+        if format == "gzip" {
+            manifest["embeddedFiles"] = serde_json::json!([{
+                "path": "NOTICE", "content": String::from_utf8(fixture.notice_bytes()).unwrap(),
+            }]);
+        }
+        fixture.manifest = serde_json::to_vec(&manifest).unwrap();
+        fixture.catalog = fixture.catalog_document(&sha256_hex(&fixture.manifest));
+        let state = tempfile::tempdir().unwrap();
+        let installer = ComponentInstaller::new(state.path());
+        installer.install(&fixture.catalog, "typescript-language-server", TARGET,
+            &InMemoryProvider::new(&fixture), 1000).await.unwrap();
+        let installed = installer.component_dir("typescript-language-server", "5.3.0", TARGET);
+        assert_eq!(std::fs::read(installed.join("package/lib/cli.mjs")).unwrap(), fixture.entrypoint_bytes());
+        assert_eq!(std::fs::read(installed.join("NOTICE")).unwrap(), fixture.notice_bytes());
+    }
 }
 
 #[tokio::test]

@@ -43,7 +43,7 @@ pub use install::{
 };
 pub use manifest::{
     is_windows_device_name, parse_manifest, sha256_hex, validate_against_catalog,
-    ArchiveFormat, ComponentManifest, FileEntry, MANIFEST_SCHEMA_VERSION,
+    ArchiveFormat, ComponentManifest, EmbeddedFile, FileEntry, MANIFEST_SCHEMA_VERSION,
 };
 pub use host::{
     SymbolApprovalControl, SymbolApprovalRequester, SymbolCapabilityResolver, SymbolClock,

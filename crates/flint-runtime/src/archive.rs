@@ -136,13 +136,33 @@ pub(crate) fn extract_tar(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit
     extract_tar_entries(bytes, gzip, entry_limit, byte_limit, false)
 }
 
+#[cfg(feature = "symbols")]
+pub(crate) fn extract_component_tar_gzip(bytes: &[u8], entry_limit: u64, byte_limit: u64) -> Result<Vec<ArchiveEntry>, FlintError> {
+    extract_tar_entries(bytes, true, entry_limit, byte_limit, true)
+}
+
+#[cfg(feature = "symbols")]
+pub(crate) fn extract_component_gzip(bytes: &[u8], path: &Path, byte_limit: u64) -> Result<Vec<ArchiveEntry>, FlintError> {
+    let path = safe_path(&path.to_string_lossy())?;
+    let mut content = Vec::new();
+    flate2::read::GzDecoder::new(bytes).take(byte_limit.saturating_add(1))
+        .read_to_end(&mut content).map_err(archive_error)?;
+    if content.len() as u64 > byte_limit { return Err(limit_error("gzip expansion limit exceeded")); }
+    Ok(vec![ArchiveEntry::File(path, content)])
+}
+
 fn extract_tar_entries(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64, reject_duplicates: bool) -> Result<Vec<ArchiveEntry>, FlintError> {
     extract_tar_entries_with_omissions(bytes, gzip, entry_limit, byte_limit, reject_duplicates, &BTreeMap::new())
 }
 
 fn extract_tar_entries_with_omissions(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64, reject_duplicates: bool, omitted_links: &BTreeMap<PathBuf, String>) -> Result<Vec<ArchiveEntry>, FlintError> {
     let reader: Box<dyn Read> = if gzip { Box::new(flate2::read::GzDecoder::new(bytes)) } else { Box::new(Cursor::new(bytes)) };
-    let mut archive = tar::Archive::new(reader); let mut entries = BTreeMap::new(); let mut count = 0u64; let mut total = 0u64;
+    let mut archive = tar::Archive::new(reader);
+    extract_tar_archive(&mut archive, entry_limit, byte_limit, reject_duplicates, omitted_links)
+}
+
+fn extract_tar_archive<R: Read>(archive: &mut tar::Archive<R>, entry_limit: u64, byte_limit: u64, reject_duplicates: bool, omitted_links: &BTreeMap<PathBuf, String>) -> Result<Vec<ArchiveEntry>, FlintError> {
+    let mut entries = BTreeMap::new(); let mut count = 0u64; let mut total = 0u64;
     let mut names = BTreeSet::new();
     let mut omitted = BTreeSet::new();
     for entry in archive.entries().map_err(archive_error)? {
@@ -182,15 +202,15 @@ pub(crate) fn extract_tar_xz(bytes: &[u8], entry_limit: u64, byte_limit: u64) ->
 #[cfg(feature = "symbols")]
 pub(crate) fn extract_component_tar_xz(bytes: &[u8], entry_limit: u64, byte_limit: u64, omitted_links: &BTreeMap<PathBuf, String>) -> Result<Vec<ArchiveEntry>, FlintError> {
     let reader = lzma_rust2::XzReader::new(Cursor::new(bytes), false);
-    // Bound the decompressed stream: read at most byte_limit + 1 bytes so an
-    // xz bomb dies here instead of in memory.
-    let mut decompressed = Vec::new();
-    let mut limited = reader.take(byte_limit.saturating_add(1));
-    limited.read_to_end(&mut decompressed).map_err(archive_error)?;
-    if decompressed.len() as u64 > byte_limit {
+    let mut archive = tar::Archive::new(reader.take(byte_limit.saturating_add(1)));
+    let entries = extract_tar_archive(&mut archive, entry_limit, byte_limit, true, omitted_links)?;
+    let mut limited = archive.into_inner();
+    // Drain only the remaining bound, including trailing padding after TAR EOF.
+    std::io::copy(&mut limited, &mut std::io::sink()).map_err(archive_error)?;
+    if limited.limit() == 0 {
         return Err(limit_error("xz decompression limit exceeded"));
     }
-    extract_tar_entries_with_omissions(&decompressed, false, entry_limit, byte_limit, true, omitted_links)
+    Ok(entries)
 }
 
 pub(crate) fn list_zip(bytes: &[u8], entry_limit: u64) -> Result<Vec<String>, FlintError> {
