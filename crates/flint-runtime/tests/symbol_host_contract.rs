@@ -8,7 +8,7 @@ use flint_runtime::project::ProjectRegistry;
 use flint_runtime::symbol_watcher::RuntimeSymbolWatcher;
 use flint_symbols::{sha256_hex, ComponentArtifactProvider, CatalogRecord};
 use async_trait::async_trait;
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -291,54 +291,6 @@ async fn concurrent_installs_serialize_on_the_native_lock() {
     drop(guard);
 }
 
-#[tokio::test]
-async fn tar_xz_extraction_is_bounded_and_rejects_traversal() {
-    // The `tar` crate refuses to even append `..` names, so build a raw
-    // ustar entry by hand for the traversal case.
-    let mut header = [0u8; 512];
-    let name = b"../escape.txt";
-    header[..name.len()].copy_from_slice(name);
-    header[100..108].copy_from_slice(b"0000644\0");
-    header[108..116].copy_from_slice(b"0000000\0");
-    header[116..124].copy_from_slice(b"0000000\0");
-    header[124..136].copy_from_slice(b"00000000001\0");
-    header[156] = b'0';
-    for byte in &mut header[148..156] {
-        *byte = b' ';
-    }
-    let checksum: u32 = header.iter().map(|byte| *byte as u32).sum();
-    let text = format!("{checksum:06o}\0 ");
-    header[148..156].copy_from_slice(text.as_bytes());
-    let mut raw_tar = header.to_vec();
-    raw_tar.extend_from_slice(b"x");
-    raw_tar.extend(std::iter::repeat_n(0u8, 511));
-
-    assert!(flint_runtime::archive::extract_tar(&raw_tar, false, 10, 4096).is_err());
-
-    // A well-formed tar.xz archive extracts exactly its members.
-    let mut builder = tar::Builder::new(Vec::new());
-    let mut good_header = tar::Header::new_gnu();
-    good_header.set_size(2);
-    good_header.set_mode(0o644);
-    good_header.set_cksum();
-    builder
-        .append_data(&mut good_header, "fine.txt", Cursor::new(b"ok".as_slice()))
-        .unwrap();
-    let tar = builder.into_inner().unwrap();
-    let mut writer = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::default()).unwrap();
-    writer.write_all(&tar).unwrap();
-    let xz = writer.finish().unwrap();
-    let extracted = flint_runtime::archive::extract_tar_xz(&xz, 100, 1024 * 1024).unwrap();
-    assert_eq!(extracted.len(), 1);
-    assert_eq!(extracted[0].1, b"ok");
-
-    // And an xz bomb dies at the decompression ceiling.
-    let big_tar = vec![0u8; 64 * 1024 * 1024];
-    let mut writer = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::default()).unwrap();
-    writer.write_all(&big_tar).unwrap();
-    let bomb = writer.finish().unwrap();
-    assert!(flint_runtime::archive::extract_tar_xz(&bomb, 100_000, 1024 * 1024).is_err());
-}
 
 #[tokio::test]
 async fn cache_watcher_publishes_project_relative_changes_and_coverage_loss() {

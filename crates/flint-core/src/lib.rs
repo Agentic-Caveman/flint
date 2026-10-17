@@ -13,13 +13,13 @@ pub mod project;
 pub mod steer;
 
 pub use ast::*;
-pub use error::{ErrorCode, FlintError};
-pub use expand::{expand_word, ExpandedWord, ExpansionContext};
-pub use mutation::{
-    MutationKind, MutationPath, MutationSourceClass, WorkspaceMutationEventV2,
+pub use error::{ErrorCode, FlintError, IoFailure};
+pub use expand::{
+    command_substitutions, expand_word, ExpansionStatus, ExpandedWord, ExpansionContext,
+    SubstitutionResult,
 };
-pub use project::{
-    CanonicalProjectIdentity, FileEncoding, FileIdentity, LineEnding,
+pub use mutation::{MutationKind, MutationPath, MutationSourceClass, WorkspaceMutationEventV2};
+pub use project::{CanonicalProjectIdentity, FileEncoding, FileIdentity, LineEnding,
 };
 pub use parser::{check, parse, validate_foundation};
 pub use steer::Steer;

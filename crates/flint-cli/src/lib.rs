@@ -201,7 +201,7 @@ pub async fn run(cli: Cli) -> Result<i32, CommandFailure> {
             state_dir,
         } => {
             let state_root = state_dir.unwrap_or_else(default_state_root);
-            let host = LocalHost::open(LocalHostOptions {
+            let host = LocalHost::open_contained(LocalHostOptions {
                 workspace_root: cwd.clone(),
                 state_root: state_root.clone(),
                 noninteractive: true,
@@ -223,6 +223,12 @@ pub async fn run(cli: Cli) -> Result<i32, CommandFailure> {
                 emit_flint_error(cli.json, &error);
                 command_failure(runtime_exit_code(Some(&error)), error.message)
             })?;
+            if let Some(error) = result.runtime_error.as_ref() {
+                if error.code == ErrorCode::ParseError {
+                    emit_flint_error(cli.json, error);
+                    return Err(command_failure(runtime_exit_code(Some(error)), error.message.clone()));
+                }
+            }
             if cli.json {
                 println!("{}", json!({"ok": true, "result": result}));
             } else {

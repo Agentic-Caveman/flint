@@ -70,14 +70,18 @@ instead of changing behavior with the installed shell, profile, aliases, or `PAT
 
 ## What currently works?
 
-The foundation includes deterministic parsing and expansion; pipelines, redirections,
-globs, `&&` / `||`, and the documented builtin set; brokered filesystem mutations;
+The foundation includes deterministic parsing and expansion, including `$()` command
+substitution; pipelines, redirections, globs, `&&` / `||`, and the documented builtin
+set; brokered filesystem mutations;
 loopback-governed HTTP fetch; validated ZIP, TAR, and gzip-TAR operations; explicit
 external capabilities; cross-platform process-tree cancellation; JSON results; and
 `flint check`, `flint run`, and `flint version`.
 
-Later language profiles, installers, signed release artifacts, stable packaging, secrets,
-approval suspension, JSON-RPC/MCP adapters, and Symbol Intelligence are not implemented.
+The full `agent-shell-1` profile is not implemented: active backtick compatibility,
+control flow, named sessions, and the other later language features remain outside the
+current foundation. Installers, signed release artifacts, stable packaging, secrets,
+approval suspension, JSON-RPC/MCP adapters, and Symbol Intelligence are also not
+implemented.
 
 ## Can I install or try it?
 
@@ -91,6 +95,26 @@ cargo test --workspace
 cargo run -p flint-cli -- version
 cargo run -p flint-cli -- run "echo hello" --cwd .
 ```
+
+## Optional Bash differential audit
+
+The comparison against a real Bash executable is intentionally ignored during
+ordinary `cargo test --workspace` runs. Run it explicitly when collecting
+release-readiness evidence:
+
+```text
+cargo test -p flint-testkit --test false_success_audit real_corpus_false_success_audit -- --ignored --exact --nocapture
+```
+
+This audit **fails** if Bash cannot be found or cannot execute its verification
+command; it does not silently skip. On Windows, install Git for Windows or set
+`FLINT_GIT_BASH` to the full path to `bash.exe`. On other platforms, `bash` must
+be available on `PATH`, or `FLINT_GIT_BASH` may specify an explicit executable.
+An invalid explicit path is an error, never a reason to select another Bash.
+
+The audit currently *reports* known compatibility mismatches; a successful
+test run confirms the audit executed, not that Flint has zero mismatches. A
+separate release policy must assess its JSON findings before certifying parity.
 
 ## Specification and contributing
 

@@ -57,6 +57,28 @@ impl ProjectRegistry {
         })
     }
 
+    /// Commands use the deepest explicitly open project containing their cwd.
+    pub(crate) fn lease_for_execution(&self, cwd: &Path) -> std::io::Result<ProjectLease> {
+        let canonical = crate::filesystem::canonicalize_or_create(cwd)?;
+        let broker = {
+            let mut sessions = self.inner.sessions.lock().unwrap();
+            purge_dead(&mut sessions);
+            sessions.iter()
+                .filter(|(root, _)| canonical.starts_with(root))
+                .filter_map(|(root, broker)| broker.upgrade().map(|broker| (root.components().count(), broker)))
+                .max_by_key(|(depth, _)| *depth)
+                .map(|(_, broker)| broker)
+        };
+        match broker {
+            Some(broker) => Ok(ProjectLease {
+                inner: Arc::clone(&self.inner),
+                canonical_root: broker.identity().canonical_root.clone(),
+                broker,
+            }),
+            None => self.lease(&canonical),
+        }
+    }
+
     /// Number of sessions with at least one live lease.
     pub fn active_sessions(&self) -> usize {
         let mut sessions = self.inner.sessions.lock().unwrap();

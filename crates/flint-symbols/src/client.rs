@@ -548,5 +548,4 @@ async fn handle_response(
     }
     let result = object.get("result").cloned().unwrap_or(Value::Null);
     let _ = entry.reply.send(Ok(result));
-    
 }

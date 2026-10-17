@@ -95,7 +95,7 @@ async fn loopback_fetch_reauthorizes_redirects_and_enforces_body_and_time_limits
 }
 
 #[tokio::test]
-async fn fetch_denies_non_loopback_credentials_and_over_limit_output_files() {
+async fn fetch_denies_non_loopback_credentials_and_marks_over_limit_output_files() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let host = host(workspace.path(), state.path()).await;
@@ -112,7 +112,7 @@ async fn fetch_denies_non_loopback_credentials_and_over_limit_output_files() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut bytes = [0; 512];
         let _ = stream.read(&mut bytes).await;
@@ -128,8 +128,23 @@ async fn fetch_denies_non_loopback_credentials_and_over_limit_output_files() {
     );
     limited.limits.network_response_bytes = 4;
     let result = host.runtime().execute(limited).await.unwrap();
-    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::NetworkLimitExceeded);
-    assert!(!workspace.path().join("body.txt").exists());
+    server.await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.shell_exit_code, Some(0));
+    assert!(result.stdout.retained.is_empty());
+    assert_eq!(
+        std::fs::read(workspace.path().join("body.txt")).unwrap(),
+        b"1234\n...[Flint fetch response truncated at the configured limit]...\n"
+    );
+    assert_eq!(
+        result
+            .evidence
+            .iter()
+            .find(|event| event.kind == "fetch_response")
+            .unwrap()
+            .fields["truncated"],
+        serde_json::json!(true)
+    );
 }
 
 #[tokio::test]

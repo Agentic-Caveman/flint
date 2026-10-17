@@ -11,10 +11,12 @@ symbols = ["dep:flint-symbols", "dep:notify", "dep:lzma-rust2"]
 
 [dependencies]
 async-trait.workspace = true
+chrono = { version = "0.4", features = ["clock"] }
 flate2.workspace = true
 futures-util.workspace = true
 lzma-rust2 = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
+md-5.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -28,6 +30,7 @@ url.workspace = true
 zip.workspace = true
 flint-core = { path = "../flint-core" }
 flint-symbols = { path = "../flint-symbols", optional = true }
+windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -282,8 +282,10 @@ fn unpack(
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, flint_core::FlintError> {
     use flint_symbols::ArchiveFormat::*;
     match format {
-        TarXz => crate::archive::extract_tar_xz(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT),
-        Zip => crate::archive::extract_zip(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT),
+        TarXz => crate::archive::extract_tar_xz(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT)
+            .map(component_files),
+        Zip => crate::archive::extract_zip(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT)
+            .map(component_files),
         Files => {
             // Inline container: {"files": [{"path": "...", "base64": "..."}]}.
             #[derive(serde::Deserialize)]
@@ -305,6 +307,13 @@ fn unpack(
             Ok(entries)
         }
     }
+}
+
+fn component_files(entries: Vec<crate::archive::ArchiveEntry>) -> Vec<(PathBuf, Vec<u8>)> {
+    entries.into_iter().filter_map(|entry| match entry {
+        crate::archive::ArchiveEntry::File(path, bytes) => Some((path, bytes)),
+        crate::archive::ArchiveEntry::Directory(_) => None,
+    }).collect()
 }
 
 fn internal(message: impl Into<String>) -> flint_core::FlintError {

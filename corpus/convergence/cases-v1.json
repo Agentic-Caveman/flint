@@ -1,0 +1,736 @@
+{
+  "schemaVersion": 1,
+  "fixtureSet": "flint-convergence-core-v1",
+  "safety": "curated-inert",
+  "hostEvidence": "none",
+  "mismatchTaxonomy": {
+    "version": 1,
+    "vocabularyOwner": "fixture",
+    "note": "E-05: the single mismatch vocabulary both repositories classify a convergence divergence with. Every adapter reads this block and must be able to emit exactly these codes, so a divergence is named identically no matter which side observed it. Codes are stable identifiers, not prose: renaming one is a breaking change to cross-side triage.",
+    "axes": [
+      {
+        "code": "fixture_contract",
+        "stage": "pre-flight",
+        "asserts": "The fixture itself is well formed and admissible: schemaVersion/safety/hostEvidence, the taxonomy block itself, unique case IDs, platform and cwd shape, empty top-level stdin, default policy with no grants, default limits, an evidenceOrder array, safe relative fixture/effect/archive paths, and a well-formed developmentState marker. Reported before anything executes."
+      },
+      {
+        "code": "invocation_identity",
+        "stage": "pre-flight",
+        "asserts": "The graded invocation is the case's literal `invocation.script`. inventoryKey is a normalized grouping label and must never stand in for the invocation, and no two cases with different scripts may be collapsed into one verdict. This axis is what makes a normalized-head surrogate a reportable divergence instead of a silent pass."
+      },
+      {
+        "code": "result_class",
+        "stage": "outcome",
+        "asserts": "Whether the invocation completed or was refused, plus the refusal class and steer kind: completed | unsupported_construct | capability_unknown | invalid_expansion, with expected.steerKind."
+      },
+      {
+        "code": "shell_status",
+        "stage": "outcome",
+        "asserts": "expected.shellStatus for a completed invocation. Refusals pin null and are never shell-status graded: a refused invocation has no shell status to compare, and grading the null against it would let a completed-with-no-status case pass for the wrong reason."
+      },
+      {
+        "code": "stdout_bytes",
+        "stage": "outcome",
+        "asserts": "The exact retained stdout bytes of the literal invocation, compared as bytes rather than as text so invalid UTF-8 cannot pass."
+      },
+      {
+        "code": "stderr_bytes",
+        "stage": "outcome",
+        "asserts": "The exact retained stderr bytes of the literal invocation, compared as bytes rather than as text so invalid UTF-8 cannot pass."
+      },
+      {
+        "code": "file_bytes",
+        "stage": "effects",
+        "asserts": "Every path in expected.files exists in the workspace afterwards with exactly the fixture bytes, and no expected file is missing."
+      },
+      {
+        "code": "archive_bytes",
+        "stage": "effects",
+        "asserts": "For expected.archiveProfile: the deterministic archive digest, the tar record-size multiple, and every entry's path, uid, gid, mtime, and mode."
+      }
+    ],
+    "notYetGraded": {
+      "effect_paths": "expected.effects.reads/writes are shape-checked in pre-flight only; no adapter grades the observed effect set. T03 owns that claim.",
+      "evidence_order": "expected.evidenceOrder is required to be an array and is otherwise ungraded; it must stay empty until an adapter can compare it to observed evidence. T03 owns that claim."
+    }
+  },
+  "cases": [
+    {
+      "id": "t01-c01-comment",
+      "batch": "C01",
+      "platform": "all",
+      "inventoryKey": "printf",
+      "invocation": {
+        "script": "printf 'a#b' # comment",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "a#b",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-c02-negation",
+      "batch": "C02",
+      "platform": "all",
+      "inventoryKey": "false",
+      "invocation": {
+        "script": "! false",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-c03-escaped-space",
+      "batch": "C03",
+      "platform": "all",
+      "inventoryKey": "printf",
+      "invocation": {
+        "script": "printf '%s\\n' a\\ b",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "a b\n",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-c04-field-split",
+      "batch": "C04",
+      "platform": "all",
+      "inventoryKey": "printf",
+      "invocation": {
+        "script": "X='a b'; printf '<%s>\\n' $X",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "<a>\n<b>\n",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-c05-home-tilde",
+      "batch": "C05",
+      "platform": "all",
+      "inventoryKey": "printf",
+      "invocation": {
+        "script": "printf '%s\\n' ~",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {
+        "HOME": "fixture-home"
+      },
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "fixture-home\n",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-c06-invalid-name",
+      "batch": "C06",
+      "platform": "all",
+      "inventoryKey": "printf",
+      "invocation": {
+        "script": "printf '%s\\n' ${1BAD}",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "invalid_expansion",
+        "shellStatus": null,
+        "stdoutUtf8": "",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-c07-arithmetic",
+      "batch": "C07",
+      "platform": "all",
+      "inventoryKey": "printf",
+      "invocation": {
+        "script": "printf '%s\\n' $((2+3*4))",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "14\n",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-c08-backticks",
+      "batch": "C08",
+      "platform": "all",
+      "inventoryKey": "printf",
+      "invocation": {
+        "script": "printf '%s\\n' `printf inner`",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "inner\n",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-c09-previous-status",
+      "batch": "C09",
+      "platform": "all",
+      "inventoryKey": "false",
+      "invocation": {
+        "script": "false; printf '%s\\n' $?",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "1\n",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-c10-authorized-write",
+      "batch": "C10",
+      "platform": "all",
+      "inventoryKey": "printf",
+      "invocation": {
+        "script": "printf x > out.txt",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": [
+          {
+            "path": "out.txt",
+            "contentUtf8": "old"
+          }
+        ]
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": [
+            "out.txt"
+          ]
+        },
+        "files": [
+          {
+            "path": "out.txt",
+            "contentUtf8": "x"
+          }
+        ],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-c14-cmdlet-literal",
+      "batch": "C14",
+      "platform": "all",
+      "inventoryKey": "get-childitem",
+      "invocation": {
+        "script": "Get-ChildItem .",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "unsupported_construct",
+        "shellStatus": null,
+        "stdoutUtf8": "",
+        "stderrUtf8": "",
+        "steerKind": "unsupported_construct",
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-c15-unknown-uppercase",
+      "batch": "C15",
+      "platform": "all",
+      "inventoryKey": "frobnicate-3000",
+      "invocation": {
+        "script": "FROBNICATE-3000.EXE --version",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "capability_unknown",
+        "shellStatus": null,
+        "stdoutUtf8": "",
+        "stderrUtf8": "",
+        "steerKind": "unknown_command",
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-p01-mixed-adjacent",
+      "batch": "C04",
+      "probe": "P01",
+      "platform": "all",
+      "inventoryKey": "printf",
+      "invocation": {
+        "script": "printf '<%s>\\n' pre'one two'post",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "<preone twopost>\n",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-p02-xargs-empty",
+      "batch": "C32",
+      "probe": "P02",
+      "platform": "all",
+      "inventoryKey": "xargs",
+      "invocation": {
+        "script": "printf '' | xargs -r echo SHOULD_NOT_RUN; printf done",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "done",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-p03-evidence-order",
+      "batch": "C18",
+      "probe": "P03",
+      "platform": "all",
+      "inventoryKey": "printf",
+      "invocation": {
+        "script": "printf x | cat; printf '%s\\n' $(printf y | cat)",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "xy\n",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-p04-case-glob",
+      "batch": "C20",
+      "probe": "P04",
+      "platform": "windows",
+      "inventoryKey": "printf",
+      "invocation": {
+        "script": "printf '%s\\n' CaseDir/*.TXT",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [
+          "CaseDir"
+        ],
+        "files": [
+          {
+            "path": "CaseDir/Alpha.TXT",
+            "contentUtf8": "A"
+          },
+          {
+            "path": "CaseDir/beta.txt",
+            "contentUtf8": "b"
+          }
+        ]
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "CaseDir/Alpha.TXT\n",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    },
+    {
+      "id": "t01-p05-tar-metadata",
+      "batch": "C49",
+      "probe": "P05",
+      "platform": "all",
+      "inventoryKey": "tar",
+      "invocation": {
+        "script": "tar -cf bundle.tar tree",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [
+          "tree",
+          "tree/nested",
+          "tree/empty"
+        ],
+        "files": [
+          {
+            "path": "tree/alpha.txt",
+            "contentUtf8": "alpha\n"
+          },
+          {
+            "path": "tree/nested/beta.bin",
+            "contentBytes": [66, 0, 255, 10]
+          },
+          {
+            "path": "tree/nested/gamma.txt",
+            "contentUtf8": "gamma\n"
+          }
+        ]
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "completed",
+        "shellStatus": 0,
+        "stdoutUtf8": "",
+        "stderrUtf8": "",
+        "steerKind": null,
+        "effects": {
+          "reads": ["tree"],
+          "writes": ["bundle.tar"]
+        },
+        "files": [],
+        "evidenceOrder": [],
+        "archiveProfile": {
+          "output": "bundle.tar",
+          "fileMode": "0644",
+          "directoryMode": "0755",
+          "uid": 0,
+          "gid": 0,
+          "mtime": 0,
+          "recordMultiple": 10240,
+          "sha256": "92b93914e465ea2b1619f7cd6141eb8bf6546a1e59203af9eb9d65ea12772a64",
+          "entryNames": [
+            "tree/",
+            "tree/alpha.txt",
+            "tree/empty/",
+            "tree/nested/",
+            "tree/nested/beta.bin",
+            "tree/nested/gamma.txt"
+          ]
+        }
+      }
+    },
+    {
+      "id": "t01-c15-powershell-suffix",
+      "batch": "C15",
+      "platform": "all",
+      "inventoryKey": "powershell",
+      "invocation": {
+        "script": "powershell.exe -NoProfile -Command Get-ChildItem",
+        "stdinBase64": ""
+      },
+      "workspace": {
+        "cwd": ".",
+        "directories": [],
+        "files": []
+      },
+      "environment": {},
+      "authority": {
+        "policy": "default",
+        "grants": []
+      },
+      "limits": {},
+      "expected": {
+        "resultClass": "capability_unknown",
+        "shellStatus": null,
+        "stdoutUtf8": "",
+        "stderrUtf8": "",
+        "steerKind": "unknown_command",
+        "effects": {
+          "reads": [],
+          "writes": []
+        },
+        "files": [],
+        "evidenceOrder": []
+      }
+    }
+  ]
+}

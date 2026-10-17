@@ -23,13 +23,42 @@ pub struct LocalHost {
 
 impl LocalHost {
     pub async fn open(options: LocalHostOptions) -> Result<Self, FlintError> {
-        Self::open_with_event_tee(options, None).await
+        Self::open_inner(options, false, None, None).await
     }
 
     /// Open the local host with an additional event receiver (a protocol
     /// server's bridge). Ordinary behavior is unchanged without one.
     pub async fn open_with_event_tee(
         options: LocalHostOptions,
+        event_tee: Option<Arc<dyn EventSink>>,
+    ) -> Result<Self, FlintError> {
+        Self::open_inner(options, false, None, event_tee).await
+    }
+
+    /// C56: open with an explicit PATH-entry list for the capability PATH
+    /// evidence, mirroring CD's `StandaloneHost::with_effective_path`. The
+    /// K02/C15 pins were observed under controlled PATHs; `None` provides no
+    /// PATH evidence at all, so classification consults grants only (the
+    /// C15 ambient-path contract). The C56 g5 parity injects entries
+    /// explicitly to replay CD's observed CapabilityRequired.
+    pub async fn open_with_path_entries(
+        options: LocalHostOptions,
+        path_entries: Option<Vec<std::path::PathBuf>>,
+    ) -> Result<Self, FlintError> {
+        Self::open_inner(options, false, path_entries, None).await
+    }
+
+    /// C36 ruling: containment is host policy. This variant builds the same
+    /// host with a policy that contains file effects to the workspace root,
+    /// for contracts that pin fail-closed denial at the HOST layer.
+    pub async fn open_contained(options: LocalHostOptions) -> Result<Self, FlintError> {
+        Self::open_inner(options, true, None, None).await
+    }
+
+    async fn open_inner(
+        options: LocalHostOptions,
+        contained: bool,
+        path_entries: Option<Vec<std::path::PathBuf>>,
         event_tee: Option<Arc<dyn EventSink>>,
     ) -> Result<Self, FlintError> {
         let workspace = crate::filesystem::canonicalize_or_create(&options.workspace_root)
@@ -61,15 +90,19 @@ impl LocalHost {
             Some(tee) => Arc::new(TeeEventSink { sinks: vec![Arc::new(LocalEventSink), tee] }),
             None => Arc::new(LocalEventSink),
         };
-        let policy = Arc::new(LocalPolicy { workspace: workspace.clone() });
-        let resolver = Arc::new(LocalCapabilities { capabilities });
+        let policy = Arc::new(LocalPolicy {
+            workspace: workspace.clone(),
+            contained,
+        });
+        let resolver = Arc::new(LocalCapabilities { capabilities, path_entries });
         let mutations = Arc::new(LocalMutationSink);
         let builder = FlintRuntime::builder()
             .policy_engine(policy)
             .capability_resolver(resolver)
             .evidence_sink(evidence)
             .event_sink(events)
-            .mutation_sink(mutations);
+            .mutation_sink(mutations)
+            .preference(crate::preference::PreferenceContext::none().with_workspace_root(&workspace));
         #[cfg(feature = "symbols")]
         let symbol_approval = Arc::new(crate::symbols::SymbolApprovalBroker::default());
         #[cfg(feature = "symbols")]
@@ -269,8 +302,12 @@ fn load_capabilities(path: &Path) -> Result<BTreeMap<String, CapabilityGrant>, F
                     ))
                 }
             };
+            // C56 supplement (receipt a9eaff0b): grant keys canonicalize to
+            // lowercase at load time, matching CD's canonicalized manifest
+            // resolution; the grant's  keeps the authored spelling
+            // for evidence.
             result.insert(
-                name.clone(),
+                name.to_ascii_lowercase(),
                 CapabilityGrant {
                     command: name.clone(),
                     executable,
@@ -284,16 +321,28 @@ fn load_capabilities(path: &Path) -> Result<BTreeMap<String, CapabilityGrant>, F
 
 struct LocalPolicy {
     workspace: PathBuf,
+    /// C36 ruling: containment is host policy. `open` builds a permissive
+    /// reference host (declared effects allowed anywhere); `open_contained`
+    /// builds a host that contains file effects to the workspace root.
+    contained: bool,
 }
 #[async_trait]
 impl PolicyEngine for LocalPolicy {
     async fn evaluate(&self, request: AuthorizationRequest) -> Result<PolicyDecision, HostError> {
         let is_network = matches!(&request, AuthorizationRequest::NetworkConnect { .. });
         let allowed = match request {
+            // C36 ruling (2026-10-13): containment is host policy, not a
+            // runtime rule. The runtime authorizes the exact operand path a
+            // command declares and its filesystem enforces exactly those
+            // granted effect boundaries; undeclared effects still refuse as
+            // IoDenied. `open` builds this permissive reference host (CD WS-0
+            // parity); `open_contained` builds a containing host for callers
+            // that require the workspace boundary at the host layer.
             AuthorizationRequest::FileRead { path, .. }
             | AuthorizationRequest::FileWrite { path, .. }
             | AuthorizationRequest::FileDelete { path, .. } => {
-                path == Path::new("NUL")
+                !self.contained
+                    || path == Path::new("NUL")
                     || crate::policy::allows_workspace(&self.workspace, &path)
             }
             AuthorizationRequest::ArchiveExpand {
@@ -336,16 +385,66 @@ impl PolicyEngine for LocalPolicy {
 }
 struct LocalCapabilities {
     capabilities: BTreeMap<String, CapabilityGrant>,
+    /// C56: the PATH entries the PATH evidence searches. `None` means NO
+    /// PATH evidence: classification consults grants only, never the
+    /// environment (C15's pinned ambient-path contract). Hosts that mirror
+    /// CD's effective-PATH evidence pass entries explicitly.
+    path_entries: Option<Vec<std::path::PathBuf>>,
 }
 #[async_trait]
 impl CapabilityResolver for LocalCapabilities {
     async fn resolve(&self, request: CapabilityRequest) -> Result<CapabilityResolution, HostError> {
+        // C56 supplement (receipt a9eaff0b): CD's manifest canonicalizes the
+        // command before the grant lookup, so a granted key matches in every
+        // spelling (the executed `Tool.exe` grant runs from `tool.exe`).
+        let canonical = request.command.to_ascii_lowercase();
         Ok(self
             .capabilities
-            .get(&request.command)
+            .get(&canonical)
             .cloned()
             .map(CapabilityResolution::Granted)
-            .unwrap_or(CapabilityResolution::KnownUnavailable(request)))
+            .unwrap_or(CapabilityResolution::Unknown))
+    }
+
+    /// C15: a plain map lookup, used to decide whether a preference row's
+    /// destination is actionable without recording a capability request.
+    fn probe(&self, command: &str) -> CapabilityProbe {
+        // C56 supplement: the grant lookup is case-insensitive, matching CD's
+        // canonicalized manifest resolution.
+        if self.capabilities.contains_key(&command.to_ascii_lowercase()) {
+            CapabilityProbe::Granted
+        } else {
+            CapabilityProbe::Unknown
+        }
+    }
+
+    /// C56: the real PATH search. A bare command name (never a path) is
+    /// looked up in every HOST-PROVIDED PATH directory, with the platform
+    /// executable suffix tried as well; the first hit wins. This mirrors
+    /// CD's manifest resolution, whose host-provided PATH evidence is what
+    /// makes an ungranted `powershell` CapabilityRequired while `cls` stays
+    /// honestly unknown (C56 g3/g5). The ambient process PATH is never
+    /// consulted: classification consults grants and host-declared
+    /// evidence, never the environment (C15's pinned ambient-path
+    /// contract; the CLI host declares no entries).
+    fn find_executable_on_path(&self, command: &str) -> Option<std::path::PathBuf> {
+        if command.is_empty() || command.contains(['\\', '/']) {
+            return None;
+        }
+        let entries = self.path_entries.clone().unwrap_or_default();
+        for dir in entries {
+            let direct = dir.join(command);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            if cfg!(windows) {
+                let suffixed = dir.join(format!("{command}.exe"));
+                if suffixed.is_file() {
+                    return Some(suffixed);
+                }
+            }
+        }
+        None
     }
 }
 struct LocalEvidenceSink {

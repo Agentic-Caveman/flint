@@ -37,6 +37,7 @@ pub enum AndOrOp {
 #[serde(rename_all = "camelCase")]
 pub struct Pipeline {
     pub id: NodeId,
+    pub negated: bool,
     pub commands: Vec<SimpleCommand>,
     pub span: Span,
 }
@@ -55,6 +56,27 @@ pub struct SimpleCommand {
 pub struct Word {
     pub raw: String,
     pub span: Span,
+    #[serde(skip, default)]
+    pub offsets: Vec<usize>,
+}
+
+impl Word {
+    pub fn span_at(&self, at: usize, len: usize) -> Span {
+        if self.offsets.is_empty() {
+            Span {
+                start: self.span.start + at,
+                end: self.span.start + at + len,
+            }
+        } else {
+            let start = self.offsets.get(at).copied().unwrap_or(self.span.start + at);
+            let end = self
+                .offsets
+                .get(at + len)
+                .copied()
+                .unwrap_or_else(|| self.span.start + at + len);
+            Span { start, end }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,6 +94,7 @@ pub enum RedirectionKind {
     Read,
     Write,
     Append,
+    WriteBoth,
     DuplicateInput,
     DuplicateOutput,
 }

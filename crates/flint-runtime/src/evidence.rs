@@ -10,3 +10,33 @@ pub struct EvidenceEvent {
     pub kind: String,
     pub fields: BTreeMap<String, Value>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationIdentity {
+    pub id: String,
+    pub parent_id: Option<String>,
+}
+
+impl OperationIdentity {
+    pub fn new(id: impl Into<String>, parent_id: Option<String>) -> Self {
+        Self {
+            id: id.into(),
+            parent_id,
+        }
+    }
+
+    pub fn child(&self, component: impl AsRef<str>) -> Self {
+        Self::new(
+            format!("{}/{}", self.id, component.as_ref()),
+            Some(self.id.clone()),
+        )
+    }
+
+    pub fn attach(&self, event: &mut EvidenceEvent) {
+        event.fields.insert("operationId".into(), Value::String(self.id.clone()));
+        event.fields.insert(
+            "parentOperationId".into(),
+            self.parent_id.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+    }
+}

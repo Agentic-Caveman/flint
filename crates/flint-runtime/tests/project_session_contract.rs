@@ -241,3 +241,45 @@ async fn dropping_the_final_lease_removes_the_session() {
     let fresh = runtime.open_project(workspace.path()).await.unwrap();
     assert_eq!(fresh.broker().epoch(), 0);
 }
+
+#[tokio::test]
+async fn commands_in_a_subdirectory_invalidate_the_open_project() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let child = workspace.path().join("src");
+    std::fs::create_dir(&child).unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let runtime = runtime(recorded.clone());
+    let project = runtime.open_project(workspace.path()).await.unwrap();
+
+    let result = runtime.execute(request("touch changed.rs", &child, state.path())).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(project.broker().epoch(), 1);
+    let events = recorded.lock().unwrap();
+    assert_eq!(events[0].project_root, project.canonical_root());
+    assert_eq!(events[0].paths, vec![child.canonicalize().unwrap().join("changed.rs")]);
+}
+
+#[tokio::test]
+async fn substitutions_after_cd_share_the_parent_project_epoch() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::create_dir(workspace.path().join("src")).unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let runtime = runtime(recorded.clone());
+    let project = runtime.open_project(workspace.path()).await.unwrap();
+    let mut subscription = project.broker().subscribe();
+
+    let result = runtime.execute(request(
+        "cd src; echo \"$(touch inner.rs)\"; touch outer.rs",
+        workspace.path(), state.path(),
+    )).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(project.broker().epoch(), 2);
+    let inner = subscription.try_recv().unwrap();
+    let outer = subscription.try_recv().unwrap();
+    assert_eq!(inner.paths[0].path, Path::new("src/inner.rs"));
+    assert_eq!(outer.paths[0].path, Path::new("src/outer.rs"));
+    assert_eq!((inner.epoch, outer.epoch), (1, 2));
+    assert_ne!(inner.operation_id, outer.operation_id);
+}

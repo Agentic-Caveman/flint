@@ -1,0 +1,838 @@
+[
+  {
+    "id": "quote-plain",
+    "families": [
+      "quoting"
+    ],
+    "command": "echo hello"
+  },
+  {
+    "id": "quote-single-space",
+    "families": [
+      "quoting"
+    ],
+    "command": "printf '%s\\n' 'a b'"
+  },
+  {
+    "id": "quote-operator-literal",
+    "families": [
+      "quoting"
+    ],
+    "command": "printf '%s\\n' 'a|b;c'"
+  },
+  {
+    "id": "quote-escaped-double",
+    "families": [
+      "quoting"
+    ],
+    "command": "printf '%s\\n' \"a\\\"b\""
+  },
+  {
+    "id": "quote-mixed-adjacent",
+    "families": [
+      "quoting"
+    ],
+    "command": "printf '%s\\n' 'a'\"b\"'c'"
+  },
+  {
+    "id": "quote-empty-string",
+    "families": [
+      "quoting"
+    ],
+    "command": "printf '[%s]\\n' ''"
+  },
+  {
+    "id": "quote-dollar-in-single",
+    "families": [
+      "quoting"
+    ],
+    "command": "printf '%s\\n' '$X'"
+  },
+  {
+    "id": "expansion-unquoted-split",
+    "families": [
+      "quoting",
+      "expansion",
+      "pipeline"
+    ],
+    "command": "X='a b'; printf '<%s>\\n' $X"
+  },
+  {
+    "id": "expansion-quoted-nosplit",
+    "families": [
+      "quoting",
+      "expansion",
+      "pipeline"
+    ],
+    "command": "X='a b'; printf '<%s>\\n' \"$X\""
+  },
+  {
+    "id": "parameter-default",
+    "families": [
+      "expansion"
+    ],
+    "command": "echo ${MISSING:-fallback}"
+  },
+  {
+    "id": "parameter-alt",
+    "families": [
+      "expansion",
+      "pipeline"
+    ],
+    "command": "X=set; echo ${X:+present}"
+  },
+  {
+    "id": "parameter-length",
+    "families": [
+      "expansion",
+      "pipeline"
+    ],
+    "command": "X=abcd; echo ${#X}"
+  },
+  {
+    "id": "glob-unquoted",
+    "families": [
+      "quoting",
+      "expansion",
+      "pipeline"
+    ],
+    "command": "touch alpha.txt beta.rs; printf '%s\\n' *.txt"
+  },
+  {
+    "id": "glob-question",
+    "families": [
+      "quoting",
+      "expansion",
+      "pipeline"
+    ],
+    "command": "touch a1 a2 b1; printf '%s\\n' a?"
+  },
+  {
+    "id": "glob-no-match-literal",
+    "families": [
+      "quoting",
+      "expansion"
+    ],
+    "command": "printf '%s\\n' zzz*.none"
+  },
+  {
+    "id": "pipeline-grep",
+    "families": [
+      "quoting",
+      "pipeline"
+    ],
+    "command": "printf '%s\\n' alpha beta | grep beta"
+  },
+  {
+    "id": "pipeline-two-stage",
+    "families": [
+      "quoting",
+      "pipeline"
+    ],
+    "command": "printf '%s\\n' c b a | sort | head -n 1"
+  },
+  {
+    "id": "pipeline-wc",
+    "families": [
+      "quoting",
+      "pipeline"
+    ],
+    "command": "printf 'a\\nb\\nc\\n' | wc -l"
+  },
+  {
+    "id": "and-or-recover",
+    "families": [
+      "pipeline"
+    ],
+    "command": "false || echo recovered"
+  },
+  {
+    "id": "and-or-success",
+    "families": [
+      "pipeline"
+    ],
+    "command": "true && echo ok"
+  },
+  {
+    "id": "and-or-chain",
+    "families": [
+      "pipeline"
+    ],
+    "command": "true && echo one && echo two"
+  },
+  {
+    "id": "semicolon-sequence",
+    "families": [
+      "pipeline"
+    ],
+    "command": "echo first; echo second"
+  },
+  {
+    "id": "pipeline-grep-count",
+    "families": [
+      "quoting",
+      "pipeline"
+    ],
+    "command": "printf 'x\\ny\\nx\\n' | grep -c x"
+  },
+  {
+    "id": "redirection-write-read",
+    "families": [
+      "quoting",
+      "pipeline",
+      "redirection"
+    ],
+    "command": "printf '%s\\n' redirection > result.txt; cat result.txt"
+  },
+  {
+    "id": "redirection-stdin",
+    "families": [
+      "quoting",
+      "pipeline",
+      "redirection"
+    ],
+    "command": "printf '%s\\n' input > input.txt; cat < input.txt"
+  },
+  {
+    "id": "redirection-append",
+    "families": [
+      "pipeline",
+      "redirection"
+    ],
+    "command": "printf a > append.txt; printf b >> append.txt; cat append.txt"
+  },
+  {
+    "id": "redirection-stderr-file",
+    "families": [
+      "quoting",
+      "pipeline",
+      "redirection"
+    ],
+    "command": "printf 'kept\\n' 2> errors.txt; cat errors.txt"
+  },
+  {
+    "id": "redirection-stderr-merge",
+    "families": [
+      "quoting",
+      "redirection"
+    ],
+    "command": "printf 'merged\\n' 2>&1"
+  },
+  {
+    "id": "redirection-discard-stderr",
+    "families": [
+      "quoting",
+      "redirection"
+    ],
+    "command": "printf 'kept\\n' 2>/dev/null"
+  },
+  {
+    "id": "command-substitution",
+    "families": [
+      "substitution"
+    ],
+    "command": "echo $(printf nested)"
+  },
+  {
+    "id": "command-substitution-backtick",
+    "families": [
+      "substitution"
+    ],
+    "command": "echo `printf back`"
+  },
+  {
+    "id": "arithmetic-substitution",
+    "families": [
+      "pipeline",
+      "substitution"
+    ],
+    "command": "X=7; echo $((X+5))"
+  },
+  {
+    "id": "sed-substitute",
+    "families": [
+      "quoting",
+      "pipeline",
+      "textProcessing"
+    ],
+    "command": "printf 'one one\\n' | sed 's/one/two/'"
+  },
+  {
+    "id": "sed-substitute-global",
+    "families": [
+      "quoting",
+      "pipeline",
+      "textProcessing"
+    ],
+    "command": "printf 'one one\\n' | sed 's/one/two/g'"
+  },
+  {
+    "id": "sed-print-line",
+    "families": [
+      "quoting",
+      "pipeline",
+      "textProcessing"
+    ],
+    "command": "printf 'a\\nb\\nc\\n' | sed -n '2p'"
+  },
+  {
+    "id": "sed-delete-line",
+    "families": [
+      "quoting",
+      "pipeline",
+      "textProcessing"
+    ],
+    "command": "printf 'a\\nb\\nc\\n' | sed '2d'"
+  },
+  {
+    "id": "awk-field",
+    "families": [
+      "quoting",
+      "pipeline",
+      "textProcessing"
+    ],
+    "command": "printf 'a b\\nc d\\n' | awk '{print $2}'"
+  },
+  {
+    "id": "awk-separator",
+    "families": [
+      "quoting",
+      "pipeline",
+      "textProcessing"
+    ],
+    "command": "printf 'a:b\\nc:d\\n' | awk -F: '{print $2}'"
+  },
+  {
+    "id": "grep-insensitive",
+    "families": [
+      "quoting",
+      "pipeline",
+      "textProcessing"
+    ],
+    "command": "printf 'Alpha\\nbeta\\n' | grep -i alpha"
+  },
+  {
+    "id": "grep-invert",
+    "families": [
+      "quoting",
+      "pipeline",
+      "textProcessing"
+    ],
+    "command": "printf 'keep\\ndrop\\n' | grep -v drop"
+  },
+  {
+    "id": "grep-numbered",
+    "families": [
+      "quoting",
+      "pipeline",
+      "textProcessing"
+    ],
+    "command": "printf 'x\\ny\\n' | grep -n y"
+  },
+  {
+    "id": "seq-basic",
+    "families": [
+      "coreutils"
+    ],
+    "command": "seq 3"
+  },
+  {
+    "id": "seq-range",
+    "families": [
+      "coreutils"
+    ],
+    "command": "seq 2 5"
+  },
+  {
+    "id": "cut-fields",
+    "families": [
+      "quoting",
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "printf 'a,b,c\\n' | cut -d, -f2"
+  },
+  {
+    "id": "cut-chars",
+    "families": [
+      "quoting",
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "printf 'abcdef\\n' | cut -c2-4"
+  },
+  {
+    "id": "tr-translate",
+    "families": [
+      "quoting",
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "printf 'abc\\n' | tr 'a-c' 'x-z'"
+  },
+  {
+    "id": "tr-delete",
+    "families": [
+      "quoting",
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "printf 'banana\\n' | tr -d 'a'"
+  },
+  {
+    "id": "tee-through",
+    "families": [
+      "quoting",
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "printf 'copy\\n' | tee out.txt; cat out.txt"
+  },
+  {
+    "id": "xargs-batch",
+    "families": [
+      "quoting",
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "printf '1 2 3' | xargs -n 1 echo"
+  },
+  {
+    "id": "xargs-replace",
+    "families": [
+      "quoting",
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "printf 'a\\nb\\n' | xargs -I {} echo item {}"
+  },
+  {
+    "id": "find-name",
+    "families": [
+      "quoting",
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "mkdir -p sub; touch sub/keep.txt sub/skip.rs; find . -name '*.txt'"
+  },
+  {
+    "id": "find-type-dir",
+    "families": [
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "mkdir -p d1; touch f1; find . -maxdepth 1 -type d | sort"
+  },
+  {
+    "id": "diff-unified",
+    "families": [
+      "quoting",
+      "pipeline",
+      "redirection",
+      "coreutils"
+    ],
+    "command": "printf 'a\\nb\\n' > f1; printf 'a\\nc\\n' > f2; diff -u --label f1 --label f2 f1 f2"
+  },
+  {
+    "id": "nl-number",
+    "families": [
+      "quoting",
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "printf 'x\\ny\\n' | nl"
+  },
+  {
+    "id": "paste-two",
+    "families": [
+      "quoting",
+      "pipeline",
+      "redirection",
+      "coreutils"
+    ],
+    "command": "printf '1\\n2\\n' > c1; printf 'a\\nb\\n' > c2; paste c1 c2"
+  },
+  {
+    "id": "comm-both",
+    "families": [
+      "quoting",
+      "pipeline",
+      "redirection",
+      "coreutils"
+    ],
+    "command": "printf 'a\\nb\\n' > s1; printf 'b\\nc\\n' > s2; comm s1 s2"
+  },
+  {
+    "id": "head-bytes",
+    "families": [
+      "quoting",
+      "pipeline",
+      "coreutils"
+    ],
+    "command": "printf 'hello' | head -c 3"
+  },
+  {
+    "id": "sleep-zero",
+    "families": [
+      "coreutils"
+    ],
+    "command": "sleep 0"
+  },
+  {
+    "id": "tar-roundtrip",
+    "families": [
+      "pipeline",
+      "redirection",
+      "archive"
+    ],
+    "command": "mkdir pack; printf hello > pack/a.txt; tar -czf out.tgz pack; rm -r pack; tar -xzf out.tgz; cat pack/a.txt"
+  },
+  {
+    "id": "tar-list",
+    "families": [
+      "pipeline",
+      "archive"
+    ],
+    "command": "mkdir pack; touch pack/a.txt; tar -cf out.tar pack; tar -tf out.tar"
+  },
+  {
+    "id": "winpath-echo-unquoted",
+    "families": [
+      "windowsPaths"
+    ],
+    "command": "echo C:\\workspace\\one\\two.html",
+    "divergence": "windows-paths",
+    "expect": {
+      "stdout": "C:\\workspace\\one\\two.html\n",
+      "exitCode": 0
+    }
+  },
+  {
+    "id": "winpath-printf-unquoted",
+    "families": [
+      "windowsPaths"
+    ],
+    "command": "printf '%s\\n' C:\\workspace\\data\\file.txt",
+    "divergence": "windows-paths",
+    "expect": {
+      "stdout": "C:\\workspace\\data\\file.txt\n",
+      "exitCode": 0
+    }
+  },
+  {
+    "id": "colon-noop",
+    "families": [
+      "pipeline",
+      "builtinCoverage"
+    ],
+    "command": ": && echo ok"
+  },
+  {
+    "id": "pwd-basename",
+    "families": [
+      "quoting",
+      "pipeline",
+      "substitution",
+      "builtinCoverage"
+    ],
+    "command": "mkdir -p work; cd work; basename \"$(pwd)\""
+  },
+  {
+    "id": "cd-nested",
+    "families": [
+      "quoting",
+      "pipeline",
+      "substitution",
+      "builtinCoverage"
+    ],
+    "command": "mkdir -p a/b; cd a/b; basename \"$(pwd)\""
+  },
+  {
+    "id": "export-then-unset",
+    "families": [
+      "quoting",
+      "expansion",
+      "pipeline",
+      "builtinCoverage"
+    ],
+    "command": "export X=1; echo \"$X\"; unset X; echo \"[${X:-gone}]\""
+  },
+  {
+    "id": "ls-sorted",
+    "families": [
+      "pipeline",
+      "builtinCoverage"
+    ],
+    "command": "touch b.txt a.txt; ls"
+  },
+  {
+    "id": "cp-copies-content",
+    "families": [
+      "quoting",
+      "pipeline",
+      "redirection",
+      "builtinCoverage"
+    ],
+    "command": "printf 'x\\n' > a; cp a b; cat b"
+  },
+  {
+    "id": "mv-renames-and-removes",
+    "families": [
+      "quoting",
+      "pipeline",
+      "redirection",
+      "builtinCoverage"
+    ],
+    "command": "printf 'x\\n' > a; mv a b; cat b; [ -e a ] || echo gone"
+  },
+  {
+    "id": "tail-last-two",
+    "families": [
+      "quoting",
+      "pipeline",
+      "builtinCoverage"
+    ],
+    "command": "printf '1\\n2\\n3\\n' | tail -n 2"
+  },
+  {
+    "id": "uniq-adjacent",
+    "families": [
+      "quoting",
+      "pipeline",
+      "builtinCoverage"
+    ],
+    "command": "printf 'a\\na\\nb\\n' | uniq"
+  },
+  {
+    "id": "test-file-exists",
+    "families": [
+      "pipeline",
+      "builtinCoverage"
+    ],
+    "command": "touch f; test -f f && echo yes"
+  },
+  {
+    "id": "bracket-string-equal",
+    "families": [
+      "pipeline",
+      "builtinCoverage"
+    ],
+    "command": "[ abc = abc ] && echo eq"
+  },
+  {
+    "id": "basename-path",
+    "families": [
+      "builtinCoverage"
+    ],
+    "command": "basename /one/two/three.txt"
+  },
+  {
+    "id": "basename-strip-suffix",
+    "families": [
+      "builtinCoverage"
+    ],
+    "command": "basename /one/two/three.txt .txt"
+  },
+  {
+    "id": "dirname-path",
+    "families": [
+      "builtinCoverage"
+    ],
+    "command": "dirname /one/two/three.txt"
+  },
+  {
+    "id": "env-wrapper",
+    "families": [
+      "quoting",
+      "builtinCoverage"
+    ],
+    "command": "env FOO=bar printf '%s\\n' ok"
+  },
+  {
+    "id": "realpath-basename",
+    "families": [
+      "quoting",
+      "pipeline",
+      "substitution",
+      "builtinCoverage"
+    ],
+    "command": "mkdir -p r; basename \"$(realpath r)\""
+  },
+  {
+    "id": "timeout-completes",
+    "families": [
+      "builtinCoverage"
+    ],
+    "command": "timeout 5 echo ok"
+  },
+  {
+    "id": "exit-stops-script",
+    "families": [
+      "pipeline",
+      "builtinCoverage"
+    ],
+    "command": "echo a; exit 0; echo b"
+  },
+  {
+    "id": "exit-status",
+    "families": [
+      "builtinCoverage"
+    ],
+    "command": "exit 3"
+  },
+  {
+    "id": "exit-after-or",
+    "families": [
+      "pipeline",
+      "builtinCoverage"
+    ],
+    "command": "false || exit 7"
+  },
+  {
+    "id": "exit-truncates-to-low-byte",
+    "families": [
+      "builtinCoverage"
+    ],
+    "command": "exit 300"
+  },
+  {
+    "id": "exit-halts-remaining-chain",
+    "families": [
+      "pipeline",
+      "builtinCoverage"
+    ],
+    "command": "false || exit 1 && echo unreachable"
+  },
+  {
+    "id": "sha256sum-known-answer",
+    "families": [
+      "digests"
+    ],
+    "command": "printf 'abc' | sha256sum",
+    "divergence": "digest-separator",
+    "expect": {
+      "stdout": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -\n",
+      "exitCode": 0
+    }
+  },
+  {
+    "id": "md5sum-known-answer",
+    "families": [
+      "digests"
+    ],
+    "command": "printf 'abc' | md5sum",
+    "divergence": "digest-separator",
+    "expect": {
+      "stdout": "900150983cd24fb0d6963f7d28e17f72  -\n",
+      "exitCode": 0
+    }
+  },
+  {
+    "id": "dos-copy-content",
+    "families": [
+      "dosAliases"
+    ],
+    "command": "printf 'x\\n' > a; copy a b; cat b",
+    "divergence": "dos-verb-alias",
+    "expect": {
+      "stdout": "x\n",
+      "exitCode": 0
+    }
+  },
+  {
+    "id": "dos-move-content",
+    "families": [
+      "dosAliases"
+    ],
+    "command": "printf 'x\\n' > a; move a b; cat b",
+    "divergence": "dos-verb-alias",
+    "expect": {
+      "stdout": "x\n",
+      "exitCode": 0
+    }
+  },
+  {
+    "id": "dos-ren-content",
+    "families": [
+      "dosAliases"
+    ],
+    "command": "printf 'x\\n' > a; ren a b; cat b",
+    "divergence": "dos-verb-alias",
+    "expect": {
+      "stdout": "x\n",
+      "exitCode": 0
+    }
+  },
+  {
+    "id": "dos-rename-content",
+    "families": [
+      "dosAliases"
+    ],
+    "command": "printf 'x\\n' > a; rename a b; cat b",
+    "divergence": "dos-verb-alias",
+    "expect": {
+      "stdout": "x\n",
+      "exitCode": 0
+    }
+  },
+  {
+    "id": "dos-del-removes",
+    "families": [
+      "dosAliases"
+    ],
+    "command": "printf 'x\\n' > a; del a; [ -e a ] || printf '%s\\n' gone",
+    "divergence": "dos-verb-alias",
+    "expect": {
+      "stdout": "gone\n",
+      "exitCode": 0
+    }
+  },
+  {
+    "id": "dos-erase-removes",
+    "families": [
+      "dosAliases"
+    ],
+    "command": "printf 'x\\n' > a; erase a; [ -e a ] || printf '%s\\n' gone",
+    "divergence": "dos-verb-alias",
+    "expect": {
+      "stdout": "gone\n",
+      "exitCode": 0
+    }
+  },
+  {
+    "id": "dos-md-creates",
+    "families": [
+      "dosAliases"
+    ],
+    "command": "md sub; cd sub; basename \"$(pwd)\"",
+    "divergence": "dos-verb-alias",
+    "expect": {
+      "stdout": "sub\n",
+      "exitCode": 0
+    }
+  },
+  {
+    "id": "dos-dir-lists",
+    "families": [
+      "dosAliases"
+    ],
+    "command": "touch a.txt b.txt; dir",
+    "divergence": "dos-verb-alias",
+    "expect": {
+      "stdout": "a.txt\nb.txt\n",
+      "exitCode": 0
+    }
+  },
+  {
+    "id": "dos-findstr-matches",
+    "families": [
+      "dosAliases"
+    ],
+    "command": "printf 'hay\\nneedle\\n' > f; findstr needle f",
+    "divergence": "dos-verb-alias",
+    "expect": {
+      "stdout": "needle\n",
+      "exitCode": 0
+    }
+  }
+]

@@ -75,6 +75,18 @@ pub enum CapabilityResolution {
     Denied { reason: String },
     Unknown,
 }
+
+/// Side-effect-free capability evidence used for questions that must not
+/// manufacture a grant request, such as deciding whether a preference steer's
+/// destination is actually actionable.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum CapabilityProbe {
+    Granted,
+    KnownUnavailable,
+    Denied,
+    Unknown,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CapabilityGrant {
@@ -123,6 +135,21 @@ pub trait PolicyEngine: Send + Sync {
 #[async_trait]
 pub trait CapabilityResolver: Send + Sync {
     async fn resolve(&self, request: CapabilityRequest) -> Result<CapabilityResolution, HostError>;
+
+    /// C15: inspect capability evidence without triggering acquisition or
+    /// recording a capability request. Hosts that cannot prove anything return
+    /// `Unknown`.
+    fn probe(&self, _command: &str) -> CapabilityProbe {
+        CapabilityProbe::Unknown
+    }
+
+    /// C56: PATH evidence for the capability-required classification. A real
+    /// executable that merely lacks a manifest entry is requestable
+    /// (`CapabilityRequired`), not unknown. The default is `None`; the local
+    /// resolver implements the real search.
+    fn find_executable_on_path(&self, _command: &str) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 #[async_trait]
 pub trait EvidenceSink: Send + Sync {

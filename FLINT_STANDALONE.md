@@ -18,6 +18,11 @@ are never normative. A conflict is resolved by the more specific delegated local
 unless this file is explicitly amended to supersede it.
 **Time estimates:** Intentionally omitted. Build order is dependency-driven, not calendar-driven.
 
+**Foundation status:** The `foundation-1` implementation is present in this repository and
+the F1–F8 completion gate has been exercised. Part III is retained as the historical
+implementation checklist; checked items record completed work, while the larger
+`agent-shell-1` and product surfaces remain governed by the boundaries stated in Part I.
+
 This repository begins from one public contract. A developer must be able to understand,
 implement, test, and embed Flint without access to any other product, repository, drive,
 private note, or historical source tree.
@@ -1022,6 +1027,80 @@ Unsupported constructs receive a typed error and sanctioned alternative where on
 - A partially parsed script never executes.
 - Validation and execution use the same parser and language profile.
 - Formatting differences do not alter policy classification unexpectedly.
+
+### 12.5 Unsupported shell semantics and external capabilities
+
+Flint distinguishes unsupported language behavior from a missing external
+executable capability. Shell syntax and shell-state/control forms such as
+`command`, `read`, `exit`, `eval`, `set`, `source`, and `[[` must not be treated
+as grantable external programs merely because they are absent from the active
+profile's builtin registry. When the requested shell semantics are unsupported,
+the result is `unsupported_construct`, with a rewrite or supported alternative
+where one exists; it must not carry a `request_capability` steer or imply that
+a user grant can implement the missing semantics. Listing a form here does not
+require that Flint implement it or override an explicit prohibition elsewhere.
+
+Classification applies wherever commands are dispatched, including later list
+and pipeline commands, substitutions, expanded command names, and nested `xargs`
+invocations. A first-word-only syntax check is insufficient. PowerShell and DOS
+compatibility forms follow their documented alias or refusal contracts rather
+than automatically becoming executable acquisition requests.
+
+Ordinary external utilities remain eligible for explicit capability resolution.
+For example, a missing internal `sed` or `awk` implementation does not make a
+configured external executable invalid. Unsupported options or programs within
+an implemented builtin retain that builtin's documented refusal behavior;
+builtins do not silently fall back to external executables.
+
+An unresolved ordinary command without executable or acquisition evidence must
+receive an honest unknown-command outcome without an acquisition steer. It must
+not be classified as a known external capability merely because a registry lookup
+missed. Internal capability-key spelling constraints must not turn ordinary
+command input into a malformed-metadata error; validation of actual capability
+records remains required. Explicit grants and host-provided resolution retain
+their authority boundaries. This contract introduces neither ambient PATH
+discovery nor automatic execution through PowerShell.
+
+**PowerShell boundary.** The frozen recognized cmdlet heads (`Get-ChildItem`,
+`Get-Content`, `Get-Location`, `Select-String`, `ForEach-Object`, `Get-Date`,
+`Out-String`, `Select-Object`, `Start-Process`) are compatibility forms: they
+are refused before resolution with a supported-alternative steer where one
+exists, matching PowerShell's case-insensitive cmdlet convention. The
+PowerShell *hosts* are genuine executables: `powershell.exe`, `powershell`,
+and `pwsh` remain ordinary external capability candidates whatever their
+casing or executable suffix — unconfigured they receive the unknown-command
+outcome, and an explicit grant executes them. Arguments containing PowerShell
+syntax never change a host's classification, and a host's presence never
+reclassifies a cmdlet head.
+
+**DOS/CMD boundary.** The cmd.exe internal commands Code Dweller owns as
+compatibility aliases — `move`, `ren`, `rename`, `copy`, `del`, `erase`, `md`,
+and `dir` — are recognized compatibility forms: they are refused before
+resolution with a steer to the Flint builtin that covers the request
+(`mv`, `mv`, `mv`, `cp`, `rm`, `rm`, `mkdir`, `ls` respectively), case
+insensitively as CMD requires. C56 owns executing those aliases; the refusal
+pins the classification boundary until then. `findstr` is deliberately outside
+this set: it ships as a real Windows executable (`System32\findstr.exe`), so it
+keeps its external-candidate classification — unconfigured it is an ordinary
+unknown command, and an explicit grant executes it. Ambient PATH content must
+never flip either side of this boundary: a `dir.exe` or `rename.exe` supplied
+by a Git-for-Windows or MSYS2 installation does not make a cmd-internal verb an
+executable, and the absence of such entries does not make `findstr` a refusal.
+An explicit grant cannot reclassify a recognized shell, PowerShell, or DOS
+form; grants rescue only genuine external names.
+
+**Implementation status (2026-09-26):** This is the intended contract, not a claim
+of completed foundation coverage. The 2026-09-07 source inspection and CLI probe
+found that unconfigured shell/control forms, the PowerShell heads above, and
+ordinary unknown names all reached capability resolution as
+`capability_required` with `request_capability`. That misclassification is
+corrected: shell/control forms and the frozen PowerShell heads are refused
+before resolution, the DOS/CMD boundary above is pinned, and ordinary unknown
+names receive the honest unknown-command outcome. Final diagnostic/steer
+convergence and cross-side parity remain C15 work, and broader corpus-driven
+cmdlet inventory belongs to later acceptance batches. The target builtin
+families below remain distinct from the implemented foundation builtin list in
+section 43.
 
 ---
 
@@ -2220,6 +2299,28 @@ A release may not tune against the holdout and then continue calling it a holdou
 
 ### 26.4 Taxonomy
 
+Inventory normalization is not behavioral replay. Maintain separate exact
+invocation inputs for semantic grading and normalized keys for grouping,
+counting, deduplication, and reporting. Never execute a normalized inventory key
+as though it were the invocation originally observed. Behavioral fixtures retain
+case, executable suffixes, paths, quoting, and relevant arguments: statistics
+may group `Get-ChildItem` under `get-childitem`, but a fixture for the former must
+reach production with its original spelling. The same applies to `powershell.exe`
+versus `powershell`. Grade classification, error, and steer as well as acquisition
+behavior; absence of an approval request alone does not prove semantic fidelity.
+Respect privacy and execution boundaries by using inert fixtures or in-memory
+comparisons rather than indiscriminate raw-history persistence or execution.
+
+**Implementation status (2026-09-07):** The standalone miner's
+`literalCommandHeadsByUniqueCommand` and `literalCommandHeadsByInvocation` fields
+currently contain normalized heads. Their "literal" label distinguishes direct
+from delegated/effective commands, not exact spelling. Clarifying those fields
+and separating representations for shared behavioral grading are pending T01/T02
+acceptance work in the convergence plan. The existing standalone executed corpus
+uses curated inert fixtures; no normalized-histogram replay defect was established
+in that suite. Focused literal classification tests belong to C14/C15 before
+their later incorporation into shared proof tooling.
+
 Every trace is tagged by:
 
 - language construct;
@@ -2236,6 +2337,59 @@ Every trace is tagged by:
 - denial type;
 - steer effectiveness;
 - non-Flint command dialect (for example PowerShell-shaped or `cmd`-shaped attempts), so scoped-out demand is measured rather than invisible.
+
+The command inventory counts every command in a trace, not the command that
+happens to lead it. Each side of a pipe, each side of `&&` and `||`, and each
+part separated by `;` contributes its own executable head. A trace of
+`printf x | rg x` is evidence for both `printf` and `rg`; `npm run build || exit 1`
+is evidence for both `npm` and `exit`.
+
+This is normative because the inventory is what decides which commands Flint is
+expected to implement, and a leading-command-only census is silently blind to
+most of the text-processing surface. The prior implementation counted the leading
+command alone. It therefore never recorded `exit`, which is why `exit` reached an
+operator as a request to resolve a nonexistent binary from `PATH`, and it
+under-counted `head`, `sort`, `xargs`, `cut`, `uniq`, and `awk` by counting them
+only on the rare occasions they came first. Fixing that census raised the counted
+population by more than half against unchanged inputs.
+
+Two failure modes belong to this rule and must be handled by any implementation
+of it:
+
+- `&` separates a list only outside a redirection. Splitting on `&` inside `2>&1`
+  yields a segment whose first word is `1`, which is a file descriptor and not a
+  command.
+- Shell reserved words lead a segment once a trace is fully segmented, and they
+  divide in two. `do`, `then`, `else`, `elif`, `if`, `while`, and `until` precede
+  a command and must be stepped past; `for`, `case`, `select`, `function`, `in`,
+  `fi`, `done`, and `esac` lead a header or close a block and contribute no
+  command at all. Counting either kind as a command reports reserved words as
+  programs.
+
+Frequency selects which constructs are sampled. It must not select which
+builtins are graded. Every implemented builtin carries at least one oracle case,
+because what makes a builtin worth grading is that it ships, not that it is
+popular. Selecting the graded set by observed frequency left 43 of 69 builtins in
+the prior implementation with no case at all — including `cd`, `ls`, and `pwd`,
+which were among the most-used commands in the corpus, and the entire Windows
+alias, archive, and checksum surface.
+
+That gap is not theoretical. Adding coverage cases immediately showed `basename`
+discarding its `SUFFIX` operand: `basename a/b/three.txt .txt` answered
+`three.txt`, performing something other than what it was asked and reporting
+success. It is the same defect class as a silently dropped flag, it had shipped,
+and no fixture could see it.
+
+Where GNU bash cannot arbitrate a builtin, the case is a divergence contract with
+an embedded expectation, and that expectation is derived from a specification —
+the POSIX command an alias stands for, or a known-answer digest — never from
+observing the implementation under test. A contract written by running the
+implementation records current behavior as correct and tests nothing.
+
+A builtin may be exempt only for a stated reason, recorded with the exemption.
+Legitimate reasons are that the operation reaches the network, inspects processes,
+reads the clock, reports filesystem capacity, or returns metadata whose format
+diverges by platform. "No case has been written yet" is not one.
 
 ### 26.5 Corpus-derived decisions
 
@@ -3028,7 +3182,7 @@ The following requirements apply to every task:
 |---|---|
 | FND-001 | Rust toolchain floor is `1.85`; workspace edition is `2021`. |
 | FND-002 | `cargo fmt` is not run. Formatting is reviewed only where edited. |
-| FND-003 | If JavaScript tooling becomes necessary, use `bun`; this milestone requires none. |
+| FND-003 | Any JavaScript tooling used by the repository uses `bun`; no JavaScript runtime is part of Flint execution. |
 | FND-004 | No manifest, build script, source file, test, or CI command depends on a path outside this repository. |
 | FND-005 | No submitted script is forwarded to a host shell. |
 | FND-006 | An unresolved command never falls through to inherited `PATH`. |
@@ -3068,13 +3222,13 @@ crates/
       executor.rs
       fetch.rs
       filesystem.rs
+      find.rs
       host.rs
       local_host.rs
       policy.rs
       process/{mod,unix,windows}.rs
-      registry.rs
       search.rs
-    tests/runtime_contract.rs
+    tests/ (foundation and convergence contract suites)
   flint-cli/
     Cargo.toml
     src/main.rs
@@ -3181,17 +3335,21 @@ redirection  := fd? ("<" | ">" | ">>" | "<&" | ">&") ws? word
 fd           := ASCII_DIGIT+
 line_break   := ws? (";" | NEWLINE) ws?
 word         := one or more literal, single-quoted, double-quoted, parameter,
-                arithmetic, or backtick-normalized segments
+                arithmetic, or command-substitution segments
 ws           := one or more space or tab characters
 ```
 
 An empty script is valid and produces an empty `Script`. Comments begin with `#` only
-at an unquoted word boundary. Foundation words retain their raw spelling; quote-aware
-static preflight recognizes both backticks and `$()` as command substitution and rejects
-them in this milestone with `unsupported_construct`. Single-quoted or escaped spellings
-remain literal. Normalization to a shared command-substitution AST shape belongs to the
-later profile that executes substitution. Here-documents, functions, loops, conditionals, background
-execution, grouping, subshell execution, and shell options are rejected before effects.
+at an unquoted word boundary. Foundation words retain their raw spelling. Active `$()`
+command substitutions are executed as nested Flint scripts through the normal parse,
+policy, capability, evidence, and effect paths; their stdout is spliced into the word,
+their stderr is forwarded to the outer command, and a nonzero nested status does not
+abort the outer command. Substitutions in one word share private nested state, while
+separate words start fresh state. Active backtick command substitution is rejected at
+`check` time with `unsupported_construct`; single-quoted and escaped spellings remain
+literal. Substitutions in redirection targets are rejected rather than executed.
+Here-documents, functions, loops, conditionals, background execution, grouping,
+subshell execution, and shell options are rejected before effects.
 
 Windows drive paths retain backslashes when unquoted. Outside quotes, a backslash is
 consumed only before whitespace or a Flint syntax metacharacter: ``| & ; < > ' " \\ $ `
@@ -3223,21 +3381,31 @@ pub struct AndOrList {
     pub span: Span,
 }
 pub enum AndOrOp { And, Or }
-pub struct Pipeline { pub id: NodeId, pub commands: Vec<SimpleCommand>, pub span: Span }
+pub struct Pipeline {
+    pub id: NodeId,
+    pub negated: bool,
+    pub commands: Vec<SimpleCommand>,
+    pub span: Span,
+}
 pub struct SimpleCommand {
     pub id: NodeId,
     pub words: Vec<Word>,
     pub redirections: Vec<Redirection>,
     pub span: Span,
 }
-pub struct Word { pub raw: String, pub span: Span }
+pub struct Word {
+    pub raw: String,
+    pub span: Span,
+    #[serde(skip, default)]
+    pub offsets: Vec<usize>,
+}
 pub struct Redirection {
     pub fd: Option<u32>,
     pub kind: RedirectionKind,
     pub target: Word,
     pub span: Span,
 }
-pub enum RedirectionKind { Read, Write, Append, DuplicateInput, DuplicateOutput }
+pub enum RedirectionKind { Read, Write, Append, WriteBoth, DuplicateInput, DuplicateOutput }
 ```
 
 Node IDs begin at `1` for each parse and increase in source-order allocation. They are
@@ -3246,28 +3414,44 @@ stable for identical UTF-8 input and are never hashes or process-global counters
 ### 41.3 Expansion contract
 
 ```rust
+pub struct ExpansionStatus {
+    pub current: i32,
+    pub last_substitution: Option<i32>,
+}
+
+pub struct SubstitutionResult {
+    pub stdout: String,
+    pub status: i32,
+}
+
 pub struct ExpansionContext<'a> {
-    pub variables: &'a BTreeMap<String, String>,
+    pub variables: &'a mut BTreeMap<String, String>,
     pub home: Option<&'a str>,
 }
 
 pub struct ExpandedWord {
     pub fields: Vec<String>,
+    pub glob_masks: Vec<Vec<bool>>,
     pub requests_glob: bool,
 }
 
+pub fn command_substitutions(raw: &str) -> Result<Vec<String>, FlintError>;
 pub fn parse(source: &str) -> Result<Script, FlintError>;
 pub fn expand_word(
     word: &Word,
-    context: &ExpansionContext<'_>,
+    context: &mut ExpansionContext<'_>,
+    substitutions: &[SubstitutionResult],
+    status: &mut ExpansionStatus,
 ) -> Result<ExpandedWord, FlintError>;
 ```
 
 Expansion supports `$NAME`, `${NAME}`, `${NAME:-default}`, `$((integer expression))`,
-quote removal, unquoted ASCII whitespace field splitting, leading unquoted `~`, and
-glob-intent detection for unquoted `*`, `?`, and `[...]`. Arithmetic supports decimal
-signed 64-bit integers, parentheses, unary `+`/`-`, and `+ - * / %`; division by zero
-and overflow are typed errors. Core never enumerates a directory or reads environment.
+quote removal, `$()` command-substitution splicing, unquoted Unicode whitespace field
+splitting, leading unquoted `~`, and per-character glob provenance for unquoted `*`,
+`?`, and `[...]`. Arithmetic supports decimal signed 64-bit integers, parentheses,
+unary `+`/`-`, and `+ - * / %`; division by zero and overflow are typed errors. The
+core scanner only extracts substitution bodies; the runtime supplies their results and
+performs execution. Core never enumerates a directory or reads process environment.
 
 ## 42. Exact foundation runtime contract
 
@@ -3316,13 +3500,16 @@ pub struct ExecutionResult {
 }
 
 pub struct FlintError {
-    pub code: FlintErrorCode,
+    pub code: ErrorCode,
     pub message: String,
+    pub io_failure: Option<IoFailure>,
     pub span: Option<Span>,
     pub construct: Option<String>,
     pub steer: Option<Steer>,
     pub cleanup_complete: Option<bool>,
 }
+
+pub enum IoFailure { NotFound, PermissionDenied, NotADirectory, Other }
 
 pub struct Steer {
     pub kind: String,
@@ -3357,6 +3544,7 @@ capability_required
 capability_unknown
 capability_drift
 capability_spawn_failed
+execution_failed
 network_denied
 secret_egress_denied
 network_limit_exceeded
@@ -3469,7 +3657,7 @@ pub enum AuthorizationRequest {
 
 pub enum PolicyDecision {
     Allow,
-    Deny { code: FlintErrorCode, reason: String, steer: Option<Steer> },
+    Deny { code: ErrorCode, reason: String, steer: Option<Steer> },
 }
 
 pub struct CapabilityRequest {
@@ -3510,8 +3698,8 @@ Execution IDs are `flint-` followed by 32 lowercase hexadecimal characters. The 
 host hashes the process ID, a process-start timestamp, an atomic request counter, the
 canonical cwd bytes, and the script bytes, then retains the first 16 digest bytes. Tests
 assert shape and per-process uniqueness, not a fixed value. Mutation epochs are a
-per-`LocalHost` atomic counter beginning at `1`; an operation ID is
-`<execution-id>:<epoch>`.
+request-wide atomic counter beginning at `1`; nested substitutions share that counter.
+An operation ID is `<execution-id>:<epoch>`.
 
 `CapabilityResolution` is:
 
@@ -3582,26 +3770,44 @@ Inherited environment and `PATH` are never consulted.
 The exact foundation builtins are:
 
 ```text
-printf echo pwd cd cat ls mkdir rm cp mv touch
+printf echo pwd cd cat ls mkdir rm cp mv touch diff du
 head tail wc sort uniq grep find xargs test sha256sum
-fetch tar zip unzip true false
+fetch tar zip unzip : true false
 ```
 
 Supported options are intentionally narrow:
 
-- `printf`: format plus `%s`, `%d`, `%c`, `%%`, and backslash escapes.
-- `echo`: `-n` only.
-- `ls`: `-a`, `-1`, and combinations.
+- `printf`: `%s`, `%d`, `%c`, `%%`, and backslash escapes. `%d` accepts signed
+  decimal, leading-zero octal, and `0x`/`0X` hexadecimal; invalid input prints
+  its parsed numeric prefix (or `0`), writes a diagnostic, and returns status
+  1; overflow saturates at the signed 64-bit limit and does the same. `%c`
+  writes the first argument byte, or NUL for an empty or missing argument.
+  Escapes include `\a`, `\b`, `\e`/`\E`, `\f`, `\n`, `\r`, `\t`, `\v`, `\\`,
+  and `\0` followed by up to two octal digits; unknown escapes remain literal.
+- `echo`: only an exact leading `-n` is parsed as an option; later `-n` and
+  other dash-prefixed words are literal operands.
+- `ls`: `-a`, `-A`, `-d`, `-1`, and combinations; plain listings are
+  newline-delimited, and multiple operands list files first followed by
+  labelled directory sections.
 - `mkdir`: `-p`.
 - `rm`: `-f`, `-r`, `-rf`; root deletion and workspace escape are always denied.
 - `cp`: files and `-r` directories; no metadata-preservation claims.
 - `mv`: workspace-local rename, with copy-and-delete fallback through the broker.
+- `diff`: exactly two file operands; normal-format output and status `0`/`1`/`2`.
+- `du`: `-sh PATH` only, with deterministic human-readable size output.
 - `head`/`tail`: `-n N` and `-c N`.
 - `wc`: `-l`, `-w`, `-c`.
 - `sort`: `-r`, `-n`, `-u`.
 - `uniq`: `-c`.
-- `grep`: `-n`, `-i`, `-v`, `-E`, `-F`, `-r`.
-- `find`: roots plus `-name`, `-type f|d`, `-maxdepth N`, and implicit `-a`.
+- `grep`: `-n`, `-i`, `-v`, `-E`, `-F`, `-r`; ordinary file operands are
+  searched in written order, with `filename:` and optional `line:` prefixes
+  when more than one operand is successfully searchable. Operand failures are
+  reported in order while later operands continue; status is `0` for a match,
+  `1` for no match, and `2` when any operand could not be searched.
+- `find`: roots plus `-name`, `-iname`, `-path`, `-ipath`, `-type f|d`,
+  `-maxdepth N`, `-mtime`, `-mmin`, `-newermt`, `-size`, parenthesized groups,
+  `!`/`-not`, implicit or explicit `-a`/`-and`, `-o`/`-or`, `-print`, and
+  `-prune`.
 - `xargs`: `-0`, `-n N`; it dispatches only through the same builtin/capability registry.
 - `test`: unary `-e -f -d -s`, string `= !=`, integer `-eq -ne -lt -le -gt -ge`.
 - `sha256sum`: files or stdin.
@@ -3611,12 +3817,27 @@ Supported options are intentionally narrow:
 - `unzip`: `unzip ARCHIVE [-d DIR]`.
 - `fetch`: `fetch [-o PATH] URL`; only `http` and `https`.
 
-Every unlisted option returns `unsupported_option`. Builtins never invoke external
-programs. Pipelines use bounded Tokio channels. Redirections apply left-to-right.
+For builtins other than `echo`, `:`, `true`, and `false`, every unlisted option
+returns `unsupported_option`. The exception is `find`, whose unlisted
+predicates and unsupported type/unit spellings follow the reference contract:
+`unsupported_construct` naming the owned surface, while a missing flag operand
+and invalid numeric values stay `execution_failed`. The `:`, `true`, and
+`false` builtins ignore all
+arguments, including dash-prefixed arguments, and return statuses `0`, `0`, and
+`1`, respectively. Builtins never invoke external programs. Pipelines use
+bounded Tokio channels.
+Redirections apply left-to-right.
 `/dev/null` and `NUL` resolve to the same virtual null device on every platform.
 
-`grep` uses Rust `regex` syntax for default and `-E` modes; `-F` is literal. `find`
-does not follow directory symlinks. `xargs` performs no invocation for empty input and
+`grep` uses Rust `regex` syntax for default and `-E` modes; `-F` is literal. Its
+multi-file contract does not add `-o`, `-l`, `-L`, `-c`, `-h`, or `-H`; those remain
+honest refusals. `find` does not follow directory symlinks; `-exec`, `-execdir`,
+`-delete`, and `-ok` are policy-denied, while `-printf` is an explicit unsupported
+construct. `find -newermt` accepts `YYYY-MM-DD`, `YYYY-MM-DD HH:MM`, and
+`YYYY-MM-DD HH:MM:SS` (non-padded digit fields included) in the host's local
+timezone — resolved through the OS timezone rules, refusing skipped DST
+readings — and selects strictly newer entries, so a file stamped at the exact
+threshold instant is not selected. `xargs` performs no invocation for empty input and
 splits non-`-0` input on ASCII whitespace with Flint quote parsing disabled. Recursive
 file operations never follow symlinks and apply lexical ordering before effects.
 
@@ -3673,21 +3894,26 @@ The fixture child has exact modes `echo`, `stderr`, `repeat`, `exit`, `sleep-ms`
 > are suggested checkpoints, not required history: a clean public history may consolidate
 > F1–F8 into one foundation commit after the complete Task F8 gate passes.
 
+**Checklist status:** F1–F8 are complete in the current repository state. The checklist
+below records the original execution sequence, including its historical RED and
+compile-failure steps; those steps are evidence of how the completed implementation was
+built, not failures expected from the current tree.
+
 ## Task F1 — Workspace, errors, AST, lexer, and parser
 
 **Creates:** root manifest, `flint-core`, language tests, and lockfile.
 
-- [ ] Create the workspace exactly as Sections 39–40 specify.
-- [ ] Add `flint-core` with only `serde` and `thiserror`.
-- [ ] Write parser tests for empty input, comments, simple commands, quotes, Windows
+- [x] Create the workspace exactly as Sections 39–40 specify.
+- [x] Add `flint-core` with only `serde` and `thiserror`.
+- [x] Write parser tests for empty input, comments, simple commands, quotes, Windows
       paths, pipelines, `&&`, `||`, semicolon/newline lists, ordered redirections,
       stable IDs, spans, and every rejected construct in Section 41.1.
-- [ ] Run `cargo test -p flint-core --test language_contract` and confirm compilation
+- [x] Run `cargo test -p flint-core --test language_contract` and confirm compilation
       fails because the API is absent.
-- [ ] Implement lexer tokens with byte spans and quote state; implement recursive-descent
+- [x] Implement lexer tokens with byte spans and quote state; implement recursive-descent
       parsing directly from the grammar in Section 41.1.
-- [ ] Implement the complete foundation error-code enum and steer lookup table.
-- [ ] Run:
+- [x] Implement the complete foundation error-code enum and steer lookup table.
+- [x] Run:
 
 ```powershell
 cargo test -p flint-core --test language_contract
@@ -3695,45 +3921,46 @@ cargo test -p flint-core
 cargo check --workspace
 ```
 
-- [ ] Confirm no test reads another repository, environment configuration, or host shell.
-- [ ] Commit `feat(core): establish foundation language`.
+- [x] Confirm no test reads another repository, environment configuration, or host shell.
+- [x] Commit `feat(core): establish foundation language`.
 
 ## Task F2 — Deterministic expansion
 
 **Creates:** `expand.rs` and expansion contract tests.
 
-- [ ] Write one failing table-driven test per expansion form in Section 41.3, including
+- [x] Write one failing table-driven test per expansion form in Section 41.3, including
       quote-sensitive field splitting, literal Windows backslashes, unset/default
       variables, arithmetic precedence, overflow, division by zero, tilde, and glob intent.
-- [ ] Confirm the test fails because `expand_word` is absent.
-- [ ] Implement a segment scanner and shunting-yard integer evaluator without I/O,
-      process environment access, floating point, `eval`, or shell execution.
-- [ ] Run:
+- [x] Confirm the test fails because `expand_word` is absent.
+- [x] Implement a segment scanner and checked recursive-descent integer evaluator with
+      explicit expression/term/factor precedence, without I/O, process environment
+      access, floating point, `eval`, or shell execution.
+- [x] Run:
 
 ```powershell
 cargo test -p flint-core --test expansion_contract
 cargo test -p flint-core
 ```
 
-- [ ] Commit `feat(core): add deterministic expansion`.
+- [x] Commit `feat(core): add deterministic expansion`.
 
 ## Task F3 — Runtime contracts, filesystem broker, and concrete local host
 
 **Creates:** runtime API, evidence, policy, filesystem, host traits, local host, testkit.
 
-- [ ] Add the exact runtime/testkit dependencies from Section 40.
-- [ ] Write compile-failing tests for every public structure and method in Section 42.
-- [ ] Write failing local-host tests proving workspace reads/writes succeed, escapes and
+- [x] Add the exact runtime/testkit dependencies from Section 40.
+- [x] Write compile-failing tests for every public structure and method in Section 42.
+- [x] Write failing local-host tests proving workspace reads/writes succeed, escapes and
       symlink escapes fail, state cannot nest inside the workspace, absent capability
       files mean an empty registry, malformed registries fail closed, and evidence JSONL
       is append-only.
-- [ ] Add an end-to-end filesystem/search regression covering a canonical workspace root,
+- [x] Add an end-to-end filesystem/search regression covering a canonical workspace root,
       native Windows input, mixed slash forms, and reuse of paths returned by `find`.
-- [ ] Implement API types, JSON naming, default limits, and builder missing-service errors.
-- [ ] Implement the filesystem broker with canonical operation-time boundary checks,
+- [x] Implement API types, JSON naming, default limits, and builder missing-service errors.
+- [x] Implement the filesystem broker with canonical operation-time boundary checks,
       atomic replacement, sorted enumeration, virtual null, and mutation events.
-- [ ] Implement `LocalHost::open` and the exact foundation policy from Section 42.4.
-- [ ] Run:
+- [x] Implement `LocalHost::open` and the exact foundation policy from Section 42.4.
+- [x] Run:
 
 ```powershell
 cargo test -p flint-runtime --test runtime_contract
@@ -3741,21 +3968,21 @@ cargo test -p flint-testkit
 cargo test --workspace
 ```
 
-- [ ] Commit `feat(runtime): establish standalone runtime boundaries`.
+- [x] Commit `feat(runtime): establish standalone runtime boundaries`.
 
 ## Task F4 — Builtins, pipelines, redirections, and search
 
 **Creates:** builtin registry, executor, search implementation, end-to-end language tests.
 
-- [ ] Write failing tests for every builtin and every supported option in Section 43.
+- [x] Write failing tests for every builtin and every supported option in Section 43.
       Each unsupported option receives its own table row expecting `unsupported_option`.
-- [ ] Add end-to-end tests for multi-stage pipelines, short-circuit lists, isolated `cd`
+- [x] Add end-to-end tests for multi-stage pipelines, short-circuit lists, isolated `cd`
       state per pipeline member, ordered descriptor duplication, bounded pipeline queues,
       post-expansion redirection denial, deterministic glob/search order, and mutation events.
-- [ ] Confirm failures occur because registry/executor behavior is absent.
-- [ ] Implement builtins directly from Section 43. Do not translate commands to another
+- [x] Confirm failures occur because registry/executor behavior is absent.
+- [x] Implement builtins directly from Section 43. Do not translate commands to another
       language and do not add undocumented compatibility.
-- [ ] Run focused tests twice with one test thread, then the workspace:
+- [x] Run focused tests twice with one test thread, then the workspace:
 
 ```powershell
 cargo test -p flint-testkit --test language_execution -- --test-threads=1
@@ -3763,21 +3990,21 @@ cargo test -p flint-testkit --test language_execution -- --test-threads=1
 cargo test --workspace
 ```
 
-- [ ] Commit `feat(runtime): execute governed builtins`.
+- [x] Commit `feat(runtime): execute governed builtins`.
 
 ## Task F5 — Capability registry and owned external processes
 
 **Creates:** capability registry, platform supervisors, fixture child, lifecycle tests.
 
-- [ ] Implement the fixture child modes from Section 44 and expose its path to integration
+- [x] Implement the fixture child modes from Section 44 and expose its path to integration
       tests using a macro that expands `env!("CARGO_BIN_EXE_flint-fixture-child")`.
-- [ ] Write failing tests for empty-registry denial, inherited-`PATH` rejection, exact
+- [x] Write failing tests for empty-registry denial, inherited-`PATH` rejection, exact
       absolute execution, digest drift, explicit child environment, nonzero exit,
       stdout/stderr truncation with full observed hashes, timeout, cancellation, descendant
       cleanup, and process-count enforcement.
-- [ ] Implement registry parsing with unknown-field rejection and lowercase SHA-256 checks.
-- [ ] Implement Windows and Unix process ownership exactly as Section 44 specifies.
-- [ ] Verify lifecycle tests twice serially:
+- [x] Implement registry parsing with unknown-field rejection and lowercase SHA-256 checks.
+- [x] Implement Windows and Unix process ownership exactly as Section 44 specifies.
+- [x] Verify lifecycle tests twice serially:
 
 ```powershell
 cargo test -p flint-testkit --test capability_process -- --test-threads=1
@@ -3785,31 +4012,31 @@ cargo test -p flint-testkit --test capability_process -- --test-threads=1
 cargo test --workspace
 ```
 
-- [ ] Inspect the operating-system process list after each focused run and confirm no
+- [x] Inspect the operating-system process list after each focused run and confirm no
       fixture child remains.
-- [ ] Commit `feat(runtime): govern and own external processes`.
+- [x] Commit `feat(runtime): govern and own external processes`.
 
 ## Task F6 — Governed network and safe archives
 
 **Creates:** first-party fetch and archive modules with local deterministic fixtures.
 
-- [ ] Build an in-process loopback HTTP fixture supporting fixed bodies, redirects,
+- [x] Build an in-process loopback HTTP fixture supporting fixed bodies, redirects,
       delayed chunks, and over-limit responses.
-- [ ] Build ZIP and TAR fixtures for valid content, traversal, absolute paths, excessive
+- [x] Build ZIP and TAR fixtures for valid content, traversal, absolute paths, excessive
       entries, excessive expansion, and link entries.
-- [ ] Write failing tests for every network and archive rule in Section 43, including
+- [x] Write failing tests for every network and archive rule in Section 43, including
       authorization after redirects and all-or-nothing archive commit.
-- [ ] Implement `fetch` with the configured Rustls client and streamed limits.
-- [ ] Implement archive validation as a complete first pass followed by extraction into
+- [x] Implement `fetch` with the configured Rustls client and streamed limits.
+- [x] Implement archive validation as a complete first pass followed by extraction into
       an authorized temporary directory and atomic brokered commit.
-- [ ] Run:
+- [x] Run:
 
 ```powershell
 cargo test -p flint-testkit --test network_archive -- --test-threads=1
 cargo test --workspace
 ```
 
-- [ ] Commit `feat(runtime): add governed fetch and safe archives`.
+- [x] Commit `feat(runtime): add governed fetch and safe archives`.
 
 ## Task F7 — Standalone CLI
 
@@ -3843,12 +4070,12 @@ in Sections 41–42; fields are never silently omitted. Byte vectors serialize a
 integer arrays in the foundation profile. A later protocol may add negotiated binary
 encodings without changing this envelope.
 
-- [ ] Scaffold `flint-cli` with `clap`, `directories`, both production crates,
+- [x] Scaffold `flint-cli` with `clap`, `directories`, both production crates,
       `serde_json`, and `tokio`; use `tempfile` only as a dev dependency.
-- [ ] Write failing subprocess tests for all three commands, human/JSON output, every
+- [x] Write failing subprocess tests for all three commands, human/JSON output, every
       exit-code class, explicit cwd, default/explicit state, and noninteractive denial.
-- [ ] Implement the thin CLI using only public `flint-core` and `flint-runtime` APIs.
-- [ ] Run:
+- [x] Implement the thin CLI using only public `flint-core` and `flint-runtime` APIs.
+- [x] Run:
 
 ```powershell
 cargo test -p flint-cli --test cli_contract
@@ -3857,21 +4084,21 @@ cargo run -p flint-cli -- --json check "printf ok | grep ok"
 cargo test --workspace
 ```
 
-- [ ] Commit `feat(cli): add standalone check run and version`.
+- [x] Commit `feat(cli): add standalone check run and version`.
 
 ## Task F8 — Independence, relocation, and foundation acceptance
 
 **Creates:** executable architecture gates and final foundation evidence.
 
-- [ ] Add a test that runs `cargo metadata --no-deps --format-version 1` and proves every
+- [x] Add a test that runs `cargo metadata --no-deps --format-version 1` and proves every
       package manifest and path dependency is inside the canonical workspace root.
-- [ ] Add a source-boundary test proving only `process/` imports process constructors,
+- [x] Add a source-boundary test proving only `process/` imports process constructors,
       only `filesystem.rs` mutates files, and only `fetch.rs` constructs network clients.
-- [ ] Add a relocation test that copies the repository while excluding `.git`, `target`,
+- [x] Add a relocation test that copies the repository while excluding `.git`, `target`,
       `.serena`, and `.planning-local`; run `cargo test --workspace` in the copy with
       `FLINT_RELOCATION_CHILD=1`; skip only recursive relocation in the child.
-- [ ] Prove each gate detects a deliberate temporary violation, then remove the violation.
-- [ ] Run the complete release-candidate gate from a fresh process:
+- [x] Prove each gate detects a deliberate temporary violation, then remove the violation.
+- [x] Run the complete release-candidate gate from a fresh process:
 
 ```powershell
 cargo metadata --no-deps --format-version 1
@@ -3883,9 +4110,9 @@ cargo run -p flint-cli -- --json check "find src -name *.rs | xargs grep -n Flin
 git status --short
 ```
 
-- [ ] Confirm metadata contains no outside path, all commands exit zero, no fixture process
+- [x] Confirm metadata contains no outside path, all commands exit zero, no fixture process
       remains, and Git status contains only the intended acceptance files.
-- [ ] Commit `test: enforce standalone foundation independence`.
+- [x] Commit `test: enforce standalone foundation independence`.
 
 ## 45. Foundation completion gate
 

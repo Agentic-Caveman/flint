@@ -1,10 +1,24 @@
+pub mod registry;
+
+#[cfg(windows)]
+pub use windows::run;
+
+#[cfg(windows)]
+pub(crate) use windows::disk_space_kib;
+#[cfg(not(windows))]
+pub(crate) use unix::disk_space_kib;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::sync::oneshot;
 
 #[derive(Debug, Clone)]
@@ -99,6 +113,7 @@ pub fn validate_spec(spec: &ProcessSpec) -> Result<(), flint_core::FlintError> {
 /// `OwnedProcess` terminates the owned tree; no detachable handle exists.
 pub struct OwnedProcess {
     child: tokio::process::Child,
+    registration: Option<registry::Registration>,
     stdin: Option<tokio::process::ChildStdin>,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
@@ -135,6 +150,7 @@ impl OwnedProcess {
     /// to be followed by forceful termination through the same guard.
     pub async fn wait_mut(&mut self) -> Result<i32, flint_core::FlintError> {
         let status = self.child.wait().await.map_err(process_io_error)?;
+        self.registration = None;
         self.release_guards();
         Ok(status.code().unwrap_or(-1))
     }
@@ -143,6 +159,7 @@ impl OwnedProcess {
     pub async fn terminate(&mut self) -> Result<(), flint_core::FlintError> {
         self.signal_tree();
         self.child.wait().await.map_err(process_io_error)?;
+        self.registration = None;
         self.release_guards();
         Ok(())
     }
@@ -210,14 +227,16 @@ pub fn spawn_owned(spec: &ProcessSpec) -> Result<OwnedProcess, flint_core::Flint
     }
 
     let mut child = command.spawn().map_err(process_io_error)?;
+    let registration = child.id().map(|pid| registry::Registration::new(
+        pid,
+        spec.executable.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+    ));
     #[cfg(unix)]
-    let group = child.id().map(ProcessGroup).or_else(|| {
-        // No PID means the child already exited; keep no guard.
-        None
-    });
+    let group = child.id().map(|pid| ProcessGroup(pid as i32));
     #[cfg(windows)]
     let job = Some(Job::attach(&child)?);
     Ok(OwnedProcess {
+        registration,
         stdin: child.stdin.take(),
         stdout: child.stdout.take(),
         stderr: child.stderr.take(),
@@ -229,6 +248,7 @@ pub fn spawn_owned(spec: &ProcessSpec) -> Result<OwnedProcess, flint_core::Flint
     })
 }
 
+#[cfg(unix)]
 pub async fn run(
     spec: ProcessSpec,
     cancel: &mut oneshot::Receiver<()>,
@@ -268,6 +288,8 @@ pub async fn run(
             (process.child.wait().await.map_err(process_io_error)?.code().unwrap_or(-1), true)
         }
     };
+    // Reap descendants before waiting for pipes inherited from the parent.
+    process.signal_tree();
     let stdout = stdout_task
         .await
         .map_err(process_join_error)?
@@ -285,6 +307,7 @@ pub async fn run(
     })
 }
 
+#[cfg(unix)]
 fn spawn_limited_reader<R>(
     reader: Option<R>,
     limit: u64,
@@ -323,14 +346,17 @@ where
 /// A cloneable callback that terminates one owned process tree. Only the
 /// guards belonging to the originating `OwnedProcess` are signaled.
 #[derive(Clone)]
+#[cfg(unix)]
 struct TreeSignal(Arc<dyn Fn() + Send + Sync>);
 
+#[cfg(unix)]
 impl TreeSignal {
     fn call(&self) {
         (self.0)();
     }
 }
 
+#[cfg(unix)]
 impl OwnedProcess {
     /// Captures this process's containment guards into a shareable signal.
     fn tree_signal(&self) -> TreeSignal {
@@ -420,6 +446,7 @@ pub(crate) fn process_io_error(error: std::io::Error) -> flint_core::FlintError 
     .construct("external_process")
 }
 
+#[cfg(unix)]
 fn process_join_error(error: tokio::task::JoinError) -> flint_core::FlintError {
     flint_core::FlintError::new(flint_core::ErrorCode::InternalError, error.to_string())
         .construct("process_output")
@@ -430,3 +457,6 @@ pub mod unix;
 #[cfg(windows)]
 pub mod windows;
 pub mod component_lock;
+
+/// Raw OS local-time queries (`find -newermt`'s threshold resolution).
+pub mod clock;

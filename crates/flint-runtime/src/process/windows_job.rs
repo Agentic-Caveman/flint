@@ -74,9 +74,6 @@ impl Job {
         }
     }
 
-    pub(crate) fn handle(&self) -> usize {
-        self.0 as usize
-    }
 }
 
 impl Drop for Job {

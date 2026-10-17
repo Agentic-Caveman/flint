@@ -11,13 +11,14 @@ pub mod evidence;
 pub mod executor;
 pub mod fetch;
 pub mod filesystem;
+pub mod find;
 pub mod host;
 pub mod local_host;
 pub mod mutation;
 pub mod policy;
+pub mod preference;
 pub mod process;
 pub mod project;
-pub mod registry;
 pub mod search;
 #[cfg(feature = "symbols")]
 pub mod symbol_host;

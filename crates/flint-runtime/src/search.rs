@@ -12,7 +12,7 @@ struct FindOptions<'a> {
 }
 
 pub fn find(filesystem: &FileSystem, cwd: &Path, root: &Path, name: Option<&str>, entry_type: Option<EntryType>, max_depth: Option<usize>) -> Result<Vec<PathBuf>, FlintError> {
-    let root = filesystem.resolve_entry(cwd, root)?;
+    let root = filesystem.resolve_entry(cwd, root, crate::filesystem::EffectKind::Read)?;
     let mut results = Vec::new();
     let options = FindOptions { name, entry_type, max_depth };
     visit(filesystem, cwd, &root, 0, &options, &mut results)?;
@@ -32,7 +32,7 @@ fn visit(filesystem: &FileSystem, cwd: &Path, path: &Path, depth: usize, options
     Ok(())
 }
 
-fn wildcard(pattern: &str, value: &str) -> bool {
+pub(crate) fn wildcard(pattern: &str, value: &str) -> bool {
     fn inner(pattern: &[u8], value: &[u8]) -> bool {
         match pattern {
             [] => value.is_empty(),
