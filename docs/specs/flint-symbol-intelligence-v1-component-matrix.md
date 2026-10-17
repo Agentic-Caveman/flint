@@ -5,7 +5,7 @@
 **Recorded:** 2026-08-12.
 
 **S16 machine input:** `packaging/symbols/component-selection-v1.json`, SHA-256
-`5dea9038a41d451e509bc47d8bdd6e05f8136fae7af85392d87b3ceb15213efc`.
+`5cb724002a0d143f0e905c608e9088b7539bfeec5ac3a7928ccb0265adcb8461`.
 The input retains all eight components and three targets from this matrix. Its
 strict parser does not admit artifacts; materialization must still verify actual
 source bytes, extracted files, reviewed notices, and real-server conformance.
@@ -373,6 +373,12 @@ not built on an end user's machine during symbol enablement. The controlled buil
 4. Build for the exact target with `-trimpath`, `-buildvcs=false`, and a cleared Go build
    ID (`-ldflags=-buildid=`), with a fixed `SOURCE_DATE_EPOCH` recorded by the release
    pipeline. The build command and output name are versioned build metadata.
+   Source-build correction recorded 2026-10-17: append
+   `-X golang.org/x/tools/gopls/internal/version.VersionOverride=v0.23.0` inside
+   the linker flags. The exact module exposes this override in
+   `internal/version/version.go`; a source-tree build otherwise reports its
+   development build-info version. This stamps the existing selected version,
+   changes no source dependency/version, and is covered by the version self-test.
 5. Run `gopls version`, LSP initialize/shutdown, and the Go real-server fixture on the
    produced executable.
 6. Generate an immutable manifest containing the binary SHA-256, all notice files, build

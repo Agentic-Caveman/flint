@@ -322,7 +322,8 @@ pub fn parse_selection(document: &str) -> Result<ComponentSelection, SymbolError
     if build.module != "golang.org/x/tools/gopls" || build.version != version("gopls")
         || build.go_version != version("go-toolchain")
         || !base64_digest(&build.go_mod_checksum, "h1:", 32)
-        || build.flags != ["-trimpath", "-buildvcs=false", "-ldflags=-buildid="]
+        || build.flags != ["-trimpath".to_string(), "-buildvcs=false".to_string(),
+            format!("-ldflags=-buildid= -X golang.org/x/tools/gopls/internal/version.VersionOverride={}", build.version)]
         || build.environment != BTreeMap::from([
             ("GOTOOLCHAIN".into(), "local".into()), ("GOSUMDB".into(), "sum.golang.org".into()),
             ("CGO_ENABLED".into(), "0".into()),
