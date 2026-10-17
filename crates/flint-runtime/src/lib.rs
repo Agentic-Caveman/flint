@@ -22,6 +22,8 @@ pub mod project;
 pub mod search;
 #[cfg(feature = "symbols")]
 pub mod symbol_host;
+#[cfg(feature = "release-tools")]
+pub mod symbol_release;
 #[cfg(feature = "symbols")]
 pub mod symbol_watcher;
 #[cfg(feature = "symbols")]

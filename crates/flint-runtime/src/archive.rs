@@ -151,6 +151,50 @@ pub(crate) fn extract_component_gzip(bytes: &[u8], path: &Path, byte_limit: u64)
     Ok(vec![ArchiveEntry::File(path, content)])
 }
 
+#[cfg(feature = "release-tools")]
+pub(crate) fn component_executable_paths(manifest: &flint_symbols::ComponentManifest, bytes: &[u8]) -> Result<BTreeSet<PathBuf>, FlintError> {
+    use flint_symbols::ArchiveFormat;
+    let (entry_limit, byte_limit) = crate::symbol_host::component_archive_limits(manifest);
+    match manifest.archive_format {
+        ArchiveFormat::Zip => {
+            let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(archive_error)?;
+            if archive.len() as u64 > entry_limit { return Err(limit_error("component metadata entry limit exceeded")); }
+            let mut executables = BTreeSet::new();
+            for index in 0..archive.len() {
+                let entry = archive.by_index(index).map_err(archive_error)?;
+                if !entry.is_dir() && entry.unix_mode().is_some_and(|mode| mode & 0o111 != 0) {
+                    executables.insert(safe_path(entry.name())?);
+                }
+            }
+            Ok(executables)
+        }
+        ArchiveFormat::TarXz => tar_executable_paths(
+            lzma_rust2::XzReader::new(Cursor::new(bytes), false), entry_limit, byte_limit),
+        ArchiveFormat::TarGzip => tar_executable_paths(
+            flate2::read::GzDecoder::new(bytes), entry_limit, byte_limit),
+        ArchiveFormat::Gzip | ArchiveFormat::Files => Ok(BTreeSet::new()),
+    }
+}
+
+#[cfg(feature = "release-tools")]
+fn tar_executable_paths<R: Read>(reader: R, entry_limit: u64, byte_limit: u64) -> Result<BTreeSet<PathBuf>, FlintError> {
+    let mut archive = tar::Archive::new(reader.take(byte_limit.saturating_add(1)));
+    let mut executables = BTreeSet::new();
+    let mut count = 0u64;
+    let mut total = 0u64;
+    for entry in archive.entries().map_err(archive_error)? {
+        let entry = entry.map_err(archive_error)?;
+        count += 1;
+        if count > entry_limit { return Err(limit_error("component metadata entry limit exceeded")); }
+        total = total.checked_add(entry.size()).ok_or_else(|| limit_error("component metadata size overflow"))?;
+        if total > byte_limit { return Err(limit_error("component metadata size exceeded")); }
+        if entry.header().entry_type().is_file() && entry.header().mode().map_err(archive_error)? & 0o111 != 0 {
+            executables.insert(safe_path(&entry.path().map_err(archive_error)?.to_string_lossy())?);
+        }
+    }
+    Ok(executables)
+}
+
 fn extract_tar_entries(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64, reject_duplicates: bool) -> Result<Vec<ArchiveEntry>, FlintError> {
     extract_tar_entries_with_omissions(bytes, gzip, entry_limit, byte_limit, reject_duplicates, &BTreeMap::new())
 }
@@ -158,10 +202,10 @@ fn extract_tar_entries(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u
 fn extract_tar_entries_with_omissions(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64, reject_duplicates: bool, omitted_links: &BTreeMap<PathBuf, String>) -> Result<Vec<ArchiveEntry>, FlintError> {
     let reader: Box<dyn Read> = if gzip { Box::new(flate2::read::GzDecoder::new(bytes)) } else { Box::new(Cursor::new(bytes)) };
     let mut archive = tar::Archive::new(reader);
-    extract_tar_archive(&mut archive, entry_limit, byte_limit, reject_duplicates, omitted_links)
+    extract_tar_archive(&mut archive, entry_limit, byte_limit, reject_duplicates, omitted_links, &[])
 }
 
-fn extract_tar_archive<R: Read>(archive: &mut tar::Archive<R>, entry_limit: u64, byte_limit: u64, reject_duplicates: bool, omitted_links: &BTreeMap<PathBuf, String>) -> Result<Vec<ArchiveEntry>, FlintError> {
+fn extract_tar_archive<R: Read>(archive: &mut tar::Archive<R>, entry_limit: u64, byte_limit: u64, reject_duplicates: bool, omitted_links: &BTreeMap<PathBuf, String>, selected_prefixes: &[PathBuf]) -> Result<Vec<ArchiveEntry>, FlintError> {
     let mut entries = BTreeMap::new(); let mut count = 0u64; let mut total = 0u64;
     let mut names = BTreeSet::new();
     let mut omitted = BTreeSet::new();
@@ -184,6 +228,7 @@ fn extract_tar_archive<R: Read>(archive: &mut tar::Archive<R>, entry_limit: u64,
         }
         if !kind.is_file() { return Err(unsafe_entry("link or special TAR entry")); }
         total = total.checked_add(entry.size()).ok_or_else(|| limit_error("archive size overflow"))?; if total > byte_limit { return Err(limit_error("archive expansion limit exceeded")); }
+        if !selected_prefixes.is_empty() && !selected_prefixes.iter().any(|prefix| path.starts_with(prefix)) { continue; }
         let mut content = Vec::new(); entry.read_to_end(&mut content).map_err(archive_error)?;
         insert_entry(&mut entries, path, PlannedEntry::File(content))?;
     }
@@ -196,14 +241,14 @@ fn extract_tar_archive<R: Read>(archive: &mut tar::Archive<R>, entry_limit: u64,
 /// checks as plain tar before anything is returned.
 #[cfg(feature = "symbols")]
 pub(crate) fn extract_tar_xz(bytes: &[u8], entry_limit: u64, byte_limit: u64) -> Result<Vec<ArchiveEntry>, FlintError> {
-    extract_component_tar_xz(bytes, entry_limit, byte_limit, &BTreeMap::new())
+    extract_component_tar_xz(bytes, entry_limit, byte_limit, &BTreeMap::new(), &[])
 }
 
 #[cfg(feature = "symbols")]
-pub(crate) fn extract_component_tar_xz(bytes: &[u8], entry_limit: u64, byte_limit: u64, omitted_links: &BTreeMap<PathBuf, String>) -> Result<Vec<ArchiveEntry>, FlintError> {
+pub(crate) fn extract_component_tar_xz(bytes: &[u8], entry_limit: u64, byte_limit: u64, omitted_links: &BTreeMap<PathBuf, String>, selected_prefixes: &[PathBuf]) -> Result<Vec<ArchiveEntry>, FlintError> {
     let reader = lzma_rust2::XzReader::new(Cursor::new(bytes), false);
     let mut archive = tar::Archive::new(reader.take(byte_limit.saturating_add(1)));
-    let entries = extract_tar_archive(&mut archive, entry_limit, byte_limit, true, omitted_links)?;
+    let entries = extract_tar_archive(&mut archive, entry_limit, byte_limit, true, omitted_links, selected_prefixes)?;
     let mut limited = archive.into_inner();
     // Drain only the remaining bound, including trailing padding after TAR EOF.
     std::io::copy(&mut limited, &mut std::io::sink()).map_err(archive_error)?;
@@ -263,16 +308,13 @@ fn insert_entry(entries: &mut BTreeMap<PathBuf, PlannedEntry>, path: PathBuf, en
 }
 
 fn finish_plan(entries: BTreeMap<PathBuf, PlannedEntry>) -> Result<Vec<ArchiveEntry>, FlintError> {
-    for (path, entry) in &entries {
+    for path in entries.keys() {
         let mut parent = path.parent();
         while let Some(candidate) = parent.filter(|value| !value.as_os_str().is_empty()) {
             if matches!(entries.get(candidate), Some(PlannedEntry::File(_))) {
                 return Err(unsafe_entry(&format!("file parent conflict at {}", candidate.display())));
             }
             parent = candidate.parent();
-        }
-        if matches!(entry, PlannedEntry::File(_)) && entries.iter().any(|(other, _)| other != path && other.starts_with(path)) {
-            return Err(unsafe_entry(&format!("file/directory conflict at {}", path.display())));
         }
     }
     Ok(entries.into_iter().map(|(path, entry)| match entry {
@@ -319,6 +361,23 @@ fn archive_error(error: impl std::fmt::Display) -> FlintError { FlintError::new(
 #[cfg(test)]
 mod c48_tests {
     use super::*;
+
+    #[test]
+    fn selected_component_payloads_still_validate_and_account_for_skipped_members() {
+        let bytes = tar_with(&[
+            ("bundle/rustc/bin/rustc", tar::EntryType::Regular, b"compiler"),
+            ("bundle/rust-docs/large", tar::EntryType::Regular, b"excluded docs"),
+        ]);
+        let prefixes = [PathBuf::from("bundle/rustc")];
+        let mut archive = tar::Archive::new(Cursor::new(&bytes));
+        let plan = extract_tar_archive(&mut archive, 10, 100, true, &BTreeMap::new(), &prefixes).unwrap();
+        assert_eq!(plan, vec![ArchiveEntry::File(PathBuf::from("bundle/rustc/bin/rustc"), b"compiler".to_vec())]);
+        let mut archive = tar::Archive::new(Cursor::new(&bytes));
+        assert!(extract_tar_archive(&mut archive, 10, 8, true, &BTreeMap::new(), &prefixes).is_err());
+        let unsafe_bytes = tar_with(&[("bundle/rust-docs/link", tar::EntryType::Link, b"")]);
+        let mut archive = tar::Archive::new(Cursor::new(&unsafe_bytes));
+        assert!(extract_tar_archive(&mut archive, 10, 100, true, &BTreeMap::new(), &prefixes).is_err());
+    }
 
     #[test]
     fn approved_link_omissions_never_follow_links_or_accept_other_targets() {

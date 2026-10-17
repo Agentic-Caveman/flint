@@ -891,6 +891,12 @@ same file inventory. They may not collide with extracted members. Bound this
 metadata to 64 files and 8 MiB total. This lets a manifest include exact reviewed
 licenses for an upstream binary asset without replacing that asset's pinned bytes.
 
+Generated production manifests record the selected `sourceVerification` proof
+(algorithm, published value, and metadata URI) as well as the delivered artifact
+SHA-256. SHA/SRI-backed upstream artifacts verify both pins. Source-built Go
+module checksums describe build inputs; delivered binary identity is independently
+pinned by the artifact SHA-256 and its source-build provenance.
+
 The installer must stage into a clean sibling directory, validate archive traversal and
 all hashes before activation, create the installed marker atomically, and then atomically
 switch the verified component into its version/target location. It must preserve the old

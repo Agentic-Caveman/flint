@@ -53,7 +53,7 @@ pub enum SourceFormat { Zip, TarXz, TarGzip, Gzip, RustDistribution, GoModule }
 #[serde(rename_all = "snake_case")]
 pub enum InstallLayout { StripRoot, Preserve, RustPayloads, BuildGoModule }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum SourceVerification {
     Sha256 { value: String, metadata_url: String },

@@ -52,6 +52,7 @@ pub struct ComponentManifest {
     pub target: String,
     pub source: String,
     pub artifact_sha256: String,
+    pub source_verification: Option<crate::selection::SourceVerification>,
     pub archive_format: ArchiveFormat,
     /// Extraction root inside the component directory; v1 requires ".".
     pub extraction_root: String,
@@ -126,6 +127,7 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
                 | "target"
                 | "source"
                 | "artifactSha256"
+                | "sourceVerification"
                 | "archiveFormat"
                 | "extractionRoot"
                 | "archiveRoot"
@@ -164,6 +166,9 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
     if !crate::catalog::is_lower_hex_digest(&artifact_sha256) {
         return Err(invalid("artifactSha256 must be 64 lowercase hex digits"));
     }
+    let source_verification = object.get("sourceVerification")
+        .map(|value| serde_json::from_value(value.clone())).transpose()
+        .map_err(|error| invalid(format!("invalid source verification: {error}")))?.flatten();
 
     let archive_format = match get_str("archiveFormat")?.as_str() {
         "tar_xz" | "tar-xz" => ArchiveFormat::TarXz,
@@ -268,6 +273,7 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
         target,
         source,
         artifact_sha256,
+        source_verification,
         archive_format,
         extraction_root,
         archive_root,

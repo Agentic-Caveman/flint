@@ -283,25 +283,27 @@ impl ComponentInstaller {
     }
 }
 
-fn unpack(
+pub(crate) fn unpack(
     manifest: &flint_symbols::ComponentManifest,
     artifact: &[u8],
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, flint_core::FlintError> {
     use flint_symbols::ArchiveFormat::*;
+    let (entry_limit, byte_limit) = component_archive_limits(manifest);
     let files = match manifest.archive_format {
         TarXz => {
             let omissions = approved_node_link_omissions(manifest);
-            if omissions.is_empty() {
-                crate::archive::extract_tar_xz(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT)
+            let prefixes = rust_payload_prefixes(manifest)?;
+            if omissions.is_empty() && prefixes.is_empty() {
+                crate::archive::extract_tar_xz(artifact, entry_limit, byte_limit)
             } else {
-                crate::archive::extract_component_tar_xz(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT, &omissions)
+                crate::archive::extract_component_tar_xz(artifact, entry_limit, byte_limit, &omissions, &prefixes)
             }.map(component_files)
         },
-        Zip => crate::archive::extract_component_zip(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT)
+        Zip => crate::archive::extract_component_zip(artifact, entry_limit, byte_limit)
             .map(component_files),
-        TarGzip => crate::archive::extract_component_tar_gzip(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT)
+        TarGzip => crate::archive::extract_component_tar_gzip(artifact, entry_limit, byte_limit)
             .map(component_files),
-        Gzip => crate::archive::extract_component_gzip(artifact, Path::new(&manifest.entrypoint), ARCHIVE_BYTE_LIMIT)
+        Gzip => crate::archive::extract_component_gzip(artifact, Path::new(&manifest.entrypoint), byte_limit)
             .map(component_files),
         Files => {
             // Inline container: {"files": [{"path": "...", "base64": "..."}]}.
@@ -320,17 +322,36 @@ fn unpack(
                 .map_err(|error| internal(format!("inline artifact invalid: {error}")))?;
             let mut entries = Vec::new();
             let mut bytes = 0u64;
-            if container.files.len() as u64 > ARCHIVE_ENTRY_LIMIT { return Err(internal("inline component entry limit exceeded")); }
+            if container.files.len() as u64 > entry_limit { return Err(internal("inline component entry limit exceeded")); }
             for file in container.files {
                 let decoded = decode_base64(&file.base64).map_err(symbols_error)?;
                 bytes = bytes.checked_add(decoded.len() as u64).ok_or_else(|| internal("inline component size overflow"))?;
-                if bytes > ARCHIVE_BYTE_LIMIT { return Err(internal("inline component byte limit exceeded")); }
+                if bytes > byte_limit { return Err(internal("inline component byte limit exceeded")); }
                 entries.push((PathBuf::from(&file.path), decoded));
             }
             Ok(entries)
         }
     }?;
     normalize_component_files(manifest, files)
+}
+
+pub(crate) fn component_archive_limits(manifest: &flint_symbols::ComponentManifest) -> (u64, u64) {
+    if manifest.component_id == "rust-toolchain" && manifest.layout == flint_symbols::selection::InstallLayout::RustPayloads {
+        (100_000, 3 * 1024 * 1024 * 1024)
+    } else { (ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT) }
+}
+
+pub(crate) fn rust_payload_prefixes(manifest: &flint_symbols::ComponentManifest) -> Result<Vec<PathBuf>, flint_core::FlintError> {
+    if manifest.layout != flint_symbols::selection::InstallLayout::RustPayloads { return Ok(Vec::new()); }
+    let triple = match manifest.target.as_str() {
+        "windows-x86_64" => "x86_64-pc-windows-msvc",
+        "linux-glibc-x86_64" => "x86_64-unknown-linux-gnu",
+        "linux-glibc-aarch64" => "aarch64-unknown-linux-gnu",
+        _ => return Err(internal("unsupported Rust payload target")),
+    };
+    Ok(["rustc".into(), "cargo".into(), format!("rust-std-{triple}"), "components".into(),
+        "LICENSE-APACHE".into(), "LICENSE-MIT".into(), "COPYRIGHT".into()]
+        .into_iter().map(|path: String| Path::new(&manifest.archive_root).join(path)).collect())
 }
 
 fn normalize_component_files(
@@ -454,6 +475,7 @@ mod tests {
             target: "linux-glibc-x86_64".into(),
             source: "https://nodejs.org/dist/v24.19.0/node-v24.19.0-linux-x64.tar.xz".into(),
             artifact_sha256: "14b342e71204f811bde6153be8e04b62aef63c236fef92b55f9c83154b409647".into(),
+            source_verification: None,
             archive_format: flint_symbols::ArchiveFormat::TarXz,
             extraction_root: ".".into(), files: Vec::new(), entrypoint: "bin/node".into(),
             archive_root: ".".into(), layout: flint_symbols::selection::InstallLayout::Preserve,

@@ -8,6 +8,7 @@ publish.workspace = true
 [features]
 default = []
 symbols = ["dep:flint-symbols", "dep:notify", "dep:lzma-rust2"]
+release-tools = ["symbols"]
 
 [dependencies]
 async-trait.workspace = true
@@ -33,6 +34,7 @@ flint-symbols = { path = "../flint-symbols", optional = true }
 windows-sys.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 tempfile.workspace = true
 
 [[test]]
@@ -42,6 +44,10 @@ required-features = ["symbols"]
 [[test]]
 name = "symbol_transaction_contract"
 required-features = ["symbols"]
+
+[[test]]
+name = "symbol_materialize_contract"
+required-features = ["release-tools"]
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

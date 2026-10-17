@@ -307,6 +307,13 @@ ambient rustup. A target manifest is admitted only after installation self-test 
 --version`, `rustc --version`) reports 1.97.1 and all exported entrypoint hashes are
 recorded.
 
+Source-bound correction recorded 2026-10-17: the verified Windows archive has
+67,251 members and 1,869,458,538 bytes of file data, exceeding the early installer's
+20,000-entry/512-MiB server limit. Rust payload installation has a separate bound
+of 100,000 source entries and 3 GiB expanded stream data. Every source member is
+validated and counted; only the three selected payloads and attribution are
+retained in memory/staged. Other components retain their 20,000-entry/512-MiB bound.
+
 Rust's distribution is `Apache-2.0 OR MIT`; package the exact distribution license files,
 copyright/notice materials, and a reviewed third-party notice record. This toolchain is
 large and is neither bundled in the base Flint installer nor downloaded merely because a

@@ -62,6 +62,11 @@ pub async fn verify_component<P: ComponentArtifactProvider + ?Sized>(
     if actual != manifest.artifact_sha256 {
         return Err(digest_mismatch("artifact", &manifest.artifact_sha256, &actual));
     }
+    if let Some(verification) = &manifest.source_verification {
+        if !matches!(verification, crate::selection::SourceVerification::GoModule { .. }) {
+            verification.verify_bytes(&artifact)?;
+        }
+    }
     Ok(VerifiedComponent {
         manifest,
         artifact,
