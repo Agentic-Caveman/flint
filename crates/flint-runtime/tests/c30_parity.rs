@@ -223,8 +223,10 @@ async fn c30_preserved_c9_two_execution_reset() {
     })
     .await
     .unwrap();
-    let mut limits = ExecutionLimits::default();
-    limits.timeout = std::time::Duration::from_secs(30);
+    let limits = ExecutionLimits {
+        timeout: std::time::Duration::from_secs(30),
+        ..ExecutionLimits::default()
+    };
     let first = host
         .runtime()
         .execute(ExecutionRequest {

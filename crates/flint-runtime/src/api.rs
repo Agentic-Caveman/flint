@@ -4091,6 +4091,7 @@ struct ChildRefusal {
     outcome: ExecutionOutcome,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_builtin_child(
     id: &str,
     command: &str,
@@ -4182,6 +4183,7 @@ async fn run_builtin_child(
         .map_err(failed)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_xargs_capability(
     execution_id: &str,
     command: &str,

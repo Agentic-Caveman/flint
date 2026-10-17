@@ -510,7 +510,7 @@ fn run_comm(
             },
         };
 
-        let mut refill = [false; 2];
+        let refill;
         if order == 0 {
             if !plan.suppress3 {
                 let line = inputs[0].current.clone().unwrap_or_default();
@@ -696,8 +696,9 @@ pub(crate) enum TextInput {
 /// whose every line pairs -- pass silently. The gate is global across both
 /// inputs, and at end-of-file the last two lines are re-checked because an
 /// unpairable line may have been discovered since the previous refill.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OrderCheck {
+    #[default]
     Default,
     /// Always report, and treat the first report as fatal.
     Always,
@@ -705,11 +706,6 @@ pub(crate) enum OrderCheck {
     Never,
 }
 
-impl Default for OrderCheck {
-    fn default() -> Self {
-        OrderCheck::Default
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NlPlan {
@@ -3099,7 +3095,7 @@ pub(crate) fn run_builtin_with_effects(
                                 if plan.number {
                                     out.extend(format!("{}:", index + 1).as_bytes());
                                 }
-                                out.extend_from_slice(text[start..end].as_bytes());
+                                out.extend_from_slice(&text.as_bytes()[start..end]);
                                 out.push(b'\n');
                             }
                         }
@@ -3149,7 +3145,7 @@ pub(crate) fn run_builtin_with_effects(
                             out.extend_from_slice(b"--\n");
                         }
                         prev_group = Some((source_index, end));
-                        for index in start..=end {
+                        for (index, line) in lines.iter().enumerate().take(end + 1).skip(start) {
                             let is_selected = selected.contains(&index);
                             if show_names {
                                 if let Some(display) = &source.display {
@@ -3167,7 +3163,7 @@ pub(crate) fn run_builtin_with_effects(
                                     .as_bytes(),
                                 );
                             }
-                            out.extend_from_slice(lines[index]);
+                            out.extend_from_slice(line);
                         }
                     }
                 }
@@ -3464,7 +3460,7 @@ pub(crate) fn run_builtin_with_effects(
             let mount = target.display().to_string();
             match crate::process::disk_space_kib(&target) {
                 Ok((total_kib, used_kib, avail_kib)) => {
-                    let pct = if total_kib > 0 { used_kib * 100 / total_kib } else { 0 };
+                    let pct = (used_kib * 100).checked_div(total_kib).unwrap_or(0);
                     let stdout = format!(
                         "Filesystem     1K-blocks       Used  Available Use% Mounted on\n{:<14} {:>9} {:>10} {:>10} {:>3}% {}\n",
                         "volume", total_kib, used_kib, avail_kib, pct, mount
@@ -3495,7 +3491,7 @@ pub(crate) fn run_builtin_with_effects(
                             let lexical = filesystem.lexical(cwd, Path::new(operand));
                             let mut refusal =
                                 text_coreutils::open_failure(&lexical, &error.message);
-                            refusal.io_failure = error.io_failure.clone();
+                            refusal.io_failure = error.io_failure;
                             return Err(refusal);
                         }
                     };

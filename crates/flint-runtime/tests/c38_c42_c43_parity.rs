@@ -60,8 +60,10 @@ async fn run_row(
     })
     .await
     .unwrap();
-    let mut limits = ExecutionLimits::default();
-    limits.timeout = Duration::from_secs(timeout_secs);
+    let limits = ExecutionLimits {
+        timeout: Duration::from_secs(timeout_secs),
+        ..ExecutionLimits::default()
+    };
     let mut environment = BTreeMap::new();
     for (key, value) in env {
         environment.insert(key.to_string(), value.to_string());

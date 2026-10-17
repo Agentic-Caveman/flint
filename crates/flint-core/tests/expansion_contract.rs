@@ -1,3 +1,5 @@
+#![allow(clippy::result_large_err, reason = "Tests exercise the fixed public FlintError contract")]
+
 use flint_core::{expand_word, ErrorCode, ExpansionContext, ExpansionStatus, Span, SubstitutionResult, Word};
 use std::collections::BTreeMap;
 
@@ -676,7 +678,6 @@ fn braced_assignment_mutates_left_to_right_without_changing_status() {
     )
     .unwrap();
     assert_eq!(expanded.fields, vec!["one:one", "7"]);
-    drop(context);
     assert_eq!(vars.get("X").map(String::as_str), Some("one"));
     assert_eq!(status.current, 7);
     assert_eq!(status.last_substitution, None);
@@ -697,7 +698,6 @@ fn braced_assignment_mutates_left_to_right_without_changing_status() {
     )
     .unwrap();
     assert_eq!(expanded.fields, vec!["oneoneone"]);
-    drop(context);
     assert_eq!(vars.get("X").map(String::as_str), Some("one"));
 }
 

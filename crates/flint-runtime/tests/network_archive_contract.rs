@@ -1207,7 +1207,8 @@ async fn c48_publication_failure_reports_already_published_paths() {
     std::fs::create_dir(&out).unwrap();
     let blocked = out.join("z-blocked.txt");
     std::fs::write(&blocked, b"old").unwrap();
-    let mut permissions = std::fs::metadata(&blocked).unwrap().permissions();
+    let original_permissions = std::fs::metadata(&blocked).unwrap().permissions();
+    let mut permissions = original_permissions.clone();
     permissions.set_readonly(true);
     std::fs::set_permissions(&blocked, permissions).unwrap();
     let archive = std::fs::File::create(workspace.path().join("partial.zip")).unwrap();
@@ -1233,7 +1234,5 @@ async fn c48_publication_failure_reports_already_published_paths() {
     assert_eq!(error.partial_mutations[0].file_name().unwrap(), "a-first.txt");
     assert_eq!(std::fs::read(out.join("a-first.txt")).unwrap(), b"first");
     assert_eq!(std::fs::read(&blocked).unwrap(), b"old");
-    let mut permissions = std::fs::metadata(&blocked).unwrap().permissions();
-    permissions.set_readonly(false);
-    std::fs::set_permissions(&blocked, permissions).unwrap();
+    std::fs::set_permissions(&blocked, original_permissions).unwrap();
 }

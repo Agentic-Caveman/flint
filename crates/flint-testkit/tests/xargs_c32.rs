@@ -140,8 +140,7 @@ async fn c32_xargs_no_run_if_empty_consumes_no_child_process_budget() {
     // child installed. The same request without `-r` does dispatch a child.
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let mut limits = ExecutionLimits::default();
-    limits.process_count = 0;
+    let limits = ExecutionLimits { process_count: 0, ..ExecutionLimits::default() };
     let observed = exec(workspace.path(), state.path(), "printf '' | xargs -r fixture echo", limits).await;
     assert_eq!(observed.outcome, ExecutionOutcome::Completed, "{observed:?}");
     assert_eq!(observed.exit, Some(0));
