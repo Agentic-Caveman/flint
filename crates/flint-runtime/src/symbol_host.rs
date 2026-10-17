@@ -152,7 +152,7 @@ impl ComponentInstaller {
             ));
         }
 
-        let unpacked = unpack(&verified.manifest.archive_format, &verified.artifact)?;
+        let unpacked = unpack(&verified.manifest, &verified.artifact)?;
         if unpacked.len() != verified.manifest.files.len() {
             return Err(internal(format!(
                 "archive produced {} files but manifest lists {}",
@@ -284,13 +284,19 @@ impl ComponentInstaller {
 }
 
 fn unpack(
-    format: &flint_symbols::ArchiveFormat,
+    manifest: &flint_symbols::ComponentManifest,
     artifact: &[u8],
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, flint_core::FlintError> {
     use flint_symbols::ArchiveFormat::*;
-    match format {
-        TarXz => crate::archive::extract_tar_xz(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT)
-            .map(component_files),
+    match manifest.archive_format {
+        TarXz => {
+            let omissions = approved_node_link_omissions(manifest);
+            if omissions.is_empty() {
+                crate::archive::extract_tar_xz(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT)
+            } else {
+                crate::archive::extract_component_tar_xz(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT, &omissions)
+            }.map(component_files)
+        },
         Zip => crate::archive::extract_component_zip(artifact, ARCHIVE_ENTRY_LIMIT, ARCHIVE_BYTE_LIMIT)
             .map(component_files),
         Files => {
@@ -323,6 +329,23 @@ fn component_files(entries: Vec<crate::archive::ArchiveEntry>) -> Vec<(PathBuf, 
     }).collect()
 }
 
+fn approved_node_link_omissions(manifest: &flint_symbols::ComponentManifest) -> std::collections::BTreeMap<PathBuf, String> {
+    if manifest.component_id != "node-runtime" || manifest.server_version != "v24.19.0"
+        || manifest.archive_format != flint_symbols::ArchiveFormat::TarXz {
+        return std::collections::BTreeMap::new();
+    }
+    let root = match (manifest.target.as_str(), manifest.artifact_sha256.as_str()) {
+        ("linux-glibc-x86_64", "14b342e71204f811bde6153be8e04b62aef63c236fef92b55f9c83154b409647") => "node-v24.19.0-linux-x64",
+        ("linux-glibc-aarch64", "01443c1e1a29e531ccad5a46fefa6df490d2189c49f7955904aecdbb0fe86fdc") => "node-v24.19.0-linux-arm64",
+        _ => return std::collections::BTreeMap::new(),
+    };
+    [
+        ("corepack", "../lib/node_modules/corepack/dist/corepack.js"),
+        ("npm", "../lib/node_modules/npm/bin/npm-cli.js"),
+        ("npx", "../lib/node_modules/npm/bin/npx-cli.js"),
+    ].into_iter().map(|(name, target)| (Path::new(root).join("bin").join(name), target.to_string())).collect()
+}
+
 fn internal(message: impl Into<String>) -> flint_core::FlintError {
     flint_core::FlintError::new(flint_core::ErrorCode::InternalError, message)
 }
@@ -337,4 +360,35 @@ fn symbols_error(error: flint_symbols::SymbolError) -> flint_core::FlintError {
 /// Convenience re-export so hosts can hash without pulling sha2 directly.
 pub fn component_digest(bytes: &[u8]) -> String {
     sha256_hex(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_link_exception_requires_the_exact_approved_component_identity() {
+        let mut manifest = flint_symbols::ComponentManifest {
+            schema_version: 1,
+            component_id: "node-runtime".into(),
+            server_version: "v24.19.0".into(),
+            target: "linux-glibc-x86_64".into(),
+            source: "https://nodejs.org/dist/v24.19.0/node-v24.19.0-linux-x64.tar.xz".into(),
+            artifact_sha256: "14b342e71204f811bde6153be8e04b62aef63c236fef92b55f9c83154b409647".into(),
+            archive_format: flint_symbols::ArchiveFormat::TarXz,
+            extraction_root: ".".into(), files: Vec::new(), entrypoint: "bin/node".into(),
+            entrypoint_sha256: "a".repeat(64), notices: Vec::new(),
+        };
+        let omissions = approved_node_link_omissions(&manifest);
+        assert_eq!(omissions.len(), 3);
+        assert_eq!(omissions[Path::new("node-v24.19.0-linux-x64/bin/npm")], "../lib/node_modules/npm/bin/npm-cli.js");
+        manifest.artifact_sha256 = "a".repeat(64);
+        assert!(approved_node_link_omissions(&manifest).is_empty());
+        manifest.artifact_sha256 = "14b342e71204f811bde6153be8e04b62aef63c236fef92b55f9c83154b409647".into();
+        manifest.server_version = "v24.18.0".into();
+        assert!(approved_node_link_omissions(&manifest).is_empty());
+        manifest.server_version = "v24.19.0".into();
+        manifest.component_id = "typescript-language-server".into();
+        assert!(approved_node_link_omissions(&manifest).is_empty());
+    }
 }

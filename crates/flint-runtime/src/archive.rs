@@ -137,9 +137,14 @@ pub(crate) fn extract_tar(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit
 }
 
 fn extract_tar_entries(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64, reject_duplicates: bool) -> Result<Vec<ArchiveEntry>, FlintError> {
+    extract_tar_entries_with_omissions(bytes, gzip, entry_limit, byte_limit, reject_duplicates, &BTreeMap::new())
+}
+
+fn extract_tar_entries_with_omissions(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64, reject_duplicates: bool, omitted_links: &BTreeMap<PathBuf, String>) -> Result<Vec<ArchiveEntry>, FlintError> {
     let reader: Box<dyn Read> = if gzip { Box::new(flate2::read::GzDecoder::new(bytes)) } else { Box::new(Cursor::new(bytes)) };
     let mut archive = tar::Archive::new(reader); let mut entries = BTreeMap::new(); let mut count = 0u64; let mut total = 0u64;
     let mut names = BTreeSet::new();
+    let mut omitted = BTreeSet::new();
     for entry in archive.entries().map_err(archive_error)? {
         let mut entry = entry.map_err(archive_error)?; count = count.checked_add(1).ok_or_else(|| limit_error("archive entry count overflow"))?; if count > entry_limit { return Err(limit_error("archive entry limit exceeded")); }
         let kind = entry.header().entry_type();
@@ -148,11 +153,21 @@ fn extract_tar_entries(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u
             return Err(unsafe_entry("duplicate normalized component member"));
         }
         if kind.is_dir() { insert_entry(&mut entries, path, PlannedEntry::Directory)?; continue; }
+        if kind.is_symlink() {
+            if let Some(expected) = omitted_links.get(&path) {
+                let target = entry.link_name().map_err(archive_error)?;
+                if target.as_ref().is_some_and(|target| target.to_string_lossy() == expected.as_str()) {
+                    omitted.insert(path);
+                    continue;
+                }
+            }
+        }
         if !kind.is_file() { return Err(unsafe_entry("link or special TAR entry")); }
         total = total.checked_add(entry.size()).ok_or_else(|| limit_error("archive size overflow"))?; if total > byte_limit { return Err(limit_error("archive expansion limit exceeded")); }
         let mut content = Vec::new(); entry.read_to_end(&mut content).map_err(archive_error)?;
         insert_entry(&mut entries, path, PlannedEntry::File(content))?;
     }
+    if omitted.len() != omitted_links.len() { return Err(unsafe_entry("missing approved component link omission")); }
     finish_plan(entries)
 }
 
@@ -161,6 +176,11 @@ fn extract_tar_entries(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u
 /// checks as plain tar before anything is returned.
 #[cfg(feature = "symbols")]
 pub(crate) fn extract_tar_xz(bytes: &[u8], entry_limit: u64, byte_limit: u64) -> Result<Vec<ArchiveEntry>, FlintError> {
+    extract_component_tar_xz(bytes, entry_limit, byte_limit, &BTreeMap::new())
+}
+
+#[cfg(feature = "symbols")]
+pub(crate) fn extract_component_tar_xz(bytes: &[u8], entry_limit: u64, byte_limit: u64, omitted_links: &BTreeMap<PathBuf, String>) -> Result<Vec<ArchiveEntry>, FlintError> {
     let reader = lzma_rust2::XzReader::new(Cursor::new(bytes), false);
     // Bound the decompressed stream: read at most byte_limit + 1 bytes so an
     // xz bomb dies here instead of in memory.
@@ -170,7 +190,7 @@ pub(crate) fn extract_tar_xz(bytes: &[u8], entry_limit: u64, byte_limit: u64) ->
     if decompressed.len() as u64 > byte_limit {
         return Err(limit_error("xz decompression limit exceeded"));
     }
-    extract_tar_entries(&decompressed, false, entry_limit, byte_limit, true)
+    extract_tar_entries_with_omissions(&decompressed, false, entry_limit, byte_limit, true, omitted_links)
 }
 
 pub(crate) fn list_zip(bytes: &[u8], entry_limit: u64) -> Result<Vec<String>, FlintError> {
@@ -279,6 +299,37 @@ fn archive_error(error: impl std::fmt::Display) -> FlintError { FlintError::new(
 #[cfg(test)]
 mod c48_tests {
     use super::*;
+
+    #[test]
+    fn approved_link_omissions_never_follow_links_or_accept_other_targets() {
+        let path = PathBuf::from("node/bin/npm");
+        let target = "../lib/node_modules/npm/bin/npm-cli.js";
+        let omissions = BTreeMap::from([(path.clone(), target.to_string())]);
+        let archive = |link_target: &str, link_kind: tar::EntryType| {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(link_kind);
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_cksum();
+            builder.append_link(&mut header, &path, link_target).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, "node/bin/node", b"node".as_slice()).unwrap();
+            builder.into_inner().unwrap()
+        };
+        let bytes = archive(target, tar::EntryType::Symlink);
+        assert!(extract_tar(&bytes, false, 10, 100).is_err());
+        let entries = extract_tar_entries_with_omissions(&bytes, false, 10, 100, true, &omissions).unwrap();
+        assert_eq!(entries, vec![ArchiveEntry::File(PathBuf::from("node/bin/node"), b"node".to_vec())]);
+        for bytes in [archive("../../outside", tar::EntryType::Symlink), archive(target, tar::EntryType::Link)] {
+            assert!(extract_tar_entries_with_omissions(&bytes, false, 10, 100, true, &omissions).is_err());
+        }
+        let unexpected = BTreeMap::from([(PathBuf::from("node/bin/npx"), target.to_string())]);
+        assert!(extract_tar_entries_with_omissions(&bytes, false, 10, 100, true, &unexpected).is_err());
+    }
 
     #[cfg(feature = "symbols")]
     #[test]
