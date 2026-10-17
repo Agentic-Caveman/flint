@@ -114,6 +114,16 @@ bundled resources. The final manifest may normalize that root away only after re
 every resulting file digest and changing the entrypoint path accordingly. Do not use the
 MSI/EXE installer, npm, a system Node, or a `node` shim outside the verified component.
 
+Approved normalization correction, 2026-10-17: the checksum-verified Linux Node
+archives contain three symlink shims. Omit only `bin/corepack` targeting
+`../lib/node_modules/corepack/dist/corepack.js`, `bin/npm` targeting
+`../lib/node_modules/npm/bin/npm-cli.js`, and `bin/npx` targeting
+`../lib/node_modules/npm/bin/npx-cli.js` beneath the exact selected archive root.
+Retain every regular file and notice; never follow these links. A changed target,
+additional link, hardlink, special file, or different component identity refuses
+admission. The installed tree contains no links. This exception is restricted to
+the pinned Node v24.19.0 Linux artifacts and does not relax ordinary extraction.
+
 **Notices and redistribution:** Install upstream `LICENSE` and all notice/license material
 shipped in the selected archive or required by the Node distribution. The Flint release
 notice bundle must record Node's source URL/version and any included third-party notices;

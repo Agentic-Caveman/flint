@@ -24,12 +24,14 @@ pub enum ArchiveFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FileEntry {
     /// Safe component-relative path.
     pub path: String,
     pub sha256: String,
     pub size: u64,
+    #[serde(default)]
+    pub executable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -169,6 +171,9 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
         let entry = item
             .as_object()
             .ok_or_else(|| invalid("manifest.files entries must be objects"))?;
+        if entry.keys().any(|key| !matches!(key.as_str(), "path" | "sha256" | "size" | "executable")) {
+            return Err(invalid("unknown manifest file field"));
+        }
         let path = entry
             .get("path")
             .and_then(serde_json::Value::as_str)
@@ -194,6 +199,10 @@ pub fn parse_manifest(document: &str) -> Result<ComponentManifest, SymbolError> 
             path: path.to_string(),
             sha256: sha256.to_string(),
             size,
+            executable: match entry.get("executable") {
+                Some(value) => value.as_bool().ok_or_else(|| invalid("file executable must be boolean"))?,
+                None => false,
+            },
         });
     }
 

@@ -64,7 +64,7 @@ impl Fixture {
             "archiveFormat": "tar_xz",
             "extractionRoot": ".",
             "files": [
-                {"path": "package/lib/cli.mjs", "sha256": sha256_hex(&self.entrypoint_bytes()), "size": self.entrypoint_bytes().len()},
+                {"path": "package/lib/cli.mjs", "sha256": sha256_hex(&self.entrypoint_bytes()), "size": self.entrypoint_bytes().len(), "executable": true},
                 {"path": "NOTICE", "sha256": sha256_hex(&self.notice_bytes()), "size": self.notice_bytes().len()}
             ],
             "entrypoint": "package/lib/cli.mjs",
@@ -230,6 +230,9 @@ async fn install_verifies_and_activates_with_byte_stable_markers() {
     let marker: serde_json::Value = serde_json::from_slice(&first).unwrap();
     assert_eq!(marker["componentId"], "typescript-language-server");
     assert_eq!(marker["installedAtUnixMillis"], 1000);
+    let cli = marker["files"].as_array().unwrap().iter()
+        .find(|entry| entry["path"] == "package/lib/cli.mjs").unwrap();
+    assert_eq!(cli["executable"], true);
 
     // The activated files exist and re-verify against the marker.
     installer.verify_installed("typescript-language-server", "5.3.0", TARGET).unwrap();
@@ -237,6 +240,25 @@ async fn install_verifies_and_activates_with_byte_stable_markers() {
     assert!(component_dir.join("package/lib/cli.mjs").exists());
     assert!(component_dir.join("NOTICE").exists());
     assert!(component_dir.join("flint-marker.json").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(component_dir.join("package/lib/cli.mjs")).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn executable_permission_drift_blocks_component_verification() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = build_fixture();
+    let state = tempfile::tempdir().unwrap();
+    let installer = ComponentInstaller::new(state.path());
+    installer.install(&fixture.catalog, "typescript-language-server", TARGET,
+        &InMemoryProvider::new(&fixture), 1000).await.unwrap();
+    let file = installer.component_dir("typescript-language-server", "5.3.0", TARGET).join("package/lib/cli.mjs");
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(installer.verify_installed("typescript-language-server", "5.3.0", TARGET).is_err());
 }
 
 #[tokio::test]

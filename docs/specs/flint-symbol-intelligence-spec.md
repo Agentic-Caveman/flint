@@ -872,6 +872,11 @@ entrypoint must also equal the catalog's entrypoint. Component archives reject
 duplicate normalized members before activation; ordinary Flint archive commands
 retain their separately documented duplicate-file behavior.
 
+Each file inventory entry records an `executable` boolean (absent legacy fixture
+values mean false). The installer applies verified executable permissions to the
+staged files before activation on Unix; verification refuses loss of those
+permissions. Ordinary archive-command permissions are unaffected.
+
 The installer must stage into a clean sibling directory, validate archive traversal and
 all hashes before activation, create the installed marker atomically, and then atomically
 switch the verified component into its version/target location. It must preserve the old

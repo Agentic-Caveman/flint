@@ -190,7 +190,11 @@ impl ComponentInstaller {
                 .map_err(|error| internal(format!("component staging failed: {error}")))?;
         }
         filesystem
-            .replace_tree(filesystem.root(), &relative_destination, &staged)
+            .replace_tree_with_executables(
+                filesystem.root(), &relative_destination, &staged,
+                &verified.manifest.files.iter().filter(|file| file.executable)
+                    .map(|file| PathBuf::from(&file.path)).collect::<Vec<_>>(),
+            )
             .map_err(|error| {
                 flint_core::FlintError::new(
                     flint_core::ErrorCode::CapabilitySpawnFailed,
@@ -269,8 +273,11 @@ impl ComponentInstaller {
         component_path: &Path,
         marker: &InstalledMarker,
     ) -> Result<(), flint_core::FlintError> {
+        let filesystem = crate::filesystem::FileSystem::new(component_path)?;
+        let executable_files: std::collections::BTreeMap<_, _> = marker.files.iter()
+            .map(|entry| (entry.path.as_str(), entry.executable)).collect();
         verify_installed_against_marker(marker, |relative| {
-            std::fs::read(component_path.join(relative)).ok()
+            filesystem.read_component_file(Path::new(relative), executable_files[relative]).ok()
         })
         .map_err(symbols_error)
     }

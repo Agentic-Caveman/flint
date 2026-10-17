@@ -317,6 +317,13 @@ impl FileSystem {
     }
 
     pub fn replace_tree(&self, cwd: &Path, destination: &Path, entries: &[(PathBuf, Vec<u8>)]) -> Result<Vec<PathBuf>, FlintError> {
+        self.replace_tree_with_executables(cwd, destination, entries, &[])
+    }
+
+    pub(crate) fn replace_tree_with_executables(&self, cwd: &Path, destination: &Path, entries: &[(PathBuf, Vec<u8>)], executables: &[PathBuf]) -> Result<Vec<PathBuf>, FlintError> {
+        if executables.iter().any(|path| !entries.iter().any(|(entry, _)| entry == path)) {
+            return Err(FlintError::new(ErrorCode::InvalidPath, "executable is absent from the component file inventory"));
+        }
         let destination = self.resolve_for_create(cwd, destination, EffectKind::Write)?;
         let parent = destination.parent().ok_or_else(|| denied(&destination))?;
         let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -328,7 +335,12 @@ impl FileSystem {
                 if relative.is_absolute() || relative.components().any(|part| !matches!(part, Component::Normal(_))) { return Err(denied(relative)); }
                 let target = temporary.join(relative);
                 if let Some(parent) = target.parent() { fs::create_dir_all(parent).map_err(io_error)?; }
-                fs::write(target, bytes).map_err(io_error)?;
+                fs::write(&target, bytes).map_err(io_error)?;
+                #[cfg(unix)]
+                if executables.contains(relative) {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).map_err(io_error)?;
+                }
             }
             Ok(())
         })();
@@ -618,6 +630,27 @@ impl FileSystem {
         let result = fs::write(&temporary, bytes).and_then(|_| fs::rename(&temporary, target));
         if result.is_err() { let _ = fs::remove_file(&temporary); }
         result.map_err(io_error)
+    }
+
+    #[cfg(feature = "symbols")]
+    pub(crate) fn read_component_file(&self, path: &Path, executable: bool) -> Result<Vec<u8>, FlintError> {
+        let target = self.resolve_existing(&self.root, path, EffectKind::Read)?;
+        self.ensure_within(&target)?;
+        let entry = self.root.join(path);
+        self.validate_archive_chain(entry.parent().unwrap_or(&self.root), true)?;
+        if is_reparse_point(&fs::symlink_metadata(&entry).map_err(io_error)?) {
+            return Err(denied(&entry));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if executable && fs::metadata(&target).map_err(io_error)?.permissions().mode() & 0o111 != 0o111 {
+                return Err(FlintError::new(ErrorCode::CapabilityDrift, "component executable permission drift"));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+        fs::read(target).map_err(io_error)
     }
 
     #[cfg(feature = "symbols")]
