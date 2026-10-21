@@ -123,8 +123,13 @@ const FIXTURES: &[Fixture] = &[
         name: "greeting",
         files: &[
             (
+                // The fixture is created inside the flint workspace tree, so it
+                // must declare its own workspace root: cargo refuses to load a
+                // package that inherits a workspace it is not a member of, and
+                // rust-analyzer then silently degrades to syntactic-only
+                // analysis (empty references, working documentSymbol).
                 "Cargo.toml",
-                "[package]\nname = \"f05_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n",
+                "[package]\nname = \"f05_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n\n[workspace]\n",
             ),
             (
                 "lib.rs",
