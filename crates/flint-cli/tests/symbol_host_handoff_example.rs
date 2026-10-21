@@ -57,8 +57,12 @@ fn fixture_files() -> Vec<(&'static str, &'static str)> {
             "def greeting(name: str) -> str:\n    return \"Hello \" + name\n\n\ndef use() -> str:\n    return greeting(\"world\")\n",
         ),
         (
+            // Its own workspace root: the fixture is created inside the flint
+            // workspace tree, and cargo refuses to load a package that inherits
+            // a workspace it is not a member of. Without this, rust-analyzer
+            // degrades to syntactic analysis and rename reports no references.
             "Cargo.toml",
-            "[package]\nname = \"f05_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n",
+            "[package]\nname = \"f05_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n\n[workspace]\n",
         ),
         (
             "lib.rs",
@@ -211,7 +215,7 @@ async fn host_supplied_policy_and_approval_govern_a_real_rename() {
         );
         eprintln!(
             "host-approved rename via {language}: {} file(s), epoch {}",
-            commit.mutation_epoch,
+            commit.files.len(),
             commit.mutation_epoch
         );
     }
