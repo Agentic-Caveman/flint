@@ -329,7 +329,9 @@ impl ProjectSymbols {
         state.restore_if_needed().await?;
         state.ensure_enabled()?;
         state.drain_mutations().await?;
-        let language = state.single_language().await?;
+        let language = state
+            .language_for_optional_targets(request.queries.iter().map(|query| &query.target))
+            .await?;
         let mut sessions = state.sessions.lock().await;
         let session = running_session(&mut sessions, language)?;
         Ok(state.tools.lock().await.references(session, request, cancellation).await)
@@ -344,7 +346,12 @@ impl ProjectSymbols {
         state.restore_if_needed().await?;
         state.ensure_enabled()?;
         state.drain_mutations().await?;
-        let language = target_language(&request.target).unwrap_or(state.single_language().await?);
+        // Resolve lazily: a position or name-path target names its own file, so
+        // the multi-language fallback must not run (and must not fail) first.
+        let language = match target_language(&request.target) {
+            Some(language) => language,
+            None => state.single_language().await?,
+        };
         let mut sessions = state.sessions.lock().await;
         let session = running_session(&mut sessions, language)?;
         state.tools.lock().await.prepare_rename(session, request, cancellation).await
@@ -590,6 +597,21 @@ impl ProjectSymbolState {
         paths: impl Iterator<Item = Option<&'a Path>>,
     ) -> Result<LanguageKey, SymbolError> {
         let inferred = paths.filter_map(|path| path.and_then(language_for_path)).collect::<BTreeSet<_>>();
+        match inferred.iter().copied().collect::<Vec<_>>().as_slice() {
+            [language] => Ok(*language),
+            [] => self.single_language().await,
+            _ => Err(SymbolError::new(SymbolErrorCode::LanguageNotSelected, "batch spans multiple language sessions")),
+        }
+    }
+
+    /// A position or name-path target names its own file, so it identifies the
+    /// language exactly as a query path does. Only a target that carries no
+    /// path (a symbol id) falls back to the single selected language.
+    async fn language_for_optional_targets<'a>(
+        &self,
+        targets: impl Iterator<Item = &'a flint_symbols::SymbolTarget>,
+    ) -> Result<LanguageKey, SymbolError> {
+        let inferred = targets.filter_map(target_language).collect::<BTreeSet<_>>();
         match inferred.iter().copied().collect::<Vec<_>>().as_slice() {
             [language] => Ok(*language),
             [] => self.single_language().await,
