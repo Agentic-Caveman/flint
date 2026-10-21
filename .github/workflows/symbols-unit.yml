@@ -1,0 +1,68 @@
+# F06/S18 unit gate for Flint symbol intelligence.
+#
+# Proves: the workspace type-checks, builds, tests, and lints clean at the MSRV
+# on the two full-suite platforms (Windows x86_64 and Linux glibc x86_64).
+#
+# owned_process_contract lives in flint-testkit, NOT flint-runtime:
+#   crates/flint-testkit/tests/owned_process_contract.rs
+# The S18 command list in
+# docs/plans/flint-symbol-intelligence-implementation-plan.md still shows the
+# stale `-p flint-runtime` form; this workflow uses the real location.
+#
+# No cache action is used on purpose: every run must be a clean build. Only the
+# first cargo step may fetch dependencies; every later cargo step runs
+# --offline so a clean build cannot silently pull new crates.
+
+name: symbols-unit
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: unit (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.85.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+          components: clippy,rustfmt
+
+      - name: cargo check (workspace, all targets, all features)
+        run: cargo +1.85.0 check --workspace --all-targets --all-features --locked
+
+      - name: cargo build (offline)
+        run: cargo build --workspace --all-features --locked --offline
+
+      - name: cargo test (offline)
+        run: cargo test --workspace --all-features --locked --offline
+
+      - name: cargo clippy (deny warnings, offline)
+        run: cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+
+      - name: owned process contract (flint-testkit)
+        run: cargo test -p flint-testkit --test owned_process_contract -- --test-threads=1
+
+      - name: workspace independence
+        run: cargo test -p flint-testkit --test independence
+
+      - name: whitespace check
+        run: git diff --check
+
+      - name: working tree status
+        run: git status --short

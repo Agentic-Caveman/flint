@@ -1,0 +1,55 @@
+# F06 warm-project latency gate (specification Section 24.1) - COLLECT ONLY.
+#
+# Manual dispatch only: this must not run on every push.
+#
+# GitHub-hosted runners are shared, so this workflow collects p95 data only;
+# enforcement (FLINT_ENFORCE_SYMBOL_PERF=1) belongs on a controlled release
+# runner, per spec section 24.1. FLINT_ENFORCE_SYMBOL_PERF is deliberately not
+# set here. Operational errors still fail the run regardless of that flag.
+#
+# The fixture measures six p95 targets on a warm indexed representative
+# project, excluding first install; activation/indexing is reported separately.
+
+name: symbols-performance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  performance:
+    name: performance collect-only (linux-glibc-x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.85.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+          components: clippy,rustfmt
+
+      - name: cargo build (workspace, all features)
+        run: cargo build --workspace --all-features --locked
+
+      # `--download` without `--catalog-dir` resolves the embedded catalog
+      # against the published pinned manifests, so the fixture gets real
+      # production components. This is the only network step in the job.
+      - name: Install pinned components from the published release
+        env:
+          FLINT_TEST_SYMBOL_STATE: ${{ github.workspace }}/target/ci-symbol-state
+        run: |
+          mkdir -p "$FLINT_TEST_SYMBOL_STATE" target/ci-project
+          for language in go typescript python rust; do
+            cargo run -p flint-cli --all-features -- symbols target/ci-project --state-dir "$FLINT_TEST_SYMBOL_STATE" install "$language" --download
+          done
+
+      - name: warm-project latency (collect only)
+        env:
+          FLINT_RUN_SYMBOL_PERF: "1"
+          FLINT_PERF_LANGUAGE: all
+          FLINT_TEST_SYMBOL_STATE: ${{ github.workspace }}/target/ci-symbol-state
+        run: cargo test -p flint-cli --all-features --test symbol_performance_gate -- --ignored --nocapture --test-threads=1

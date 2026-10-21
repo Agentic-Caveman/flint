@@ -1,0 +1,54 @@
+# F06/S18 Linux glibc aarch64 gate - BUILD-ONLY.
+#
+# Linux aarch64 is build-plus-fixture only. It must not be marketed as full
+# support until equivalent runtime checks pass on it (spec 23.8 platform
+# matrix). This workflow does not execute aarch64 binaries and claims no
+# runtime, installer, lifecycle, security, cache, or rename coverage for
+# linux-glibc-aarch64.
+#
+# Cross-linking: `cargo build --target aarch64-unknown-linux-gnu` links with
+# the host `cc` by default, so this job installs the aarch64 cross linker and
+# points CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER at it. Without both, the
+# build step cannot link on a stock ubuntu-latest runner.
+
+name: symbols-linux-aarch64
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-aarch64:
+    name: build-only (linux-glibc-aarch64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.85.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+          components: clippy,rustfmt
+
+      - name: Add aarch64-unknown-linux-gnu target
+        run: rustup target add aarch64-unknown-linux-gnu
+
+      - name: Install aarch64 cross linker
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: cargo build for aarch64 (build-only)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --workspace --all-features --locked --target aarch64-unknown-linux-gnu
+
+      # Fake-server fixture coverage: the deterministic flint-fixture-lsp
+      # executable shipped by flint-testkit. No real language server is
+      # installed or contacted. This runs on the x86_64 runner host, so it is
+      # fixture coverage only - it is not aarch64 runtime evidence.
+      - name: fake-server fixture coverage
+        run: cargo test -p flint-testkit --test symbol_session_contract

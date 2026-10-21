@@ -1,0 +1,62 @@
+# F06/S18 real-server gate (weekly schedule + manual dispatch).
+#
+# These fixtures require installed production components: the pinned language
+# server artifacts resolved from the admitted catalog. The workflow must
+# acquire only pinned manifests, retain sanitized metadata, and never commit
+# source bodies.
+#
+# Both fixtures are #[ignore]d by default and only run with
+# FLINT_RUN_REAL_SEMANTICS=1. They are F05 semantic evidence on the host
+# platform; they are not F06 platform certification.
+
+name: symbols-real-servers
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly, Monday 06:00 UTC.
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  real-servers:
+    name: real servers (linux-glibc-x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.85.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+          components: clippy,rustfmt
+
+      - name: cargo build (workspace, all features)
+        run: cargo build --workspace --all-features --locked
+
+      # `--download` without `--catalog-dir` resolves the embedded catalog
+      # against the published pinned manifests, so the fixtures get real
+      # production components. This is the only network step in the job.
+      - name: Install pinned components from the published release
+        env:
+          FLINT_TEST_SYMBOL_STATE: ${{ github.workspace }}/target/ci-symbol-state
+        run: |
+          mkdir -p "$FLINT_TEST_SYMBOL_STATE" target/ci-project
+          for language in go typescript python rust; do
+            cargo run -p flint-cli --all-features -- symbols target/ci-project --state-dir "$FLINT_TEST_SYMBOL_STATE" install "$language" --download
+          done
+
+      - name: F05 semantic conformance against real servers
+        env:
+          FLINT_RUN_REAL_SEMANTICS: "1"
+          FLINT_TEST_SYMBOL_STATE: ${{ github.workspace }}/target/ci-symbol-state
+        run: cargo test -p flint-cli --all-features --test symbol_semantic_conformance -- --ignored --nocapture --test-threads=1
+
+      - name: F05 host handoff example against real servers
+        env:
+          FLINT_RUN_REAL_SEMANTICS: "1"
+          FLINT_TEST_SYMBOL_STATE: ${{ github.workspace }}/target/ci-symbol-state
+        run: cargo test -p flint-cli --all-features --test symbol_host_handoff_example -- --ignored --nocapture --test-threads=1
