@@ -1,0 +1,11 @@
+# Explicit operator selection: pass this file by its absolute path.
+schema_version = 1
+
+[filesystem]
+mode = "os"
+
+[network]
+mode = "loopback"
+
+[process]
+mode = "granted-only"

@@ -1,4 +1,5 @@
 /target/
+/packaging/symbols/artifacts/
 /.serena/
 /.planning-local/
 /docs/*
@@ -12,6 +13,8 @@
 !/docs/embedding/**
 !/docs/operations/
 !/docs/operations/**
+!/docs/policy/
+!/docs/policy/**
 /metadata-offline.json
 /vendor-config.txt
 /the_cave/

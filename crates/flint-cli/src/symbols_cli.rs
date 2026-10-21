@@ -19,6 +19,8 @@ use std::sync::Arc;
 /// Everything a symbol command needs to execute.
 pub struct SymbolsContext {
     pub symbols: flint_runtime::symbols::ProjectSymbols,
+    /// The same policy instance used by the host runtime; download is never a grant bypass.
+    pub network_policy: Arc<dyn flint_runtime::host::PolicyEngine>,
     /// Requester view used by the engine; the CLI never approves through it.
     pub approvals: Arc<SymbolApprovalBroker>,
     /// Host control plane used only after an explicit operator confirmation.
@@ -33,6 +35,12 @@ pub struct SymbolsContext {
 
 #[derive(Subcommand, Debug)]
 pub enum SymbolsCommand {
+    #[cfg(feature = "release-tools")]
+    #[command(hide = true)]
+    Catalog {
+        #[command(subcommand)]
+        command: CatalogCommand,
+    },
     Describe,
     Detect,
     Status,
@@ -54,12 +62,43 @@ pub enum SymbolsCommand {
         #[arg(long)]
         preview: bool,
     },
-    Install { language: String },
-    Repair { language: String },
+    Install {
+        language: String,
+        #[arg(long = "catalog-dir")]
+        catalog_dir: Option<PathBuf>,
+        #[arg(long = "source-cache")]
+        source_cache: Vec<PathBuf>,
+        /// Fetch pinned HTTPS components; use embedded release manifests unless --catalog-dir is explicit.
+        #[arg(long, conflicts_with = "source_cache")]
+        download: bool,
+    },
+    Repair {
+        language: String,
+        #[arg(long = "catalog-dir")]
+        catalog_dir: Option<PathBuf>,
+        #[arg(long = "source-cache")]
+        source_cache: Vec<PathBuf>,
+        /// Fetch pinned HTTPS components; use embedded release manifests unless --catalog-dir is explicit.
+        #[arg(long, conflicts_with = "source_cache")]
+        download: bool,
+    },
     Uninstall {
         language: String,
         #[arg(long)]
         version: Option<String>,
+    },
+}
+
+#[cfg(feature = "release-tools")]
+#[derive(Subcommand, Debug)]
+pub enum CatalogCommand {
+    Materialize {
+        #[arg(long)]
+        selection: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long = "active-install-root")]
+        active_install_root: PathBuf,
     },
 }
 
@@ -96,6 +135,8 @@ pub async fn run_outcome(
     context: SymbolsContext,
 ) -> Result<SymbolsOutcome, CommandFailure> {
     let outcome = match command {
+        #[cfg(feature = "release-tools")]
+        SymbolsCommand::Catalog { .. } => return Err(crate::command_failure(64, "catalog commands require the operator release entrypoint")),
         SymbolsCommand::Describe => describe(&context).await,
         SymbolsCommand::Detect => detect(&context).await,
         SymbolsCommand::Status => status(&context).await,
@@ -109,8 +150,21 @@ pub async fn run_outcome(
             new_name,
             preview,
         } => rename(&context, target, new_name, preview).await,
-        SymbolsCommand::Install { language } | SymbolsCommand::Repair { language } => {
-            install_or_repair(&context, &language)
+        SymbolsCommand::Install {
+            language,
+            catalog_dir,
+            source_cache,
+            download,
+        } => {
+            install_or_repair(&context, &language, catalog_dir.as_deref(), &source_cache, false, download).await
+        }
+        SymbolsCommand::Repair {
+            language,
+            catalog_dir,
+            source_cache,
+            download,
+        } => {
+            install_or_repair(&context, &language, catalog_dir.as_deref(), &source_cache, true, download).await
         }
         SymbolsCommand::Uninstall { language, version } => {
             uninstall(&context, &language, version)
@@ -412,20 +466,108 @@ async fn rename(
     }
 }
 
-fn install_or_repair(context: &SymbolsContext, language: &str) -> Result<SymbolsOutcome, CommandFailure> {
-    // The standalone production catalog is embedded by release tooling
-    // (S16). Until a catalog is present the honest answer is a typed
-    // missing-component error; the CLI never downloads or resolves versions
-    // on its own.
-    if let Err(outcome) = language_from_str(language) {
-        return Ok(outcome);
+async fn install_or_repair(
+    context: &SymbolsContext,
+    language: &str,
+    catalog_dir: Option<&Path>,
+    source_cache: &[PathBuf],
+    repair: bool,
+    download: bool,
+) -> Result<SymbolsOutcome, CommandFailure> {
+    let key = match language_from_str(language) {
+        Ok(key) => key,
+        Err(outcome) => return Ok(outcome),
+    };
+    // Managed dependency mutation and network access are separate existing
+    // host effects. Explicit CLI invocation is not a policy grant.
+    let authority = context.network_policy.evaluate(flint_runtime::AuthorizationRequest::FileWrite {
+        execution_id: "symbol-component-supply".into(),
+        path: context.state_root.join("symbols"),
+    }).await;
+    match authority {
+        Ok(flint_runtime::PolicyDecision::Allow) => {}
+        Ok(flint_runtime::PolicyDecision::Deny { code, reason, .. }) => {
+            return Ok(typed_error_outcome(&SymbolError::new(
+                SymbolErrorCode::ComponentInstallFailed, format!("{code:?}: {reason}"),
+            ).with_steer(flint_symbols::SymbolSteerKind::AskOperator)));
+        }
+        Err(error) => return Ok(typed_error_outcome(&SymbolError::new(
+            SymbolErrorCode::InternalError, error.message,
+        ))),
     }
-    let _ = &context.state_root;
-    Ok(SymbolsOutcome::failure(
-        "symbol_component_missing",
-        "no standalone catalog is embedded in this distribution; install requires a tracked offline bundle and the reviewed catalog",
-        64,
-    ))
+    // Install and repair cover the language dependency closure
+    // (runtime/toolchain, language dependencies, then the server) through
+    // the existing verified installer; repair swaps atomically with no
+    // uninstall window.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let result = if download {
+        if !source_cache.is_empty() {
+            return Ok(typed_error_outcome(&SymbolError::new(
+                SymbolErrorCode::RequestInvalid, "--download cannot be combined with --source-cache",
+            )));
+        }
+        if let Some(root) = catalog_dir {
+            flint_runtime::symbol_supply::supply_language_https(
+                &context.state_root, key, root, context.network_policy.as_ref(), now, repair,
+            ).await
+        } else {
+            flint_runtime::symbol_supply::supply_language_release_https(
+                &context.state_root, key, context.network_policy.as_ref(), now, repair,
+            ).await
+        }
+    } else if repair {
+        flint_runtime::symbol_supply::repair_language(
+            &context.state_root,
+            key,
+            catalog_dir,
+            source_cache,
+            now,
+        )
+        .await
+    } else {
+        flint_runtime::symbol_supply::install_language(
+            &context.state_root,
+            key,
+            catalog_dir,
+            source_cache,
+            now,
+        )
+        .await
+    };
+    match result {
+        Ok(markers) => {
+            let summary = markers
+                .iter()
+                .map(|marker| {
+                    format!(
+                        "{} {} ({})",
+                        marker.component_id, marker.server_version, marker.target
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok(SymbolsOutcome::ok(
+                json!({
+                    "ok": true,
+                    "components": markers
+                        .iter()
+                        .map(|marker| {
+                            json!({
+                                "component": marker.component_id,
+                                "version": marker.server_version,
+                                "target": marker.target,
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                }),
+                format!("verified and activated: {summary}"),
+            ))
+        }
+        Err(error) => Ok(typed_error_outcome(&error)),
+    }
 }
 
 fn uninstall(
@@ -520,7 +662,9 @@ fn typed_error_outcome(error: &SymbolError) -> SymbolsOutcome {
         | SymbolErrorCode::ComponentMissing => 64,
         _ => 64,
     };
-    SymbolsOutcome::failure(&code, error.message.clone(), exit_code)
+    let mut outcome = SymbolsOutcome::failure(&code, error.message.clone(), exit_code);
+    outcome.payload = Some(json!({"ok": false, "error": error}));
+    outcome
 }
 
 fn relative_to_project(context: &SymbolsContext, path: &Path) -> PathBuf {

@@ -40,7 +40,7 @@ impl SymbolProcessSupervisor for RuntimeSymbolProcessSupervisor {
         let mut process = crate::process::spawn_owned(&crate::process::ProcessSpec {
             executable: spec.executable.clone(),
             args: spec.args.iter().map(std::ffi::OsString::from).collect(),
-            cwd: spec.working_directory.clone(),
+            cwd: crate::process::host_execution_form(&spec.working_directory),
             environment: spec
                 .environment
                 .iter()
@@ -161,11 +161,11 @@ impl ComponentInstaller {
             )));
         }
         let mut staged: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-        for (relative, content) in &unpacked {
+        for (relative, content) in unpacked {
             let path_text = relative.to_string_lossy().replace('\\', "/");
-            verify_unpacked_file(&verified.manifest, &path_text, content)
+            verify_unpacked_file(&verified.manifest, &path_text, &content)
                 .map_err(symbols_error)?;
-            staged.push((relative.clone(), content.clone()));
+            staged.push((relative, content));
         }
 
         let marker = InstalledMarker::from_manifest(
@@ -199,6 +199,111 @@ impl ComponentInstaller {
                 flint_core::FlintError::new(
                     flint_core::ErrorCode::CapabilitySpawnFailed,
                     format!("component activation failed: {error}"),
+                )
+            })?;
+        Ok(marker_bytes)
+    }
+
+    /// Transactional repair: fetch and verify the full replacement byte set
+    /// first, then atomically swap the installed tree with
+    /// `replace_tree_with_executables` - there is no uninstall window. An
+    /// identical already-healthy installation is reused byte-stably; a
+    /// drift within the same selected identity is replaced; selecting a
+    /// different manifest identity over an existing one is refused.
+    pub async fn repair<P: ComponentArtifactProvider + ?Sized>(
+        &self,
+        catalog_document: &str,
+        component_id: &str,
+        target: &str,
+        provider: &P,
+        now_unix_millis: u64,
+    ) -> Result<Vec<u8>, flint_core::FlintError> {
+        let _lock = crate::process::component_lock::acquire_lock(&self.symbols_root().join("install.lock"))
+            .map_err(|error| {
+                flint_core::FlintError::new(
+                    flint_core::ErrorCode::IoDenied,
+                    format!("component install lock failed: {error}"),
+                )
+            })?;
+
+        let catalog = parse_catalog(catalog_document).map_err(symbols_error)?;
+        let record = catalog.select(component_id, target).map_err(symbols_error)?;
+        // Every replacement byte is fetched and verified before the first
+        // filesystem effect on the installed tree.
+        let verified = verify_component(provider, record).await.map_err(symbols_error)?;
+
+        let destination = self.component_dir(
+            &verified.manifest.component_id,
+            &verified.manifest.server_version,
+            &verified.manifest.target,
+        );
+        if let Some(existing) = self.read_marker(&destination)? {
+            if existing.catalog_manifest_sha256 == record.manifest_sha256 {
+                let expected_marker = InstalledMarker::from_manifest(
+                    &verified.manifest, &record.manifest_sha256, existing.installed_at_unix_millis,
+                );
+                let old_value = serde_json::to_value(&existing).map_err(|error| internal(error.to_string()))?;
+                let expected_value = serde_json::to_value(&expected_marker).map_err(|error| internal(error.to_string()))?;
+                if old_value == expected_value && self.verify_marker_files(&destination, &expected_marker).is_ok() {
+                    return serde_json::to_vec(&existing)
+                        .map_err(|error| internal(format!("marker encode failed: {error}")));
+                }
+                // The same verified identity drifted on disk; it is replaced
+                // atomically below.
+            } else {
+                return Err(flint_core::FlintError::new(
+                    flint_core::ErrorCode::CapabilityDrift,
+                    "repair may not change the selected version; uninstall first",
+                ));
+            }
+        }
+
+        let unpacked = unpack(&verified.manifest, &verified.artifact)?;
+        if unpacked.len() != verified.manifest.files.len() {
+            return Err(internal(format!(
+                "archive produced {} files but manifest lists {}",
+                unpacked.len(),
+                verified.manifest.files.len()
+            )));
+        }
+        let mut staged: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        for (relative, content) in unpacked {
+            let path_text = relative.to_string_lossy().replace('\\', "/");
+            verify_unpacked_file(&verified.manifest, &path_text, &content)
+                .map_err(symbols_error)?;
+            staged.push((relative, content));
+        }
+
+        let marker = InstalledMarker::from_manifest(
+            &verified.manifest,
+            &record.manifest_sha256,
+            now_unix_millis,
+        );
+        let marker_bytes = marker
+            .to_json_bytes()
+            .map_err(|error| internal(error.message))?;
+        staged.push((PathBuf::from("flint-marker.json"), marker_bytes.clone()));
+
+        let filesystem = crate::filesystem::FileSystem::new(&self.state_root)?;
+        let relative_destination = destination
+            .strip_prefix(&self.state_root)
+            .map_err(|_| internal("component destination escapes state root"))?
+            .to_path_buf();
+        if let Some(parent) = relative_destination.parent() {
+            filesystem
+                .create_dir(filesystem.root(), parent, true)
+                .map_err(|error| internal(format!("component staging failed: {error}")))?;
+        }
+        filesystem
+            .replace_tree_with_executables(
+                filesystem.root(), &relative_destination, &staged,
+                &verified.manifest.files.iter().filter(|file| file.executable)
+                    .map(|file| PathBuf::from(&file.path)).collect::<Vec<_>>(),
+            )
+            .map_err(|error| {
+                flint_core::FlintError::new(
+                    flint_core::ErrorCode::CapabilitySpawnFailed,
+                    format!("component repair activation failed: {error}"),
                 )
             })?;
         Ok(marker_bytes)
@@ -268,7 +373,7 @@ impl ComponentInstaller {
         Ok(Some(marker))
     }
 
-    fn verify_marker_files(
+    pub(crate) fn verify_marker_files(
         &self,
         component_path: &Path,
         marker: &InstalledMarker,

@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "componentId": "rust-analyzer",
+  "version": "2026-08-10.1",
+  "selectionSha256": "5cb724002a0d143f0e905c608e9088b7539bfeec5ac3a7928ccb0265adcb8461",
+  "approved": true,
+  "licenseExpressions": [
+    "(MIT OR Apache-2.0) AND Unicode-3.0",
+    "0BSD OR MIT OR Apache-2.0",
+    "Apache-2.0",
+    "Apache-2.0 OR MIT",
+    "Apache-2.0 WITH LLVM-exception",
+    "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+    "Apache-2.0/MIT",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT / Apache-2.0",
+    "MIT OR Apache-2.0",
+    "MIT OR Zlib OR Apache-2.0",
+    "MIT/Apache-2.0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense OR MIT",
+    "Unlicense/MIT",
+    "Zlib"
+  ],
+  "notices": [
+    {
+      "path": "LICENSE-APACHE",
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+    },
+    {
+      "path": "LICENSE-MIT",
+      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+    },
+    {
+      "path": "THIRD_PARTY_NOTICES.txt",
+      "sha256": "2df76370b9367cd994ced9b0e20f67d455903b8d0930f7a22d24ba30d848c20a"
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "artifactSha256": "5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053",
+  "componentId": "go-toolchain",
+  "manifestSha256": "8bd72363e5e85f92e7c5302978bdcf69f5d94e93746b606cbb03fdf583503c65",
+  "normalizerVersion": 1,
+  "notices": [
+    "go/LICENSE",
+    "go/PATENTS"
+  ],
+  "schemaVersion": 1,
+  "source": {
+    "archiveRoot": "go",
+    "entrypoints": [
+      "go/bin/go"
+    ],
+    "format": "tar_gzip",
+    "layout": "preserve",
+    "target": "linux-glibc-x86_64",
+    "url": "https://go.dev/dl/go1.26.5.linux-amd64.tar.gz",
+    "verification": {
+      "kind": "sha256",
+      "metadataUrl": "https://go.dev/dl/?mode=json&include=all",
+      "value": "5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053"
+    }
+  },
+  "target": "linux-glibc-x86_64",
+  "version": "1.26.5"
+}

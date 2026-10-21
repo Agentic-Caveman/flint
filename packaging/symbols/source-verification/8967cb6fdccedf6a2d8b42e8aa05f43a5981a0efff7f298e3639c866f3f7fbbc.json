@@ -1,0 +1,27 @@
+{
+  "artifactSha256": "398cacc17fff2108652e7b4050e3182008d17063246b3fea7dcf5fae2ce1560e",
+  "componentId": "typescript-language-server",
+  "manifestSha256": "8967cb6fdccedf6a2d8b42e8aa05f43a5981a0efff7f298e3639c866f3f7fbbc",
+  "normalizerVersion": 1,
+  "notices": [
+    "package/LICENSE"
+  ],
+  "schemaVersion": 1,
+  "source": {
+    "archiveRoot": "package",
+    "entrypoints": [
+      "package/lib/cli.mjs"
+    ],
+    "format": "tar_gzip",
+    "layout": "preserve",
+    "target": "windows-x86_64",
+    "url": "https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-5.3.0.tgz",
+    "verification": {
+      "kind": "sri_sha512",
+      "metadataUrl": "https://registry.npmjs.org/typescript-language-server/5.3.0",
+      "value": "sha512-5puofxZHgFdAYtfNpmwCAvgtaYgg8wrUnH30m7Ze3QuguId5RNRadKASpOpyDxTyUdAF51FjhTdjntLw/EuWcQ=="
+    }
+  },
+  "target": "windows-x86_64",
+  "version": "5.3.0"
+}

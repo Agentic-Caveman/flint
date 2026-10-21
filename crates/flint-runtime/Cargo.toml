@@ -8,7 +8,8 @@ publish.workspace = true
 [features]
 default = []
 symbols = ["dep:flint-symbols", "dep:notify", "dep:lzma-rust2"]
-release-tools = ["symbols"]
+release-tools = ["symbols", "dep:tempfile"]
+embedded-symbol-catalog = ["symbols"]
 
 [dependencies]
 async-trait.workspace = true
@@ -24,9 +25,11 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
 url.workspace = true
 zip.workspace = true
 flint-core = { path = "../flint-core" }
@@ -48,6 +51,10 @@ required-features = ["symbols"]
 [[test]]
 name = "symbol_materialize_contract"
 required-features = ["release-tools"]
+
+[[test]]
+name = "symbol_supply_contract"
+required-features = ["symbols"]
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

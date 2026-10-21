@@ -1,0 +1,28 @@
+{
+  "artifactSha256": "10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3",
+  "componentId": "typescript",
+  "manifestSha256": "6913075cd0caa9f77b4c8cf91f72acce34ac5720bb190fca6edfc10d88be90f4",
+  "normalizerVersion": 1,
+  "notices": [
+    "package/LICENSE.txt",
+    "package/ThirdPartyNoticeText.txt"
+  ],
+  "schemaVersion": 1,
+  "source": {
+    "archiveRoot": "package",
+    "entrypoints": [
+      "package/lib/tsserver.js"
+    ],
+    "format": "tar_gzip",
+    "layout": "preserve",
+    "target": "linux-glibc-aarch64",
+    "url": "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz",
+    "verification": {
+      "kind": "sri_sha512",
+      "metadataUrl": "https://registry.npmjs.org/typescript/5.9.3",
+      "value": "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="
+    }
+  },
+  "target": "linux-glibc-aarch64",
+  "version": "5.9.3"
+}

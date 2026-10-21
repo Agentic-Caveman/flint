@@ -1,0 +1,31 @@
+{
+  "artifactSha256": "88f28fa9af20594179f85d6df67078dfd6fa93e2f6da5e1e9b0ac4997988ca4f",
+  "componentId": "rust-toolchain",
+  "manifestSha256": "e6960a0a135636251e6ec68be1e5b6091192e396ec1ec4f7aa2314ba7bf6e4ca",
+  "normalizerVersion": 1,
+  "notices": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "COPYRIGHT",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
+  "schemaVersion": 1,
+  "source": {
+    "archiveRoot": "rust-1.97.1-x86_64-unknown-linux-gnu",
+    "entrypoints": [
+      "bin/cargo",
+      "bin/rustc"
+    ],
+    "format": "rust_distribution",
+    "layout": "rust_payloads",
+    "target": "linux-glibc-x86_64",
+    "url": "https://static.rust-lang.org/dist/2026-07-16/rust-1.97.1-x86_64-unknown-linux-gnu.tar.xz",
+    "verification": {
+      "kind": "sha256",
+      "metadataUrl": "https://static.rust-lang.org/dist/channel-rust-1.97.1.toml",
+      "value": "88f28fa9af20594179f85d6df67078dfd6fa93e2f6da5e1e9b0ac4997988ca4f"
+    }
+  },
+  "target": "linux-glibc-x86_64",
+  "version": "1.97.1"
+}

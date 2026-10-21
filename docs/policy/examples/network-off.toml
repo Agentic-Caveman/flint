@@ -1,0 +1,12 @@
+# Explicit operator selection: pass this file by its absolute path.
+# This narrows networking without disabling unrelated filesystem builtins.
+schema_version = 1
+
+[filesystem]
+mode = "os"
+
+[network]
+mode = "deny"
+
+[process]
+mode = "granted-only"

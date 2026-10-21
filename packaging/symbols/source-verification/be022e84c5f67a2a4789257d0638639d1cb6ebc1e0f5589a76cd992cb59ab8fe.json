@@ -1,0 +1,27 @@
+{
+  "artifactSha256": "bd5c488fc20fa237a944279bf32cae2f986cf10d5d5d9e8705819859daeb2f4a",
+  "componentId": "pyright",
+  "manifestSha256": "be022e84c5f67a2a4789257d0638639d1cb6ebc1e0f5589a76cd992cb59ab8fe",
+  "normalizerVersion": 1,
+  "notices": [
+    "package/LICENSE.txt"
+  ],
+  "schemaVersion": 1,
+  "source": {
+    "archiveRoot": "package",
+    "entrypoints": [
+      "package/langserver.index.js"
+    ],
+    "format": "tar_gzip",
+    "layout": "preserve",
+    "target": "linux-glibc-aarch64",
+    "url": "https://registry.npmjs.org/pyright/-/pyright-1.1.411.tgz",
+    "verification": {
+      "kind": "sri_sha512",
+      "metadataUrl": "https://registry.npmjs.org/pyright/1.1.411",
+      "value": "sha512-03S/vmS5lF1S/tVbKc2WNXCMq8JWCwta/qIYjj1jvqbQhoy+N3NgBzHTSmUlbYD6DJwqQ5XHf108QujoqeURvw=="
+    }
+  },
+  "target": "linux-glibc-aarch64",
+  "version": "1.1.411"
+}

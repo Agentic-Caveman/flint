@@ -1,0 +1,31 @@
+{
+  "artifactSha256": "a1cdfcfd1e351ba21823d6bd454a297fa95190abca2f432a372e3c47bef8b863",
+  "componentId": "rust-toolchain",
+  "manifestSha256": "91687b4916452a89d2ad65b3fe007b79f192a816ee77a7ad77f04964afeb56c1",
+  "normalizerVersion": 1,
+  "notices": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "COPYRIGHT",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
+  "schemaVersion": 1,
+  "source": {
+    "archiveRoot": "rust-1.97.1-x86_64-pc-windows-msvc",
+    "entrypoints": [
+      "bin/cargo.exe",
+      "bin/rustc.exe"
+    ],
+    "format": "rust_distribution",
+    "layout": "rust_payloads",
+    "target": "windows-x86_64",
+    "url": "https://static.rust-lang.org/dist/2026-07-16/rust-1.97.1-x86_64-pc-windows-msvc.tar.xz",
+    "verification": {
+      "kind": "sha256",
+      "metadataUrl": "https://static.rust-lang.org/dist/channel-rust-1.97.1.toml",
+      "value": "a1cdfcfd1e351ba21823d6bd454a297fa95190abca2f432a372e3c47bef8b863"
+    }
+  },
+  "target": "windows-x86_64",
+  "version": "1.97.1"
+}

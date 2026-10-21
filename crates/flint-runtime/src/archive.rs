@@ -116,7 +116,7 @@ fn extract_zip_entries(bytes: &[u8], entry_limit: u64, byte_limit: u64, reject_d
         let mut entry = archive.by_index(index).map_err(archive_error)?;
         let path = safe_path(entry.name())?;
         if reject_duplicates && !names.insert(path.to_string_lossy().to_ascii_lowercase()) {
-            return Err(unsafe_entry("duplicate normalized component member"));
+            return Err(unsafe_entry(&format!("duplicate normalized component member: {}", path.display())));
         }
         let kind = entry.unix_mode().map(|mode| mode & 0o170000).unwrap_or(0);
         if entry.is_dir() || kind == 0o040000 {
@@ -213,10 +213,14 @@ fn extract_tar_archive<R: Read>(archive: &mut tar::Archive<R>, entry_limit: u64,
         let mut entry = entry.map_err(archive_error)?; count = count.checked_add(1).ok_or_else(|| limit_error("archive entry count overflow"))?; if count > entry_limit { return Err(limit_error("archive entry limit exceeded")); }
         let kind = entry.header().entry_type();
         let path = safe_path(&entry.path().map_err(archive_error)?.to_string_lossy())?;
-        if reject_duplicates && !names.insert(path.to_string_lossy().to_ascii_lowercase()) {
-            return Err(unsafe_entry("duplicate normalized component member"));
+        let selected = selected_prefixes.is_empty() || selected_prefixes.iter().any(|prefix| path.starts_with(prefix));
+        if reject_duplicates && selected && !names.insert(path.to_string_lossy().to_ascii_lowercase()) {
+            return Err(unsafe_entry(&format!("duplicate normalized component member: {}", path.display())));
         }
-        if kind.is_dir() { insert_entry(&mut entries, path, PlannedEntry::Directory)?; continue; }
+        if kind.is_dir() {
+            if selected { insert_entry(&mut entries, path, PlannedEntry::Directory)?; }
+            continue;
+        }
         if kind.is_symlink() {
             if let Some(expected) = omitted_links.get(&path) {
                 let target = entry.link_name().map_err(archive_error)?;
@@ -228,7 +232,7 @@ fn extract_tar_archive<R: Read>(archive: &mut tar::Archive<R>, entry_limit: u64,
         }
         if !kind.is_file() { return Err(unsafe_entry("link or special TAR entry")); }
         total = total.checked_add(entry.size()).ok_or_else(|| limit_error("archive size overflow"))?; if total > byte_limit { return Err(limit_error("archive expansion limit exceeded")); }
-        if !selected_prefixes.is_empty() && !selected_prefixes.iter().any(|prefix| path.starts_with(prefix)) { continue; }
+        if !selected { continue; }
         let mut content = Vec::new(); entry.read_to_end(&mut content).map_err(archive_error)?;
         insert_entry(&mut entries, path, PlannedEntry::File(content))?;
     }
@@ -361,6 +365,18 @@ fn archive_error(error: impl std::fmt::Display) -> FlintError { FlintError::new(
 #[cfg(test)]
 mod c48_tests {
     use super::*;
+
+    #[test]
+    fn unselected_distribution_docs_do_not_create_installed_path_collisions() {
+        let bytes = tar_with(&[
+            ("bundle/rustc/bin/rustc", tar::EntryType::Regular, b"compiler"),
+            ("bundle/rust-docs/fn.Pointer.html", tar::EntryType::Regular, b"upper docs"),
+            ("bundle/rust-docs/fn.pointer.html", tar::EntryType::Regular, b"lower docs"),
+        ]);
+        let mut archive = tar::Archive::new(Cursor::new(&bytes));
+        let plan = extract_tar_archive(&mut archive, 10, 100, true, &BTreeMap::new(), &[PathBuf::from("bundle/rustc")]).unwrap();
+        assert_eq!(plan, vec![ArchiveEntry::File(PathBuf::from("bundle/rustc/bin/rustc"), b"compiler".to_vec())]);
+    }
 
     #[test]
     fn selected_component_payloads_still_validate_and_account_for_skipped_members() {

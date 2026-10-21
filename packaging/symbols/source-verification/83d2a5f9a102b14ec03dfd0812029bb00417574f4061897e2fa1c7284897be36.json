@@ -1,0 +1,29 @@
+{
+  "artifactSha256": "f667620d3af202f480faf9e407374509ebddef3b8611922e463aeaa7e6985fc8",
+  "componentId": "rust-analyzer",
+  "manifestSha256": "83d2a5f9a102b14ec03dfd0812029bb00417574f4061897e2fa1c7284897be36",
+  "normalizerVersion": 1,
+  "notices": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
+  "schemaVersion": 1,
+  "source": {
+    "archiveRoot": ".",
+    "entrypoints": [
+      "rust-analyzer.exe"
+    ],
+    "format": "zip",
+    "layout": "preserve",
+    "target": "windows-x86_64",
+    "url": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-08-10.1/rust-analyzer-x86_64-pc-windows-msvc.zip",
+    "verification": {
+      "kind": "sha256",
+      "metadataUrl": "https://api.github.com/repos/rust-lang/rust-analyzer/releases/tags/2026-08-10.1",
+      "value": "f667620d3af202f480faf9e407374509ebddef3b8611922e463aeaa7e6985fc8"
+    }
+  },
+  "target": "windows-x86_64",
+  "version": "2026-08-10.1"
+}

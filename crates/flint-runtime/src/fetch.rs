@@ -141,6 +141,13 @@ fn network_error(error: reqwest::Error) -> FlintError {
     } else {
         error.to_string()
     };
+    let mut message = message;
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        message.push_str(": " );
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
     FlintError::new(ErrorCode::ExecutionFailed, message).construct("fetch")
 }
 

@@ -1,0 +1,29 @@
+{
+  "artifactSha256": "a7eb3a97865dd189ad4fff526fbe73559bece876fdbd641e0f50f39271043542",
+  "componentId": "rust-analyzer",
+  "manifestSha256": "259d186a1fab2671308a8171f9df513fed2b6743a1d7cba0b9957056d3a2d4eb",
+  "normalizerVersion": 1,
+  "notices": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
+  "schemaVersion": 1,
+  "source": {
+    "archiveRoot": ".",
+    "entrypoints": [
+      "rust-analyzer"
+    ],
+    "format": "gzip",
+    "layout": "preserve",
+    "target": "linux-glibc-aarch64",
+    "url": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-08-10.1/rust-analyzer-aarch64-unknown-linux-gnu.gz",
+    "verification": {
+      "kind": "sha256",
+      "metadataUrl": "https://api.github.com/repos/rust-lang/rust-analyzer/releases/tags/2026-08-10.1",
+      "value": "a7eb3a97865dd189ad4fff526fbe73559bece876fdbd641e0f50f39271043542"
+    }
+  },
+  "target": "linux-glibc-aarch64",
+  "version": "2026-08-10.1"
+}

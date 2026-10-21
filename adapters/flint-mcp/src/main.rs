@@ -1,7 +1,7 @@
 //! `flint-mcp` stdio entrypoint: binds the operator-supplied project before
 //! reading any input, then serves the MCP surface.
 
-use flint_runtime::{LocalHost, LocalHostOptions};
+use flint_runtime::{ProductionHost, HostPolicyConfig, PolicyProfile, LocalHostOptions};
 use std::path::PathBuf;
 
 #[tokio::main]
@@ -26,11 +26,21 @@ async fn main() {
     // Bind the project before any protocol input; a failure here is fatal
     // and printed on stderr only.
     let canonical = project.canonicalize().unwrap_or_else(|_| project.clone());
-    let host = match LocalHost::open(LocalHostOptions {
+    let state_root = state_dir.unwrap_or_else(default_state_root);
+    // Dedicated agent-facing adapter: no operator fallback and no model-selectable
+    // policy flags. Embedders needing custom authority inject their own runtime.
+    let policy = match HostPolicyConfig::load(PolicyProfile::Locked, None, &canonical, &state_root) {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("flint-mcp: {}", error.message);
+            std::process::exit(77);
+        }
+    };
+    let host = match ProductionHost::open(LocalHostOptions {
         workspace_root: canonical.clone(),
-        state_root: state_dir.unwrap_or_else(default_state_root),
+        state_root,
         noninteractive: true,
-    })
+    }, policy)
     .await
     {
         Ok(host) => host,

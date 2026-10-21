@@ -12,7 +12,21 @@ pub async fn run(
     project: Option<PathBuf>,
     json_mode: bool,
 ) -> Result<i32, CommandFailure> {
+    let workspace = project.clone().unwrap_or_else(|| PathBuf::from("."));
+    let policy = crate::selected_policy(None, None, &workspace, &state_root, false)
+        .map_err(|error| command_failure(crate::runtime_exit_code(Some(&error)), error.message))?;
+    run_with_policy(state_root, project, json_mode, policy).await
+}
+
+pub async fn run_with_policy(
+    state_root: PathBuf, project: Option<PathBuf>, json_mode: bool,
+    policy: flint_runtime::HostPolicyConfig,
+) -> Result<i32, CommandFailure> {
+    let effective_policy = serde_json::to_value(&policy).map_err(|error| command_failure(70, error.to_string()))?;
     let mut checks: Vec<(String, bool, String)> = Vec::new();
+    checks.push(("effective-policy".into(), true, effective_policy.to_string()));
+    checks.push(("stronger-os-containment".into(), true,
+        "not active; opaque capabilities retain Level D assurance".into()));
 
     // Capability registry parses (absent registry is healthy: nothing granted).
     let capabilities_path = state_root.join("capabilities-v1.json");
@@ -72,7 +86,7 @@ pub async fn run(
 
     // Symbol plane availability for the requested project.
     let symbol_plane = if let Some(project) = &project {
-        match crate::open_symbols_context(project, state_root.clone(), true).await {
+        match crate::open_symbols_context_with_policy(project, state_root.clone(), false, None, policy).await {
             Ok(context) => {
                 let available = context.symbols.describe().available;
                 checks.push(("symbol-plane".into(), available, "describe".into()));
@@ -100,6 +114,8 @@ pub async fn run(
                     "detail": detail,
                 })).collect::<Vec<_>>(),
                 "components": component_rows,
+                "policy": effective_policy,
+                "strongerContainment": false,
             })
         );
     } else {

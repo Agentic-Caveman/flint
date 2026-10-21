@@ -164,6 +164,7 @@ async fn context_for(
     let broker = runtime.symbol_approval_control().unwrap();
     SymbolsContext {
         symbols: handle.symbols(),
+        network_policy: Arc::new(AllowAll),
         approvals: broker.clone(),
         broker,
         state_root: state.path().to_path_buf(),
@@ -213,6 +214,7 @@ async fn describe_detect_status_share_public_serialized_types() {
 fn clone_context(context: &SymbolsContext) -> SymbolsContext {
     SymbolsContext {
         symbols: context.symbols.clone(),
+        network_policy: Arc::clone(&context.network_policy),
         approvals: Arc::clone(&context.approvals),
         broker: Arc::clone(&context.broker),
         state_root: context.state_root.clone(),
@@ -351,9 +353,15 @@ async fn install_and_repair_report_the_missing_embedded_catalog_honestly() {
     for command in [
         SymbolsCommand::Install {
             language: "rust".into(),
+            catalog_dir: None,
+            source_cache: Vec::new(),
+            download: false,
         },
         SymbolsCommand::Repair {
             language: "rust".into(),
+            catalog_dir: None,
+            source_cache: Vec::new(),
+            download: false,
         },
     ] {
         let outcome = run_command(command, clone_context(&context)).await.unwrap();
@@ -380,6 +388,9 @@ async fn install_and_repair_report_the_missing_embedded_catalog_honestly() {
     let outcome = run_command(
         SymbolsCommand::Install {
             language: "zig".into(),
+            catalog_dir: None,
+            source_cache: Vec::new(),
+            download: false,
         },
         clone_context(&context),
     )
@@ -451,5 +462,48 @@ fn mcp_stdio_stdout_contains_only_complete_json_lines() {
     for line in lines {
         let value: serde_json::Value = serde_json::from_str(line).unwrap();
         assert_eq!(value["jsonrpc"], "2.0");
+    }
+}
+
+#[tokio::test]
+async fn install_and_repair_require_a_tracked_offline_bundle() {
+    let workspace = fixture_workspace();
+    let state = tempfile::tempdir().unwrap();
+    let context = context_for(&workspace, &state).await;
+    let empty_bundle = tempfile::tempdir().unwrap();
+
+    for command in [
+        SymbolsCommand::Install {
+            language: "go".into(),
+            catalog_dir: None,
+            source_cache: Vec::new(),
+            download: false,
+        },
+        SymbolsCommand::Repair {
+            language: "go".into(),
+            catalog_dir: None,
+            source_cache: Vec::new(),
+            download: false,
+        },
+        SymbolsCommand::Install {
+            language: "go".into(),
+            catalog_dir: Some(empty_bundle.path().to_path_buf()),
+            source_cache: Vec::new(),
+            download: false,
+        },
+        SymbolsCommand::Repair {
+            language: "go".into(),
+            catalog_dir: Some(empty_bundle.path().to_path_buf()),
+            source_cache: Vec::new(),
+            download: false,
+        },
+    ] {
+        let outcome = run_command(command, clone_context(&context)).await.unwrap();
+        assert_eq!(outcome.exit_code, 64);
+        assert_eq!(
+            payload_of(&outcome)["error"]["code"],
+            "symbol_component_missing",
+            "install/repair must keep refusing without a tracked bundle"
+        );
     }
 }

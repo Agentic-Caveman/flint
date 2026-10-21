@@ -441,7 +441,11 @@ impl ProjectSymbolState {
             }
         }
         if started.values().all(|entry| matches!(entry, SessionEntry::Failed(_))) {
-            return Err(SymbolError::new(SymbolErrorCode::ServerInitializationFailed, "no selected language session became usable"));
+            let failures = started.iter().filter_map(|(language, entry)| match entry {
+                SessionEntry::Failed(error) => Some(format!("{language:?}: {}", error.message)),
+                _ => None,
+            }).collect::<Vec<_>>().join("; ");
+            return Err(SymbolError::new(SymbolErrorCode::ServerInitializationFailed, format!("no selected language session became usable: {failures}")));
         }
         *self.sessions.lock().await = started;
         *self.selected.lock().await = selected;

@@ -73,15 +73,41 @@ instead of changing behavior with the installed shell, profile, aliases, or `PAT
 The foundation includes deterministic parsing and expansion, including `$()` command
 substitution; pipelines, redirections, globs, `&&` / `||`, and the documented builtin
 set; brokered filesystem mutations;
-loopback-governed HTTP fetch; validated ZIP, TAR, and gzip-TAR operations; explicit
+host-configured HTTP(S) fetch; validated ZIP, TAR, and gzip-TAR operations; explicit
 external capabilities; cross-platform process-tree cancellation; JSON results; and
 `flint check`, `flint run`, and `flint version`.
 
 The full `agent-shell-1` profile is not implemented: active backtick compatibility,
 control flow, named sessions, and the other later language features remain outside the
-current foundation. Installers, signed release artifacts, stable packaging, secrets,
-approval suspension, JSON-RPC/MCP adapters, and Symbol Intelligence are also not
-implemented.
+current language profile. Signed release artifacts, stable packaging, secrets and
+generalized approval suspension remain outstanding. The optional Symbol Intelligence
+and stdio/MCP implementation exists on this integration branch; production delivery,
+full semantic acceptance and platform certification have separate gates.
+
+## Production host selection
+
+One Flint runtime, different host configurations, the same effect enforcement.
+Direct `run`, operator symbol commands and doctor use `operator` by default,
+including JSON and non-TTY invocation. Filesystem and valid HTTP(S) effects use
+normal OS authority; control-plane records, safe archive validation, capability
+pins, bounded resources and process ownership remain enforced.
+
+```text
+flint --json policy show
+flint --policy-profile locked run "printf ready | grep ready" --cwd .
+flint --policy-file <ABSOLUTE_PATH_TO_NETWORK_OFF_TOML> run "printf ready; fetch https://example.org/" --cwd .
+```
+
+The final example intentionally permits the local builtin and denies networking.
+See [policy v1](docs/policy/host-policy-v1.md) and the checked-in
+[network-off example](docs/policy/examples/network-off.toml). Invalid selected files
+fail explicitly: no permissive fallback or implicit project authority. `supervised`
+returns typed `approval_required` until a trusted generalized responder exists.
+Stdio/MCP default to a documented restricted policy; trusted launchers select their
+bootstrap configuration before protocol input. Rust embedders retain their supplied
+policy services unchanged. An uncontained agent must not receive an escape route to
+a separate operator executable; Flint does not claim OS-wide opaque-process control.
+Interactive REPL and ambient PATH execution remain post-launch work.
 
 ## Can I install or try it?
 

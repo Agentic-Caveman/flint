@@ -131,6 +131,11 @@ pub struct WorkspaceMutationEvent {
 #[async_trait]
 pub trait PolicyEngine: Send + Sync {
     async fn evaluate(&self, request: AuthorizationRequest) -> Result<PolicyDecision, HostError>;
+
+    /// Host-supplied policy identity for inspection/evidence, never a grant.
+    /// Existing injected hosts keep their exact authority and need not disclose
+    /// policy internals; the default makes no operator-profile claim.
+    fn policy_metadata(&self) -> Option<serde_json::Value> { None }
 }
 #[async_trait]
 pub trait CapabilityResolver: Send + Sync {

@@ -460,3 +460,50 @@ pub mod component_lock;
 
 /// Raw OS local-time queries (`find -newermt`'s threshold resolution).
 pub mod clock;
+
+#[cfg(feature = "release-tools")]
+pub(crate) async fn run_pinned(spec: ProcessSpec, digest: &str, timeout: std::time::Duration, observed_limit: u64) -> Result<ProcessOutput, flint_core::FlintError> {
+    use flint_core::{ErrorCode, FlintError};
+    let deadline = tokio::time::Instant::now() + timeout;
+    crate::capability::verify_digest(&spec.executable, digest, "symbol-release-tool")?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(FlintError::new(ErrorCode::TimedOut, "release tool deadline expired before spawn").cleanup(true));
+    }
+    let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+    let execution = run(spec, &mut cancelled, observed_limit);
+    tokio::pin!(execution);
+    let output = tokio::select! {
+        result = &mut execution => result?,
+        _ = tokio::time::sleep_until(deadline) => {
+            let _ = cancel.send(());
+            execution.await?;
+            return Err(FlintError::new(ErrorCode::TimedOut, "release tool deadline expired").cleanup(true));
+        }
+    };
+    if output.output_limit_exceeded {
+        return Err(FlintError::new(ErrorCode::OutputLimitExceeded, "release tool output limit exceeded").cleanup(true));
+    }
+    if output.exit_code != 0 {
+        return Err(FlintError::new(ErrorCode::ExecutionFailed, format!("release tool exited {}: {}", output.exit_code,
+            String::from_utf8_lossy(&output.stderr))));
+    }
+    Ok(output)
+}
+
+#[cfg(all(test, feature = "release-tools"))]
+mod release_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn release_tool_drift_refuses_before_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("changed-executable");
+        crate::filesystem::write_host_atomic(&executable, b"changed").unwrap();
+        let error = run_pinned(ProcessSpec {
+            executable,
+            args: Vec::new(), cwd: host_execution_form(root.path()),
+            environment: BTreeMap::new(), stdin: ProcessStdin::Closed,
+        }, &flint_symbols::sha256_hex(b"reviewed"), std::time::Duration::from_secs(1), 1024).await.unwrap_err();
+        assert_eq!(error.code, flint_core::ErrorCode::CapabilityDrift);
+    }
+}

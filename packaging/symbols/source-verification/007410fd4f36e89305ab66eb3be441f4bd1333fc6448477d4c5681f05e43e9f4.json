@@ -1,0 +1,356 @@
+{
+  "artifactSha256": "7ab980103e94d37fa710c6108abb6841ca4b787dafc77f61e45fc6968d609508",
+  "buildRecipe": {
+    "environment": {
+      "CGO_ENABLED": "0",
+      "GOSUMDB": "sum.golang.org",
+      "GOTOOLCHAIN": "local"
+    },
+    "flags": [
+      "-trimpath",
+      "-buildvcs=false",
+      "-ldflags=-buildid= -X golang.org/x/tools/gopls/internal/version.VersionOverride=v0.23.0"
+    ],
+    "goModChecksum": "h1:Ijg67bAdTicg9IINxII7MV+dQpHEXM4646WpNWVYBP0=",
+    "goVersion": "1.26.5",
+    "module": "golang.org/x/tools/gopls",
+    "requireSecondCleanBuild": true,
+    "sourceDateEpoch": 1783464814,
+    "version": "v0.23.0"
+  },
+  "componentId": "gopls",
+  "goToolchainSha256": "d6a71e6dc9806cb3f1fcb817d562175c5a7b1505fc3f6638299648e0b9f0f74f",
+  "goVersion": "1.26.5",
+  "manifestSha256": "007410fd4f36e89305ab66eb3be441f4bd1333fc6448477d4c5681f05e43e9f4",
+  "moduleGraph": [
+    {
+      "goModSum": "h1:zFmK7XCadkQkj6TtorcaGlCW1hT1fIilQDwofLpJ20k=",
+      "main": false,
+      "path": "cloud.google.com/go/compute/metadata",
+      "sum": "h1:Tz+eQXMEqDIKRsmY3cHTL6FVaynIjX2QxYC4trgAKZc=",
+      "version": "v0.3.0"
+    },
+    {
+      "goModSum": "h1:ukJfTF/6rtPPRCnwkur4qwRxa8vTRFBF0uk2lLoLwho=",
+      "main": false,
+      "path": "github.com/BurntSushi/toml",
+      "sum": "h1:dRaEfpa2VI55EwlIW72hMRHdWouJeRF7TPYhI+AUQjk=",
+      "version": "v1.6.0"
+    },
+    {
+      "goModSum": "h1:yN2Sb0lFhZJUdVvtELVWefmrXpuZESvPmqwoZc+/fpc=",
+      "main": false,
+      "path": "github.com/fatih/camelcase",
+      "sum": "h1:hxNvNX/xYBp0ovncs8WyWZrOrpBNub/JfaMvbURyft8=",
+      "version": "v1.0.0"
+    },
+    {
+      "goModSum": "h1:YVLagR57bBxMai8IAEc7V4E/MWUYi0oUutLrZcTcnI8=",
+      "main": false,
+      "path": "github.com/fatih/gomodifytags",
+      "sum": "h1:dDSgAjoOMp8da3egfz0t2S+t8RGOpEmEXZubcGuc0Bg=",
+      "version": "v1.17.1-0.20250423142747-f3939df9aa3c"
+    },
+    {
+      "goModSum": "h1:mBJUNpUnHmRKrKlQQlmCrh5PuhftFbNv8Ys4/aAZl94=",
+      "main": false,
+      "path": "github.com/fatih/structtag",
+      "sum": "h1:/OdNE99OxoI/PqaW/SuSK9uxxT3f/tcSZgon/ssNSx4=",
+      "version": "v1.2.0"
+    },
+    {
+      "goModSum": "h1:8jBTzvmWwFyi3Pb8djgCCO5IBqzKJ/Jwo8TRcHyHii0=",
+      "main": false,
+      "path": "github.com/fsnotify/fsnotify",
+      "sum": "h1:2Ml+OJNzbYCTzsxtv8vKSFD9PbJjmhYF14k/jKC7S9k=",
+      "version": "v1.9.0"
+    },
+    {
+      "goModSum": "h1:p4lGIVX+8Wa6ZPNDvqcxq36XpUDLh42FLetFU7odllI=",
+      "main": false,
+      "path": "github.com/go-quicktest/qt",
+      "sum": "h1:HSQxCeh5YZH3EL3W39ixjtyaEhcWSXQHtHnMBzSs474=",
+      "version": "v1.102.0"
+    },
+    {
+      "goModSum": "h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=",
+      "main": false,
+      "path": "github.com/golang-jwt/jwt/v5",
+      "sum": "h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=",
+      "version": "v5.3.1"
+    },
+    {
+      "goModSum": "h1:apVn/GCasLZUVpAJ6oWAuyP7Ne7CEsQbTnc0plM3m+o=",
+      "main": false,
+      "path": "github.com/google/go-cmdtest",
+      "sum": "h1:rcv+Ippz6RAtvaGgKxc+8FQIpxHgsF+HBzPyYL2cyVU=",
+      "version": "v0.4.1-0.20220921163831-55ab3332a786"
+    },
+    {
+      "goModSum": "h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=",
+      "main": false,
+      "path": "github.com/google/go-cmp",
+      "sum": "h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=",
+      "version": "v0.7.0"
+    },
+    {
+      "goModSum": "h1:r5quNTdLOYEz95Ru18zA0ydNbBuYoo9tgaYcxEYhJVE=",
+      "main": false,
+      "path": "github.com/google/jsonschema-go",
+      "sum": "h1:/DBOLZTfDow7pe2GmaJNhltueGTtDKICi8V8p+DQPd0=",
+      "version": "v0.4.3"
+    },
+    {
+      "goModSum": "h1:KWCgfxg9yswjAJkECMjeO8J8rahYeXnNhOm40UhjYkI=",
+      "main": false,
+      "path": "github.com/google/renameio",
+      "sum": "h1:GOZbcHa3HfsPKPlmyPyN2KEohoMXOhdMbHrvbpl2QaA=",
+      "version": "v0.1.0"
+    },
+    {
+      "goModSum": "h1:L4KWwDsUJdECRAEpZoBn3O64bQaywRscowZjJAzjHnU=",
+      "main": false,
+      "path": "github.com/google/safehtml",
+      "sum": "h1:EwLKo8qawTKfsi0orxcQAZzu07cICaBeFMegAU9eaT8=",
+      "version": "v0.1.0"
+    },
+    {
+      "goModSum": "h1:n1Etw+Rrw1mDDD8dDRsEKTwMZsJ98EkktgNJC6wLUGo=",
+      "main": false,
+      "path": "github.com/jba/templatecheck",
+      "sum": "h1:yOEIFazBEwzdTPYHZF3Pm81NF1ksxx1+vJncSEwvjKc=",
+      "version": "v0.7.1"
+    },
+    {
+      "goModSum": "h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=",
+      "main": false,
+      "path": "github.com/kr/pretty",
+      "sum": "h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=",
+      "version": "v0.3.1"
+    },
+    {
+      "goModSum": "h1:eLer722TekiGuMkidMxC/pM04lWEeraHUUmBw8l2grE=",
+      "main": false,
+      "path": "github.com/kr/text",
+      "sum": "h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=",
+      "version": "v0.2.0"
+    },
+    {
+      "goModSum": "h1:kzm3kzFL1/+AziGOE0nUs3gvPoNxMCvkxokMkuFapXQ=",
+      "main": false,
+      "path": "github.com/modelcontextprotocol/go-sdk",
+      "sum": "h1:PPLS3kn7WtOEnR+Af4X5H96SG0qSab8R/ZQT/HkhPkY=",
+      "version": "v1.6.0"
+    },
+    {
+      "goModSum": "h1:MaRKkUm5W0goXpeCfT7UZI6fk/L7L7so1lCWt35ZSgc=",
+      "main": false,
+      "path": "github.com/rogpeppe/go-internal",
+      "sum": "h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=",
+      "version": "v1.14.1"
+    },
+    {
+      "goModSum": "h1:BqMnlJP91P8d+4ibuonYZw9mfnzI9HfxselHZr5aAcs=",
+      "main": false,
+      "path": "github.com/segmentio/asm",
+      "sum": "h1:DTNbBqs57ioxAD4PrArqftgypG4/qNpXoJx8TVXxPR0=",
+      "version": "v1.2.1"
+    },
+    {
+      "goModSum": "h1:HS1ZKa3kSN32ZHVZ7ZLPLXWvOVIiZtyJnO1gPH1sKt0=",
+      "main": false,
+      "path": "github.com/segmentio/encoding",
+      "sum": "h1:OW1VRern8Nw6ITAtwSZ7Idrl3MXCFwXHPgqESYfvNt0=",
+      "version": "v0.5.4"
+    },
+    {
+      "goModSum": "h1:ILOh0sOhIJR3+L/8afwt/kE++YT040gmv5BQTMR2HP4=",
+      "main": false,
+      "path": "github.com/yosida95/uritemplate/v3",
+      "sum": "h1:Ed3Oyj9yrmi9087+NczuL5BwkIc4wvTb5zIM+UJPGz4=",
+      "version": "v3.0.2"
+    },
+    {
+      "goModSum": "h1:6yULJ656Px+3vBD8DxQVa3kxgyrAnzto9xy5taEt/CY=",
+      "main": false,
+      "path": "github.com/yuin/goldmark",
+      "sum": "h1:fVcFKWvrslecOb/tg+Cc05dkeYx540o0FuFt3nUVDoE=",
+      "version": "v1.4.13"
+    },
+    {
+      "goModSum": "h1:DNLU434OwVakk9PzuwV8w62mAJpRJL3vsgcfp4Qnsio=",
+      "main": false,
+      "path": "golang.org/x/crypto",
+      "sum": "h1:QZ4Muo8THX6CizN2vPPd5fBGHyogrdK9fG4wLPFUsto=",
+      "version": "v0.53.0"
+    },
+    {
+      "goModSum": "h1:zk2irFbV9DP96SEBUUAy67IdHUaZuSnrz1n472HUCLE=",
+      "main": false,
+      "path": "golang.org/x/exp",
+      "sum": "h1:FRnLl4eNAQl8hwxVVC17teOw8kdjVDVAiFMtgUdTSRQ=",
+      "version": "v0.0.0-20231110203233-9a3e6036ecaa"
+    },
+    {
+      "goModSum": "h1:PqrXSW65cXDZH0k4IeUbhmg/bcAZDbzNz3byBpKCsXo=",
+      "main": false,
+      "path": "golang.org/x/exp/typeparams",
+      "sum": "h1:GTD/WuaexTazIG/SxLOz4rEKZPDVilmVVC2nz4xhwfE=",
+      "version": "v0.0.0-20260611194520-c48552f49976"
+    },
+    {
+      "goModSum": "h1:m8S8VeM9r4dzDwjrKO0a1sZP3YjeMamRRlD+fmR2Q/0=",
+      "main": false,
+      "path": "golang.org/x/mod",
+      "sum": "h1:vF1DjpVEshcIqoEaauuHebaLk1O1forxjxBaVn884JQ=",
+      "version": "v0.37.0"
+    },
+    {
+      "goModSum": "h1:D3Ku6r+V6JROoZK144D2XfMHFcMq/0zSfLelVTCFKec=",
+      "main": false,
+      "path": "golang.org/x/net",
+      "sum": "h1:Rw8j/hFzGvJUZwNBXnAtf5sVDVt+65SK2C7IxCxZt5o=",
+      "version": "v0.56.0"
+    },
+    {
+      "goModSum": "h1:YDBUJMTkDnJS+A4BP4eZBjCqtokkg1hODuPjwiGPO7Q=",
+      "main": false,
+      "path": "golang.org/x/oauth2",
+      "sum": "h1:peZ/1z27fi9hUOFCAZaHyrpWG5lwe0RJEEEeH0ThlIs=",
+      "version": "v0.36.0"
+    },
+    {
+      "goModSum": "h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=",
+      "main": false,
+      "path": "golang.org/x/sync",
+      "sum": "h1:HLII4xRRTtCRkxYp4HNFF0Js/Og6q2i++KXbg0gHCwM=",
+      "version": "v0.21.0"
+    },
+    {
+      "goModSum": "h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=",
+      "main": false,
+      "path": "golang.org/x/sys",
+      "sum": "h1:noSf2Fq6F8DBgS+LysIkx7rIExoNHJsxOAtPp4rthXw=",
+      "version": "v0.46.0"
+    },
+    {
+      "goModSum": "h1:3AWMyWHS+caVoiEXpiq6+tzKA40J4vQT3MYr80ZtQpc=",
+      "main": false,
+      "path": "golang.org/x/telemetry",
+      "sum": "h1:nwGZBCt+FnXUrGsj5vjzAsEmkcaFvd82BbOjECiFYZc=",
+      "version": "v0.0.0-20260625142307-59b4966ccb57"
+    },
+    {
+      "goModSum": "h1:7ze4MdzUzLXpSAoFP1H0bOI9aXDqveSvatT5vKcFh2Y=",
+      "main": false,
+      "path": "golang.org/x/term",
+      "sum": "h1:0rLvDRCtNj0gZkyIXhCyOb2OAzEhLVqc4B+hrsBhrmc=",
+      "version": "v0.44.0"
+    },
+    {
+      "goModSum": "h1:YXZt3QhHUKYT53r2lLKFIVi6Ao1jdzrTR/KQ09qyxF4=",
+      "main": false,
+      "path": "golang.org/x/text",
+      "sum": "h1:sXmwo9DwP3OK9EZ7PqAdaooSGozfl/3a6/xJcbzPRhE=",
+      "version": "v0.38.0"
+    },
+    {
+      "goModSum": "h1:dFHnyTvFWY212G+h7ZY4Vsp/K3U4/7W9TyVaAul8uCA=",
+      "main": false,
+      "path": "golang.org/x/tools",
+      "sum": "h1:5O28oLQxJ1jif5UNdi9OULXCd4g3rsy3xkECh96fnf8=",
+      "version": "v0.47.1-0.20260707181000-a299dadba899"
+    },
+    {
+      "goModSum": "h1:eihoPOH+FgIqa3FpoTwguz/bVUSGBlGQU67vpBeOrBY=",
+      "main": false,
+      "path": "golang.org/x/tools/go/expect",
+      "sum": "h1:jpBZDwmgPhXsKZC6WhL20P4b/wmnpsEAGHaNy0n/rJM=",
+      "version": "v0.1.1-deprecated"
+    },
+    {
+      "goModSum": "h1:RVAQXBGNv1ib0J382/DPCRS/BPnsGebyM1Gj5VSDpG8=",
+      "main": false,
+      "path": "golang.org/x/tools/go/packages/packagestest",
+      "sum": "h1:1h2MnaIAIXISqTFKdENegdpAgUXz6NrPEsbIeWaBRvM=",
+      "version": "v0.1.1-deprecated"
+    },
+    {
+      "goModSum": "",
+      "main": true,
+      "path": "golang.org/x/tools/gopls",
+      "sum": "",
+      "version": ""
+    },
+    {
+      "goModSum": "h1:FJ7XyKs83nAdxQ7PMsia2PoynwZMJ/QajXVMBBIgFe8=",
+      "main": false,
+      "path": "golang.org/x/vuln",
+      "sum": "h1:FpmTZiV4PyqY3lFfuCkz1JftEXb/+8M2NEkjJM5TF4g=",
+      "version": "v1.4.0"
+    },
+    {
+      "goModSum": "h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=",
+      "main": false,
+      "path": "golang.org/x/xerrors",
+      "sum": "h1:9zdDQZ7Thm29KFXgAX/+yaf3eVbP7djjWp/dXAppNCc=",
+      "version": "v0.0.0-20190717185122-a985d3407aa7"
+    },
+    {
+      "goModSum": "h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=",
+      "main": false,
+      "path": "gopkg.in/check.v1",
+      "sum": "h1:YR8cESwS4TdDjEe65xsg0ogRM/Nc3DYOhEAlW+xobZo=",
+      "version": "v1.0.0-20190902080502-41f04d3bba15"
+    },
+    {
+      "goModSum": "h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=",
+      "main": false,
+      "path": "gopkg.in/yaml.v3",
+      "sum": "h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=",
+      "version": "v3.0.1"
+    },
+    {
+      "goModSum": "h1:XA+OnlRA9EDh/ukGvXMNSZNKGwFQJ+5dER0ioUkOxks=",
+      "main": false,
+      "path": "honnef.co/go/tools",
+      "sum": "h1:wqMm2kjcEXMOr+6yau+pdKqJKe6l2N1aKPkpini+Kzk=",
+      "version": "v0.8.0-rc.1"
+    },
+    {
+      "goModSum": "h1:sU2ElXHzOEmvoPqfutYG7uunlueR4K2T1JFml40SzP4=",
+      "main": false,
+      "path": "mvdan.cc/gofumpt",
+      "sum": "h1:yGGpRS2pBN2OQIi7b21IXknJna7faPkFaVfHLrN6Euo=",
+      "version": "v0.10.0"
+    },
+    {
+      "goModSum": "h1:bCvEZ1XvdA6wDnxY7jPPjEmigDtvtvPXAD/Exa9IMSk=",
+      "main": false,
+      "path": "mvdan.cc/xurls/v2",
+      "sum": "h1:3NTZpeTxYVWNSokW3MKeyVkz/j7uYXYiMtXRUfmjbgI=",
+      "version": "v2.6.0"
+    }
+  ],
+  "noticeCandidateSha256": "a9e0a305715bbdcde608c3d7552be2298f7c33b793d96525cb300fed89dfb889",
+  "schemaVersion": 1,
+  "secondCleanBuildMatched": true,
+  "source": {
+    "archiveRoot": "golang.org/x/tools/gopls@v0.23.0",
+    "entrypoints": [
+      "gopls"
+    ],
+    "format": "go_module",
+    "layout": "build_go_module",
+    "target": "linux-glibc-x86_64",
+    "url": "https://proxy.golang.org/golang.org/x/tools/gopls/@v/v0.23.0.zip",
+    "verification": {
+      "kind": "go_module",
+      "metadataUrl": "https://sum.golang.org/lookup/golang.org/x/tools/gopls@v0.23.0",
+      "value": "h1:Dn6mf9WXu9iLnTftDDMb9wV0c6Se7PjzEMqP0LEe08Y="
+    }
+  },
+  "sourceModuleSha256": "b3bb593ef163f614e358cdb14a9feede3cad2bfc9087b8e4dca73b2fff858b74",
+  "target": "linux-glibc-x86_64",
+  "version": "v0.23.0"
+}

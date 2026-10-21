@@ -1,0 +1,27 @@
+{
+  "artifactSha256": "398cacc17fff2108652e7b4050e3182008d17063246b3fea7dcf5fae2ce1560e",
+  "componentId": "typescript-language-server",
+  "manifestSha256": "dd041833ee216a4671d7d681777a0ed6cbe303c01831a07917c236593c720a85",
+  "normalizerVersion": 1,
+  "notices": [
+    "package/LICENSE"
+  ],
+  "schemaVersion": 1,
+  "source": {
+    "archiveRoot": "package",
+    "entrypoints": [
+      "package/lib/cli.mjs"
+    ],
+    "format": "tar_gzip",
+    "layout": "preserve",
+    "target": "linux-glibc-aarch64",
+    "url": "https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-5.3.0.tgz",
+    "verification": {
+      "kind": "sri_sha512",
+      "metadataUrl": "https://registry.npmjs.org/typescript-language-server/5.3.0",
+      "value": "sha512-5puofxZHgFdAYtfNpmwCAvgtaYgg8wrUnH30m7Ze3QuguId5RNRadKASpOpyDxTyUdAF51FjhTdjntLw/EuWcQ=="
+    }
+  },
+  "target": "linux-glibc-aarch64",
+  "version": "5.3.0"
+}

@@ -10,7 +10,7 @@ pub mod symbols_cli;
 
 use clap::{Parser, Subcommand};
 use flint_core::{check, ErrorCode, FlintError};
-use flint_runtime::{ExecutionLimits, ExecutionRequest, LocalHost, LocalHostOptions};
+use flint_runtime::{ExecutionLimits, ExecutionRequest, LocalHostOptions, ProductionHost, HostPolicyConfig, PolicyProfile};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,12 @@ pub struct Cli {
     /// Emit machine-readable JSON for every command.
     #[arg(long)]
     pub json: bool,
+    /// Trusted launcher/operator selection, never read from command text.
+    #[arg(long, global = true, value_parser = ["operator", "locked", "supervised", "headless", "trusted-workspace"])]
+    pub policy_profile: Option<String>,
+    /// Explicit trusted TOML policy; invalid files fail closed.
+    #[arg(long, global = true)]
+    pub policy_file: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -55,6 +61,8 @@ pub enum Command {
     Symbols {
         /// Project root; defaults to the current directory.
         path: Option<PathBuf>,
+        #[arg(long = "state-dir")]
+        state_dir: Option<PathBuf>,
         #[command(subcommand)]
         command: symbols_cli::SymbolsCommand,
     },
@@ -65,7 +73,34 @@ pub enum Command {
         #[arg(long = "project")]
         project: Option<PathBuf>,
     },
+    /// Inspect the selected production policy without executing a command.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
     Version,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PolicyCommand {
+    Show,
+}
+
+/// Resolve trusted invocation options. Protocol services default to locked;
+/// direct CLI uses operator even for JSON or closed stdin.
+pub fn selected_policy(
+    profile: Option<&str>, policy_file: Option<&Path>, workspace: &Path,
+    state_root: &Path, governed: bool,
+) -> Result<HostPolicyConfig, Box<FlintError>> {
+    let profile = match profile.unwrap_or(if governed { "locked" } else { "operator" }) {
+        "operator" => PolicyProfile::Operator,
+        "locked" => PolicyProfile::Locked,
+        "headless" => PolicyProfile::Headless,
+        "trusted-workspace" => PolicyProfile::TrustedWorkspace,
+        "supervised" => PolicyProfile::Supervised,
+        other => return Err(Box::new(FlintError::new(ErrorCode::PolicyDenied, format!("unknown policy profile: {other}")))),
+    };
+    HostPolicyConfig::load(profile, policy_file, workspace, state_root).map_err(Box::new)
 }
 
 /// One shared failure shape for every command.
@@ -119,7 +154,9 @@ pub async fn open_symbols_context(
     state_root: PathBuf,
     json_mode: bool,
 ) -> Result<symbols_cli::SymbolsContext, CommandFailure> {
-    open_symbols_context_with_event_tee(workspace_root, state_root, json_mode, None).await
+    let policy = selected_policy(None, None, workspace_root, &state_root, false)
+        .map_err(|error| command_failure(runtime_exit_code(Some(&error)), error.message))?;
+    open_symbols_context_with_policy(workspace_root, state_root, json_mode, None, policy).await
 }
 
 /// Same as [`open_symbols_context`] with an extra runtime event receiver
@@ -130,12 +167,23 @@ pub async fn open_symbols_context_with_event_tee(
     json_mode: bool,
     event_tee: Option<Arc<dyn flint_runtime::EventSink>>,
 ) -> Result<symbols_cli::SymbolsContext, CommandFailure> {
-    let host = LocalHost::open_with_event_tee(
+    let policy = selected_policy(None, None, workspace_root, &state_root, true)
+        .map_err(|error| command_failure(runtime_exit_code(Some(&error)), error.message))?;
+    open_symbols_context_with_policy(workspace_root, state_root, json_mode, event_tee, policy).await
+}
+
+/// Same selected production host as run. Embedding hosts use runtime injection.
+pub async fn open_symbols_context_with_policy(
+    workspace_root: &Path, state_root: PathBuf, json_mode: bool,
+    event_tee: Option<Arc<dyn flint_runtime::EventSink>>, policy: HostPolicyConfig,
+) -> Result<symbols_cli::SymbolsContext, CommandFailure> {
+    let host = ProductionHost::open_with_event_tee(
         LocalHostOptions {
             workspace_root: workspace_root.to_path_buf(),
             state_root: state_root.clone(),
             noninteractive: true,
         },
+        policy,
         event_tee,
     )
     .await
@@ -143,17 +191,31 @@ pub async fn open_symbols_context_with_event_tee(
         emit_flint_error(json_mode, &error);
         command_failure(runtime_exit_code(Some(&error)), error.message)
     })?;
+    open_symbols_context_from_runtime(host.runtime(), workspace_root, state_root, json_mode).await
+}
+
+/// Reuse the trusted embedding host's configured runtime, including its exact
+/// PolicyEngine and approval broker. This is host-service wiring, not a grant:
+/// no operator defaults are consulted or substituted on this path.
+/// `state_root` must be the state root supplied to that runtime by its host.
+pub async fn open_symbols_context_from_runtime(
+    runtime: &flint_runtime::FlintRuntime,
+    workspace_root: &Path,
+    state_root: PathBuf,
+    json_mode: bool,
+) -> Result<symbols_cli::SymbolsContext, CommandFailure> {
     let canonical_root = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
-    let handle = host
-        .runtime()
+    let handle = runtime
         .open_project(&canonical_root)
         .await
         .map_err(|error| command_failure(runtime_exit_code(Some(&error)), error.message))?;
-    let broker = host.symbol_approval_control();
+    let broker = runtime.symbol_approval_control().ok_or_else(||
+        command_failure(64, "the host runtime has no symbol services"))?;
     Ok(symbols_cli::SymbolsContext {
         symbols: handle.symbols(),
+        network_policy: runtime.policy_engine(),
         approvals: broker.clone(),
         broker,
         state_root,
@@ -166,7 +228,21 @@ pub async fn open_symbols_context_with_event_tee(
 /// Execute parsed CLI input. Output goes to real stdout/stderr exactly once;
 /// JSON mode shares the same underlying serialized types as human mode.
 pub async fn run(cli: Cli) -> Result<i32, CommandFailure> {
+    let profile = cli.policy_profile.as_deref();
+    let policy_file = cli.policy_file.as_deref();
     match cli.command {
+        Command::Policy { command: PolicyCommand::Show } => {
+            let cwd = std::env::current_dir().map_err(|error| command_failure(64, error.to_string()))?;
+            let policy = selected_policy(profile, policy_file, &cwd, &default_state_root(), false)
+                .map_err(|error| {
+                    emit_flint_error(cli.json, &error);
+                    command_failure(runtime_exit_code(Some(&error)), error.message)
+                })?;
+            let policy = serde_json::to_value(&policy).map_err(|error| command_failure(70, error.to_string()))?;
+            if cli.json { println!("{}", json!({"ok": true, "policy": policy})); }
+            else { println!("{}", serde_json::to_string_pretty(&policy).unwrap()); }
+            Ok(0)
+        }
         Command::Version => {
             if cli.json {
                 println!(
@@ -201,11 +277,16 @@ pub async fn run(cli: Cli) -> Result<i32, CommandFailure> {
             state_dir,
         } => {
             let state_root = state_dir.unwrap_or_else(default_state_root);
-            let host = LocalHost::open_contained(LocalHostOptions {
+            let policy = selected_policy(profile, policy_file, &cwd, &state_root, false)
+                .map_err(|error| {
+                    emit_flint_error(cli.json, &error);
+                    command_failure(runtime_exit_code(Some(&error)), error.message)
+                })?;
+            let host = ProductionHost::open(LocalHostOptions {
                 workspace_root: cwd.clone(),
                 state_root: state_root.clone(),
                 noninteractive: true,
-            })
+            }, policy)
             .await
             .map_err(|error| {
                 emit_flint_error(cli.json, &error);
@@ -248,20 +329,70 @@ pub async fn run(cli: Cli) -> Result<i32, CommandFailure> {
                 .unwrap_or_else(|| runtime_exit_code(result.runtime_error.as_ref())))
         }
         Command::Serve { project, state_dir } => {
-            commands::serve::run(project, state_dir.unwrap_or_else(default_state_root)).await
+            let state = state_dir.unwrap_or_else(default_state_root);
+            let policy = selected_policy(profile, policy_file, &project, &state, true)
+                .map_err(|error| command_failure(runtime_exit_code(Some(&error)), error.message))?;
+            commands::serve::run_with_policy(project, state, policy).await
         }
         Command::Mcp { project, state_dir } => {
-            commands::mcp::run(project, state_dir.unwrap_or_else(default_state_root)).await
+            let state = state_dir.unwrap_or_else(default_state_root);
+            let policy = selected_policy(profile, policy_file, &project, &state, true)
+                .map_err(|error| command_failure(runtime_exit_code(Some(&error)), error.message))?;
+            commands::mcp::run_with_policy(project, state, policy).await
         }
-        Command::Symbols { path, command } => {
+        Command::Symbols { path, state_dir, command } => {
+            #[cfg(feature = "release-tools")]
+            let command = match command {
+                symbols_cli::SymbolsCommand::Catalog { command: symbols_cli::CatalogCommand::Materialize { selection, output, active_install_root } } => {
+                    if path.is_some() { return Err(command_failure(64, "catalog materialization takes no project path")); }
+                    // Release engineering has its own reviewed-source closure; it
+                    // is not a governed execution service. Never ignore a selected
+                    // restricted configuration on this non-default developer tool.
+                    if profile.unwrap_or("operator") != "operator" || policy_file.is_some() {
+                        let error = FlintError::new(ErrorCode::PolicyDenied,
+                            "release-tools materialization supports only explicit unmodified operator authority; selected restricted policy is unavailable for this developer tool");
+                        emit_flint_error(cli.json, &error);
+                        return Err(command_failure(77, error.message));
+                    }
+                    let report = flint_runtime::symbol_release::materialize_catalog(&selection, &output, &active_install_root).await
+                        .map_err(|error| {
+                            emit_flint_error(cli.json, &error);
+                            command_failure(1, error.message)
+                        })?;
+                    let complete = report.catalog_complete;
+                    if cli.json {
+                        println!("{}", json!({"ok": complete, "materialization": report}));
+                    } else {
+                        for row in &report.rows {
+                            println!("{} {} {}", row.component_id, row.target,
+                                row.manifest_sha256.as_deref().unwrap_or("FAILED"));
+                            if let Some(error) = &row.error { eprintln!("{} {}: {}", row.component_id, row.target, error.message); }
+                        }
+                        println!("catalog complete: {}; network delivery complete: {}", report.catalog_complete, report.network_delivery_complete);
+                    }
+                    return Ok(if complete { 0 } else { 1 });
+                }
+                command => command,
+            };
             let workspace_root = path.unwrap_or_else(|| PathBuf::from("."));
-            let context =
-                open_symbols_context(&workspace_root, default_state_root(), cli.json).await?;
+            let state = state_dir.unwrap_or_else(default_state_root);
+            let policy = selected_policy(profile, policy_file, &workspace_root, &state, false)
+                .map_err(|error| {
+                    emit_flint_error(cli.json, &error);
+                    command_failure(runtime_exit_code(Some(&error)), error.message)
+                })?;
+            let context = open_symbols_context_with_policy(&workspace_root, state, cli.json, None, policy).await?;
             symbols_cli::run(command, context).await
         }
         Command::Doctor { state_dir, project } => {
-            commands::doctor::run(state_dir.unwrap_or_else(default_state_root), project, cli.json)
-                .await
+            let state = state_dir.unwrap_or_else(default_state_root);
+            let workspace = project.clone().unwrap_or_else(|| PathBuf::from("."));
+            let policy = selected_policy(profile, policy_file, &workspace, &state, false)
+                .map_err(|error| {
+                    emit_flint_error(cli.json, &error);
+                    command_failure(runtime_exit_code(Some(&error)), error.message)
+                })?;
+            commands::doctor::run_with_policy(state, project, cli.json, policy).await
         }
     }
 }

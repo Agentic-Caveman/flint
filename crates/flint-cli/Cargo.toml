@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+release-tools = ["flint-runtime/release-tools"]
+
 [dependencies]
 clap.workspace = true
 directories.workspace = true
@@ -13,10 +17,14 @@ tokio.workspace = true
 flint-core = { path = "../flint-core" }
 flint-mcp = { path = "../../adapters/flint-mcp" }
 flint-protocol = { path = "../flint-protocol" }
-flint-runtime = { path = "../flint-runtime", features = ["symbols"] }
+flint-runtime = { path = "../flint-runtime", features = ["symbols", "embedded-symbol-catalog"] }
 flint-symbols = { path = "../flint-symbols" }
 
 [dev-dependencies]
 async-trait.workspace = true
 tempfile.workspace = true
 flint-testkit = { path = "../flint-testkit" }
+
+[[test]]
+name = "symbol_catalog_cli_contract"
+required-features = ["release-tools"]

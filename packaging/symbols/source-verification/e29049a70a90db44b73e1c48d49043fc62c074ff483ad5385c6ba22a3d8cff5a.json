@@ -1,0 +1,27 @@
+{
+  "artifactSha256": "57f71ab3652e797d84acddc79c81cc9ff1c6ddb2a1974cdb83f00fee9bff4c73",
+  "componentId": "node-runtime",
+  "manifestSha256": "e29049a70a90db44b73e1c48d49043fc62c074ff483ad5385c6ba22a3d8cff5a",
+  "normalizerVersion": 1,
+  "notices": [
+    "LICENSE"
+  ],
+  "schemaVersion": 1,
+  "source": {
+    "archiveRoot": "node-v24.19.0-win-x64",
+    "entrypoints": [
+      "node.exe"
+    ],
+    "format": "zip",
+    "layout": "strip_root",
+    "target": "windows-x86_64",
+    "url": "https://nodejs.org/dist/v24.19.0/node-v24.19.0-win-x64.zip",
+    "verification": {
+      "kind": "sha256",
+      "metadataUrl": "https://nodejs.org/dist/v24.19.0/SHASUMS256.txt",
+      "value": "57f71ab3652e797d84acddc79c81cc9ff1c6ddb2a1974cdb83f00fee9bff4c73"
+    }
+  },
+  "target": "windows-x86_64",
+  "version": "v24.19.0"
+}

@@ -19,11 +19,13 @@ pub struct LocalHost {
     runtime: FlintRuntime,
     #[cfg(feature = "symbols")]
     symbol_approval: Arc<crate::symbols::SymbolApprovalBroker>,
+    #[cfg(feature = "symbols")]
+    symbol_network_policy: Arc<dyn PolicyEngine>,
 }
 
 impl LocalHost {
     pub async fn open(options: LocalHostOptions) -> Result<Self, FlintError> {
-        Self::open_inner(options, false, None, None).await
+        Self::open_inner(options, false, None, None, None).await
     }
 
     /// Open the local host with an additional event receiver (a protocol
@@ -32,7 +34,7 @@ impl LocalHost {
         options: LocalHostOptions,
         event_tee: Option<Arc<dyn EventSink>>,
     ) -> Result<Self, FlintError> {
-        Self::open_inner(options, false, None, event_tee).await
+        Self::open_inner(options, false, None, event_tee, None).await
     }
 
     /// C56: open with an explicit PATH-entry list for the capability PATH
@@ -45,14 +47,24 @@ impl LocalHost {
         options: LocalHostOptions,
         path_entries: Option<Vec<std::path::PathBuf>>,
     ) -> Result<Self, FlintError> {
-        Self::open_inner(options, false, path_entries, None).await
+        Self::open_inner(options, false, path_entries, None, None).await
     }
 
     /// C36 ruling: containment is host policy. This variant builds the same
     /// host with a policy that contains file effects to the workspace root,
     /// for contracts that pin fail-closed denial at the HOST layer.
     pub async fn open_contained(options: LocalHostOptions) -> Result<Self, FlintError> {
-        Self::open_inner(options, true, None, None).await
+        Self::open_inner(options, true, None, None, None).await
+    }
+
+    /// Shared concrete services for the configured production host. Legacy
+    /// foundation constructors remain explicit compatibility/test consumers.
+    pub(crate) async fn open_with_policy(
+        options: LocalHostOptions,
+        policy: Arc<dyn PolicyEngine>,
+        event_tee: Option<Arc<dyn EventSink>>,
+    ) -> Result<Self, FlintError> {
+        Self::open_inner(options, false, None, event_tee, Some(policy)).await
     }
 
     async fn open_inner(
@@ -60,6 +72,7 @@ impl LocalHost {
         contained: bool,
         path_entries: Option<Vec<std::path::PathBuf>>,
         event_tee: Option<Arc<dyn EventSink>>,
+        configured_policy: Option<Arc<dyn PolicyEngine>>,
     ) -> Result<Self, FlintError> {
         let workspace = crate::filesystem::canonicalize_or_create(&options.workspace_root)
             .map_err(|e| FlintError::new(flint_core::ErrorCode::IoDenied, e.to_string()))?;
@@ -90,14 +103,14 @@ impl LocalHost {
             Some(tee) => Arc::new(TeeEventSink { sinks: vec![Arc::new(LocalEventSink), tee] }),
             None => Arc::new(LocalEventSink),
         };
-        let policy = Arc::new(LocalPolicy {
-            workspace: workspace.clone(),
-            contained,
-        });
+        let policy: Arc<dyn PolicyEngine> = match configured_policy {
+            Some(policy) => policy,
+            None => Arc::new(LocalPolicy { workspace: workspace.clone(), contained }),
+        };
         let resolver = Arc::new(LocalCapabilities { capabilities, path_entries });
         let mutations = Arc::new(LocalMutationSink);
         let builder = FlintRuntime::builder()
-            .policy_engine(policy)
+            .policy_engine(policy.clone())
             .capability_resolver(resolver)
             .evidence_sink(evidence)
             .event_sink(events)
@@ -107,7 +120,10 @@ impl LocalHost {
         let symbol_approval = Arc::new(crate::symbols::SymbolApprovalBroker::default());
         #[cfg(feature = "symbols")]
         let builder = builder
-            .symbol_session_provider(Arc::new(LocalSymbolSessions))
+            .symbol_session_provider(Arc::new(LocalSymbolSessions {
+                state_root: state.clone(),
+                catalog_override: None,
+            }))
             .symbol_trust_provider(Arc::new(LocalSymbolTrust { workspace }))
             .symbol_approval_broker(symbol_approval.clone())
             .symbol_artifact_provider(Arc::new(LocalSymbolArtifacts))
@@ -124,10 +140,16 @@ impl LocalHost {
             runtime,
             #[cfg(feature = "symbols")]
             symbol_approval,
+            #[cfg(feature = "symbols")]
+            symbol_network_policy: policy,
         })
     }
     pub fn runtime(&self) -> &FlintRuntime {
         &self.runtime
+    }
+    #[cfg(feature = "symbols")]
+    pub fn symbol_network_policy(&self) -> Arc<dyn PolicyEngine> {
+        self.symbol_network_policy.clone()
     }
     #[cfg(feature = "symbols")]
     pub fn symbol_approval_control(&self) -> Arc<crate::symbols::SymbolApprovalBroker> {
@@ -149,20 +171,26 @@ impl crate::symbols::SymbolTrustProvider for LocalSymbolTrust {
 }
 
 #[cfg(feature = "symbols")]
-struct LocalSymbolSessions;
+struct LocalSymbolSessions {
+    state_root: PathBuf,
+    catalog_override: Option<PathBuf>,
+}
 
 #[cfg(feature = "symbols")]
 #[async_trait]
 impl crate::symbols::SymbolSessionProvider for LocalSymbolSessions {
     async fn session_config(
         &self,
-        _project: &flint_core::CanonicalProjectIdentity,
-        _language: flint_symbols::LanguageKey,
+        project: &flint_core::CanonicalProjectIdentity,
+        language: flint_symbols::LanguageKey,
     ) -> Result<flint_symbols::LanguageSessionConfig, flint_symbols::SymbolError> {
-        Err(flint_symbols::SymbolError::new(
-            flint_symbols::SymbolErrorCode::ComponentMissing,
-            "the standalone production component catalog is not installed",
-        ))
+        crate::symbol_supply::resolve_session(
+            &self.state_root,
+            self.catalog_override.as_deref(),
+            project,
+            language,
+        )
+        .await
     }
 }
 

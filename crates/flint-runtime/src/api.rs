@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
@@ -330,6 +329,13 @@ impl ProjectHandle {
 impl FlintRuntime {
     pub fn builder() -> FlintRuntimeBuilder {
         FlintRuntimeBuilder::new()
+    }
+
+    /// The exact policy installed by the trusted embedding host. This accessor
+    /// neither changes a decision nor grants authority; operator delivery and
+    /// command execution must consult the same service instance.
+    pub fn policy_engine(&self) -> Arc<dyn PolicyEngine> {
+        Arc::clone(&self.services.policy)
     }
 
     /// The shared project-session registry. A lease acquired here shares the
@@ -753,7 +759,7 @@ async fn execute_request(
     initial_status: i32,
 ) -> Result<InternalExecutionOutcome, FlintError> {
     let ast = parse(&request.script)?;
-    let filesystem = crate::filesystem::FileSystem::new(&request.cwd)?;
+    let filesystem = crate::filesystem::FileSystem::for_execution(&request.cwd, &request.state_root)?;
     if budget.project.get().is_none() {
         let lease = services.projects.lease_for_execution(filesystem.root()).map_err(|error| {
             FlintError::new(ErrorCode::InternalError, format!("project session failed: {error}"))
@@ -788,6 +794,15 @@ async fn execute_request(
     // reference continues the script in that case).
     let mut pending_exit: Option<i32> = None;
     let mut evidence = Vec::new();
+    if parent_operation_id.is_none() {
+        if let Some(serde_json::Value::Object(metadata)) = services.policy.policy_metadata() {
+            let operation = OperationIdentity::new(operation_prefix.clone(), None);
+            record_evidence(&services, &events, &mut evidence, budget, &operation, EvidenceEvent {
+                execution_id: id.clone(), sequence: 0, kind: "effective_policy".into(),
+                fields: metadata.into_iter().collect(),
+            }).await?;
+        }
+    }
 
     'lists: for (list_position, list) in ast.lists.iter().enumerate() {
         for (index, pipeline) in std::iter::once(&list.first)
@@ -4531,36 +4546,7 @@ fn route_stream(bytes: Vec<u8>, sink: OutputSink, filesystem: &crate::filesystem
 }
 
 fn verify_capability_digest(grant: &crate::host::CapabilityGrant) -> Result<(), FlintError> {
-    crate::capability::require_absolute(&grant.executable)?;
-    let mut file = std::fs::File::open(&grant.executable).map_err(|error| {
-        FlintError::new(
-            ErrorCode::CapabilitySpawnFailed,
-            format!("{}: {error}", grant.executable.display()),
-        )
-        .construct("executable")
-    })?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(|error| {
-            FlintError::new(ErrorCode::CapabilitySpawnFailed, error.to_string())
-                .construct("executable")
-        })?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let observed = format!("{:x}", hasher.finalize());
-    if observed != grant.sha256 {
-        return Err(FlintError::new(
-            ErrorCode::CapabilityDrift,
-            format!("capability digest drift for {}", grant.command),
-        )
-        .construct("executable")
-        .with_steer(Steer::new("reverify_capability").detail("command", &grant.command)));
-    }
-    Ok(())
+    crate::capability::verify_digest(&grant.executable, &grant.sha256, &grant.command)
 }
 
 fn execution_id(request: &ExecutionRequest) -> String {

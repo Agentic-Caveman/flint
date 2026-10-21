@@ -1,0 +1,27 @@
+{
+  "artifactSha256": "01443c1e1a29e531ccad5a46fefa6df490d2189c49f7955904aecdbb0fe86fdc",
+  "componentId": "node-runtime",
+  "manifestSha256": "aa664464db0a83f0e376fefeba004d895d16c4989347351b1d16d72eaba74110",
+  "normalizerVersion": 1,
+  "notices": [
+    "LICENSE"
+  ],
+  "schemaVersion": 1,
+  "source": {
+    "archiveRoot": "node-v24.19.0-linux-arm64",
+    "entrypoints": [
+      "bin/node"
+    ],
+    "format": "tar_xz",
+    "layout": "strip_root",
+    "target": "linux-glibc-aarch64",
+    "url": "https://nodejs.org/dist/v24.19.0/node-v24.19.0-linux-arm64.tar.xz",
+    "verification": {
+      "kind": "sha256",
+      "metadataUrl": "https://nodejs.org/dist/v24.19.0/SHASUMS256.txt",
+      "value": "01443c1e1a29e531ccad5a46fefa6df490d2189c49f7955904aecdbb0fe86fdc"
+    }
+  },
+  "target": "linux-glibc-aarch64",
+  "version": "v24.19.0"
+}

@@ -521,6 +521,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "toml",
  "url",
  "windows-sys 0.61.2",
  "zip",

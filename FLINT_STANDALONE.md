@@ -23,6 +23,13 @@ the F1–F8 completion gate has been exercised. Part III is retained as the hist
 implementation checklist; checked items record completed work, while the larger
 `agent-shell-1` and product surfaces remain governed by the boundaries stated in Part I.
 
+**Production-host decision (2026-10-20):** Part I now defines an operator-oriented
+standalone default and explicitly configured governed-host profiles. The loopback-only,
+workspace-contained `LocalHost` in Section 42.4 is the *historical foundation contract*,
+not the production default. The superseding migration and its pre-launch gates are in
+`PRODUCTION_HOST_MIGRATION_PLAN.md`. This decision changes the intended product contract;
+it does not claim that the production-host migration has already been implemented.
+
 This repository begins from one public contract. A developer must be able to understand,
 implement, test, and embed Flint without access to any other product, repository, drive,
 private note, or historical source tree.
@@ -80,7 +87,10 @@ Flint is all of the following:
    Flint owns the lexer, parser, AST, expansion rules, builtins, execution planner, process supervisor, I/O broker, errors, and evidence model.
 
 3. **A policy enforcement point.**
-   Models propose effects. Flint describes those effects. The host or default local policy authorizes them.
+   Models propose effects. Flint describes and enforces those effects under the policy
+   supplied by the embedding harness or standalone host. An operator-owned standalone
+   invocation uses its documented operator policy; it is not automatically treated as
+   an untrusted agent execution.
 
 4. **A capability broker.**
    External executables are explicit, pinned, classified, and governed. Flint never silently falls through to the ambient `PATH`.
@@ -172,6 +182,29 @@ Safe internal retries, such as reopening a read-only metadata handle, must be ex
 
 Parsing, builtins, local filesystem work, validation, capability inspection, evidence verification, and documented core workflows function without internet access.
 
+### 3.11 Security is configurable host authority, not a universal restriction
+
+Flint exposes granular effect enforcement to AI harnesses. A host can allow Flint
+command execution while independently denying network egress, limiting reads or
+writes, or requiring approval for a particular effect. The same parser, builtin
+implementations, I/O brokers, and evidence machinery serve operator and governed
+hosts; neither profile may bypass an effect check inside Flint-controlled operations.
+
+Direct standalone operator use has a different default authority source: the human
+invokes Flint under their operating-system account. In its **operator** profile,
+Flint adds no mandatory workspace confinement, no loopback-only network restriction,
+and no prompt merely to reapprove that invocation. Flint's language, capability
+resolution, resource, integrity, and control-plane invariants still apply; this is
+not an ambient-shell or arbitrary-executable bypass.
+
+A terminal, TTY, user-controlled flag, or `flint run` subprocess does **not** prove
+human authorship. Agent integrations must select their policy through a trusted
+host-controlled entry point; an agent must not be able to switch its restricted
+session into operator mode through a script, project file, or model-callable option.
+The host is responsible for preventing an uncontained agent from independently
+launching an unrestricted operator CLI as an escape path. See Sections 17.6-17.8,
+23.1, and 42.4.
+
 ---
 
 ## 4. Primary Users and Required Journeys
@@ -185,6 +218,12 @@ flint run 'find src -name "*.rs" | xargs grep -n TODO'
 ```
 
 The command behaves consistently on a supported Windows, Linux, or macOS machine.
+
+Ordinary direct CLI invocation uses the operator profile: network and filesystem
+effects are permitted to the extent allowed by the operating system and Flint's
+intrinsic safety/verification contracts, without redundant permission prompts.
+An operator may deliberately select a locked, supervised, headless, or bounded
+workspace/network policy to test the same runtime under harness-style limits.
 
 The developer can inspect:
 
@@ -682,6 +721,19 @@ flint script --check path/to/script.flint
 ```
 
 `flint run` is noninteractive by default. Stdin is closed unless explicitly supplied.
+"Noninteractive" here describes the input channel, **not** the default authorization
+profile. Direct standalone `flint run`, including `--json` and scripted invocation,
+uses the operator profile unless trusted operator configuration selects otherwise.
+Protocol/agent-facing services follow the separate governed-host rule in Section 17.8.
+
+Production-host policy selection is explicit and inspectable. The target CLI includes
+`--policy-profile <operator|locked|supervised|headless|trusted-workspace>` and an
+optional trusted `--policy-file <ABSOLUTE_PATH>` for effect rules. The exact effective
+profile, authority source, filesystem scope, network rules, and approval behavior
+must be observable through `flint policy show` (human and JSON modes). A malformed
+or unreadable explicitly selected policy fails visibly; it never falls back to the
+permissive operator profile. This syntax is a target contract, not a claim that
+the current foundation CLI already implements these flags.
 
 ### 9.2 Validation and explanation
 
@@ -1282,9 +1334,23 @@ The runtime supports:
 
 A cwd is not automatically a write grant.
 
+These are **available restrictions**, not universal restrictions on a human
+operator. The operator profile authorizes normal filesystem operations under the
+user's OS access rights without a mandatory workspace-root allowlist. In a
+governed profile, cwd never grants extra read/write authority and all declared
+paths must satisfy the host's configured roots and per-effect rules. Archive
+sources and destinations follow the same selected policy; archive safety checks
+are never disabled by the operator profile.
+
 ### 14.5 Control-plane isolation
 
-The default local host stores policy, capability grants, evidence, and signing material outside execution-authorized roots.
+Governed hosts store policy, capability grants, evidence, and signing material
+outside execution-authorized roots. The operator host likewise separates its
+control-plane state from ordinary project data; OS-level ownership does not
+make a Flint command an authority to approve itself or silently alter the
+active execution's policy. Deliberate operator administration uses the trusted
+configuration/grant interface or independent OS administration, not a script's
+self-grant request.
 
 Flint commands cannot modify those locations through builtins.
 
@@ -1613,6 +1679,10 @@ Hosts may extend protected boundaries. A host must not expose a model-callable f
 
 The standalone host ships documented profiles:
 
+- **operator:** normal direct human CLI use; Flint-controlled filesystem and
+  network effects are allowed subject to OS authority and invariant validation,
+  with no redundant per-command approval prompt; executable capabilities remain
+  explicitly resolved and verified;
 - **locked:** builtins, bounded reads, no undeclared external capabilities;
 - **supervised:** prompts or emits approval requests for governed effects;
 - **headless:** executes only predeclared policy and fails closed otherwise;
@@ -1620,7 +1690,20 @@ The standalone host ships documented profiles:
 
 Profiles are transparent configuration, not hidden modes.
 
-The standalone CLI defaults to **supervised**. In an interactive terminal, governed effects prompt the operator; without a TTY, supervised behaves as headless and fails closed with typed results. `locked`, `headless`, and `trusted workspace` are explicit selections.
+Direct, operator-invoked standalone CLI commands default to **operator**, even when
+stdin is closed or JSON output is requested. A TTY does not itself grant authority.
+In an explicitly selected **supervised** profile, authorized effects proceed,
+governed effects request approval through the operator-owned control channel,
+and a noninteractive client without a trusted approval responder receives a typed
+`approval_required` result. `locked`, `headless`, and `trusted-workspace` are
+explicit selections. All restrictions are effect-scoped: denying network access
+does not inherently deny unrelated Flint builtins or shell pipelines.
+
+The operator profile is a *policy decision*, not removal of policy evaluation.
+The existing parser, operation-time filesystem checks, redirect-by-redirect
+network authorization, capability pins, resource limits, evidence and protected
+control-plane rules remain in force. Flint does not claim to restrict internal
+I/O of opaque external executables without OS containment (Sections 19.5 and 20).
 
 ### 17.7 Policy explanation
 
@@ -1632,6 +1715,42 @@ For any command, `flint policy test` reports:
 - missing capability;
 - assurance level;
 - requested grant scope.
+
+### 17.8 Production standalone host and trusted harness boundary
+
+The production host composes Flint's existing narrow host interfaces. Its
+filesystem, network and process policies are independent configurable dimensions,
+not one blanket allow/deny switch for all shell execution. A caller may allow
+file reads and searches, permit writes only in specified roots, and deny external
+network requests in the same execution. The runtime enforces each effect when its
+actual operand is known, including expanded paths, redirections and HTTP redirects.
+
+The **operator entry point** selects the documented operator default or a policy
+explicitly chosen by the operator. It does not ask the human to approve the
+command they just submitted. Separate capability acquisition, privileged actions,
+and legitimate high-risk operations may still have their own deliberate operator
+workflows; this rule removes redundant *execution* approval, not verification.
+
+The **harness entry point** receives policy from a trusted embedding application
+through the existing Rust host services or a trusted process-protocol/session
+control channel. It must not silently inherit operator authority. In the absence
+of a trusted policy, a harness-facing session fails closed or uses an explicitly
+documented restricted policy; it never falls back to operator mode. Neither a
+model-authored script nor repository-controlled `flint.toml`/`flint.lock` can
+elevate the active policy, and approval originates outside the model-callable
+execution channel. Host-specific policies and permission stores do not become
+Flint core dependencies.
+
+The **demonstration/testing entry point** uses explicit restricted, supervised,
+and operator profiles in the standalone distribution, with no separate execution
+engine. Both an authorized public HTTPS request and the same request denied under
+network-disabled policy are required acceptance examples. An operator's ability
+to start an unrestricted standalone process is not evidence that a separately
+restricted harness execution is contained; agents must not receive an escape
+route to that process outside their host's protection boundary.
+
+This production-host contract supersedes the foundation-only authority defaults
+in Section 42.4, while preserving that section's historical F1-F8 test record.
 
 ---
 
@@ -1729,6 +1848,14 @@ Authorization uses normalized:
 - body size.
 
 Redirects are re-evaluated. DNS rebinding and loopback/private-network transitions are defended at connection time.
+
+Network authority is selected by the host profile. Operator mode permits valid
+public HTTP/HTTPS destinations under the user's OS authority; restricted modes
+may permit loopback only, deny all egress, or allow designated destinations.
+Policy validation, redirect reauthorization, TLS verification, URL/credential
+rules, and bounded resource use apply in every profile. A `fetch` operation and
+an operator-invoked, verified component download use the selected network policy;
+neither may silently create a broader grant than the host supplied.
 
 ### 19.3 Credentials
 
@@ -1974,6 +2101,16 @@ From lowest to highest precedence:
 6. host-enforced policy.
 
 Higher layers may narrow authority freely. They may broaden authority only when the controlling host permits it.
+
+These layers do not mean that every entry point shares the same compiled default.
+For **direct standalone operator CLI**, the compiled default is `operator`; trusted
+system/user configuration and explicit operator invocation may select a narrower
+profile. An explicitly configured denial or invalid policy may not be replaced
+with operator defaults. For **embedded or agent-facing entry points**, trusted
+host configuration is authoritative and operator defaults are never inherited.
+Project-supplied files and submitted command text cannot elevate authority;
+trusting a project does not turn it into the authorizing host. The resolved
+profile and provenance must appear in policy inspection and execution evidence.
 
 ### 23.2 Project trust
 
@@ -3130,6 +3267,13 @@ Flint reaches standalone first-class status when:
 14. The language, protocol, evidence, and configuration contracts are versioned and documented.
 15. Product hosts consume the standalone Flint implementation without carrying private forks.
 16. A developer with no project-specific context can read the quickstart, integrate Flint into a minimal harness, and execute a governed command without outside assistance.
+17. Direct standalone CLI operation uses the configurable production host and
+    operator policy by default; ordinary authorized filesystem and public-network
+    effects work without a redundant prompt, while selected restricted and
+    supervised policies are enforced at the same effect boundaries.
+18. Embedded/harness-facing sessions do not inherit operator defaults, and
+    denying network while allowing unrelated Flint shell operations is covered
+    by executable acceptance tests.
 
 At that point Flint is not a component trapped inside another product.
 
@@ -3139,6 +3283,26 @@ It is Flint.
 
 *Flint Standalone Agent Execution Runtime Specification v1*
 *Canonical north-star and end-state contract*
+
+---
+
+## 36.1 Coordinated-launch scope and deferred human shell
+
+The pre-launch production-host migration replaces the foundation-only standalone
+policy and makes all applicable CLI, component installation/repair, and harness
+entry points select and enforce the appropriate policy. It does **not** require
+an interactive Flint REPL/prompt or ambient `PATH` execution. Sections 3.2,
+12.3, 15.8, 16 and the capability-airlock model remain binding for this launch.
+
+A future **human interactive shell** may add a persistent prompt, history, terminal
+and signal handling, and explicit operator-mode discovery/execution of installed
+tools using `PATH`. This is a separate post-launch product contract and may not
+be smuggled into the production-host migration as a fallback or silent executable
+resolution path. It must maintain a non-escalating boundary for harness-controlled
+sessions and honestly distinguish opaque external-program assurance.
+
+The implementation sequence and acceptance matrix for the pre-launch change are
+defined in `PRODUCTION_HOST_MIGRATION_PLAN.md`.
 
 ---
 
@@ -3724,6 +3888,12 @@ and rejects drift. It passes the verified absolute path to the process superviso
 
 ### 42.4 Concrete local host
 
+**Historical foundation contract only.** The API and policy below describe the
+completed `foundation-1` milestone; their loopback-only default and workspace
+containment are **not** the production standalone authority contract. The
+production requirements in Sections 3.11, 17.6-17.8 and 23.1 supersede these
+defaults. Migration guidance is in `PRODUCTION_HOST_MIGRATION_PLAN.md`.
+
 `LocalHost::open` is production code, not a test fixture:
 
 ```rust
@@ -4138,3 +4308,7 @@ acceptance before any stable release or all-Tier-1 completion claim.
 
 Later plans may split this document by section ID. Until a commit explicitly transfers
 authority, this file remains the single canonical public source of truth.
+
+## Production-host policy file contract v1
+
+The P1 executable policy schema and narrowing rules are frozen in `docs/policy/host-policy-v1.md`. CLI and runtime implement this contract together; unsupported profiles fail explicitly.
