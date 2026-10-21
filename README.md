@@ -80,9 +80,13 @@ external capabilities; cross-platform process-tree cancellation; JSON results; a
 The full `agent-shell-1` profile is not implemented: active backtick compatibility,
 control flow, named sessions, and the other later language features remain outside the
 current language profile. Signed release artifacts, stable packaging, secrets and
-generalized approval suspension remain outstanding. The optional Symbol Intelligence
-and stdio/MCP implementation exists on this integration branch; production delivery,
-full semantic acceptance and platform certification have separate gates.
+generalized approval suspension remain outstanding.
+
+The optional Symbol Intelligence and stdio/MCP implementation exists on this integration
+branch. Component delivery is published and byte-verified, and the Windows x86_64
+real-server semantic, lifecycle, soak and warm-project latency gates pass. Linux
+x86_64/aarch64 runtime certification and macOS verification remain outstanding, so
+Symbol Intelligence is not yet a supported release feature on any platform.
 
 ## Production host selection
 
