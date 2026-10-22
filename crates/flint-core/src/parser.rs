@@ -237,7 +237,7 @@ struct Parser<'a> {
     next_id: NodeId,
 }
 
-impl<'a> Parser<'a> {
+impl Parser<'_> {
     fn id(&mut self) -> NodeId {
         let id = self.next_id;
         self.next_id += 1;

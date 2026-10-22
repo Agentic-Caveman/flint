@@ -4051,9 +4051,8 @@ fn run_archive_builtin(
             if *list {
                 result.stdout = crate::archive::list_zip(&bytes, limits.archive_entries)?
                     .iter()
-                    .map(|entry| format!("{entry}\n"))
-                    .collect::<String>()
-                    .into_bytes();
+                    .flat_map(|entry| entry.as_bytes().iter().copied().chain(std::iter::once(b'\n')))
+                    .collect();
                 return Ok(result);
             }
             let entries = crate::archive::extract_zip(&bytes, limits.archive_entries, limits.archive_expanded_bytes)?;
@@ -4068,9 +4067,8 @@ fn run_archive_builtin(
             )?;
             result.stdout = names
                 .iter()
-                .map(|entry| format!("{entry}\n"))
-                .collect::<String>()
-                .into_bytes();
+                .flat_map(|entry| entry.as_bytes().iter().copied().chain(std::iter::once(b'\n')))
+                .collect();
         }
         ArchivePlan::TarCreate { archive, gzip, .. } => {
             let authorized_sources = authorized_sources.ok_or_else(|| {
@@ -4567,13 +4565,8 @@ fn execution_id(request: &ExecutionRequest) -> String {
     hasher.update(cwd.to_string_lossy().as_bytes());
     hasher.update(request.script.as_bytes());
     let digest = hasher.finalize();
-    format!(
-        "flint-{}",
-        digest[..16]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    )
+    let identity = u128::from_be_bytes(digest[..16].try_into().expect("SHA-256 contains 16 leading bytes"));
+    format!("flint-{identity:032x}")
 }
 
 #[async_trait]

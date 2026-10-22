@@ -4,7 +4,9 @@ use flint_runtime::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 fn install_capability(state: &Path, executable: &Path, digest: &str) {

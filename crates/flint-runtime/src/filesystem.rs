@@ -306,7 +306,7 @@ impl FileSystem {
         let source = self.resolve_entry(cwd, source, EffectKind::Read)?;
         let destination = self.resolve_for_create(cwd, destination, EffectKind::Write)?;
         let mut changed = Vec::new();
-        self.copy_resolved(&source, &destination, recursive, &mut changed)?;
+        Self::copy_resolved(&source, &destination, recursive, &mut changed)?;
         Ok(changed)
     }
 
@@ -318,7 +318,7 @@ impl FileSystem {
             Err(_) => {
                 let recursive = fs::metadata(&source).map_err(io_error)?.is_dir();
                 let mut changed = Vec::new();
-                self.copy_resolved(&source, &destination, recursive, &mut changed)?;
+                Self::copy_resolved(&source, &destination, recursive, &mut changed)?;
                 if recursive { fs::remove_dir_all(&source) } else { fs::remove_file(&source) }.map_err(io_error)?;
                 changed.push(source);
                 Ok(changed)
@@ -865,7 +865,7 @@ impl FileSystem {
         Ok(recovered)
     }
 
-    fn copy_resolved(&self, source: &Path, destination: &Path, recursive: bool, changed: &mut Vec<PathBuf>) -> Result<(), FlintError> {
+    fn copy_resolved(source: &Path, destination: &Path, recursive: bool, changed: &mut Vec<PathBuf>) -> Result<(), FlintError> {
         let metadata = fs::symlink_metadata(source).map_err(io_error)?;
         if metadata.file_type().is_symlink() { return Err(denied(source)); }
         if metadata.is_dir() {
@@ -874,7 +874,7 @@ impl FileSystem {
             changed.push(destination.to_path_buf());
             let mut entries = fs::read_dir(source).map_err(io_error)?.map(|entry| entry.map(|entry| entry.path()).map_err(io_error)).collect::<Result<Vec<_>, _>>()?;
             entries.sort();
-            for entry in entries { self.copy_resolved(&entry, &destination.join(entry.file_name().unwrap()), true, changed)?; }
+            for entry in entries { Self::copy_resolved(&entry, &destination.join(entry.file_name().unwrap()), true, changed)?; }
         } else {
             if let Some(parent) = destination.parent() { fs::create_dir_all(parent).map_err(io_error)?; }
             fs::copy(source, destination).map_err(io_error)?;

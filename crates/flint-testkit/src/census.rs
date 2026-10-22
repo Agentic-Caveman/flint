@@ -189,7 +189,7 @@ fn completion_records(text: &str) -> BTreeMap<String, String> {
     records
 }
 
-fn rs_files_named(section: &str, root: &Path) -> Vec<String> {
+fn rs_files_named(section: &str, root: &Path, sources: &[PathBuf]) -> Vec<String> {
     let mut resolved = Vec::new();
     for candidate in section.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '/' || c == '\\')) {
         let candidate = candidate.trim();
@@ -197,21 +197,8 @@ fn rs_files_named(section: &str, root: &Path) -> Vec<String> {
             continue;
         }
         let base = candidate.rsplit(['/', '\\']).next().unwrap_or(candidate);
-        let mut matches: Vec<PathBuf> = Vec::new();
-        let crates = root.join("crates");
-        let mut stack = vec![crates.clone()];
-        while let Some(dir) = stack.pop() {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        stack.push(path);
-                    } else if path.file_name().map(|n| n == base).unwrap_or(false) {
-                        matches.push(path);
-                    }
-                }
-            }
-        }
+        let matches: Vec<_> = sources.iter()
+            .filter(|path| path.file_name().is_some_and(|name| name == base)).collect();
         if matches.len() == 1 {
             if let Ok(rel) = matches[0].strip_prefix(root) {
                 resolved.push(rel.to_string_lossy().replace('\\', "/"));
@@ -233,6 +220,7 @@ fn collect_test_sources(root: &Path) -> Vec<PathBuf> {
                 let path = entry.path();
                 if path.is_dir() {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    if matches!(name.as_str(), "target" | "node_modules" | ".git" | "vendor") { continue; }
                     // Test sources: tests/ directories and src/ trees.
                     if name == "tests" || name == "src" {
                         let mut inner = vec![path];
@@ -241,7 +229,9 @@ fn collect_test_sources(root: &Path) -> Vec<PathBuf> {
                                 for e in entries.flatten() {
                                     let p = e.path();
                                     if p.is_dir() {
-                                        inner.push(p);
+                                        if !matches!(p.file_name().and_then(|name| name.to_str()), Some("target" | "node_modules" | ".git" | "vendor")) {
+                                            inner.push(p);
+                                        }
                                     } else if p.extension().map(|x| x == "rs").unwrap_or(false) {
                                         sources.push(p);
                                     }
@@ -261,10 +251,11 @@ fn collect_test_sources(root: &Path) -> Vec<PathBuf> {
 
 fn coverage_map(root: &Path, records: &BTreeMap<String, String>) -> BTreeMap<String, BTreeSet<String>> {
     let mut coverage: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for path in collect_test_sources(root) {
+    let sources = collect_test_sources(root);
+    for path in &sources {
         let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
         let mut refs = batch_refs(&rel);
-        if let Ok(body) = std::fs::read_to_string(&path) {
+        if let Ok(body) = std::fs::read_to_string(path) {
             for r in batch_refs(&body) {
                 if !refs.contains(&r) {
                     refs.push(r);
@@ -276,7 +267,7 @@ fn coverage_map(root: &Path, records: &BTreeMap<String, String>) -> BTreeMap<Str
         }
     }
     for (batch, section) in records {
-        for file in rs_files_named(section, root) {
+        for file in rs_files_named(section, root, &sources) {
             coverage.entry(batch.clone()).or_default().insert(file);
         }
     }
@@ -379,5 +370,23 @@ impl Census {
             .iter()
             .filter(|r| r.batch.starts_with('C'))
             .all(|r| r.status == "COMPLETE")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn generated_targets_do_not_change_source_coverage() {
+        let area = tempfile::tempdir().unwrap();
+        let source = area.path().join("crates/example/src/kept.rs");
+        for path in [&source,
+            &area.path().join("crates/example/target/build/src/kept.rs"),
+            &area.path().join("crates/example/src/target/kept.rs")] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "// fixture").unwrap();
+        }
+        let sources = super::collect_test_sources(area.path());
+        assert_eq!(sources, vec![source]);
+        assert_eq!(super::rs_files_named("kept.rs", area.path(), &sources), vec!["crates/example/src/kept.rs"]);
     }
 }

@@ -678,7 +678,7 @@ pub fn materialize_built_gopls(selection: &ComponentSelection, target: &str, bin
         return Err(failed("built gopls executable is empty or exceeds the artifact limit"));
     }
     if component.notices.len() != supplied_notices.len()
-        || component.notices.iter().any(|path| !supplied_notices.get(path).is_some_and(|text| !text.is_empty())) {
+        || component.notices.iter().any(|path| supplied_notices.get(path).is_none_or(|text| text.is_empty())) {
         return Err(failed("built gopls requires every reviewed attribution file"));
     }
     let entrypoint = source.entrypoints.first().ok_or_else(|| failed("gopls entrypoint missing"))?.clone();

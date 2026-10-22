@@ -5,28 +5,36 @@
 #
 # owned_process_contract lives in flint-testkit, NOT flint-runtime:
 #   crates/flint-testkit/tests/owned_process_contract.rs
-# The S18 command list in
-# docs/plans/flint-symbol-intelligence-implementation-plan.md still shows the
-# stale `-p flint-runtime` form; this workflow uses the real location.
-#
-# No cache action is used on purpose: every run must be a clean build. Only the
-# first cargo step may fetch dependencies; every later cargo step runs
-# --offline so a clean build cannot silently pull new crates.
+# Keep clean build evidence. Fetch locked dependencies once, lint before tests,
+# and run relocation only as part of the workspace suite.
 
 name: symbols-unit
 
 on:
   push:
+    paths-ignore:
+      - docs/operations/symbol-ci-gates.md
+      - docs/plans/flint-symbol-intelligence-completion.md
+      - README.md
   pull_request:
+    paths-ignore:
+      - docs/operations/symbol-ci-gates.md
+      - docs/plans/flint-symbol-intelligence-completion.md
+      - README.md
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: symbols-unit-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   unit:
     name: unit (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -53,26 +61,34 @@ jobs:
           toolchain: 1.85.0
           components: clippy,rustfmt
 
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: cargo clippy (deny warnings, offline)
+        run: cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+
       - name: cargo check (workspace, all targets, all features)
-        run: cargo +1.85.0 check --workspace --all-targets --all-features --locked
+        run: cargo +1.85.0 check --workspace --all-targets --all-features --locked --offline
 
       - name: cargo build (offline)
         run: cargo build --workspace --all-features --locked --offline
 
       - name: cargo test (offline)
+        # Includes independence and one fresh all-feature relocated suite.
         run: cargo test --workspace --all-features --locked --offline
 
-      - name: cargo clippy (deny warnings, offline)
-        run: cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+      - name: owned process contract (serial pass 1)
+        run: cargo test -p flint-testkit --all-features --test owned_process_contract --locked --offline -- --test-threads=1
 
-      - name: owned process contract (flint-testkit)
-        run: cargo test -p flint-testkit --test owned_process_contract -- --test-threads=1
-
-      - name: workspace independence
-        run: cargo test -p flint-testkit --test independence
+      - name: owned process contract (serial pass 2)
+        run: cargo test -p flint-testkit --all-features --test owned_process_contract --locked --offline -- --test-threads=1
 
       - name: whitespace check
-        run: git diff --check
+        run: git -c core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol show --format= --check HEAD
 
       - name: working tree status
-        run: git status --short
+        shell: pwsh
+        run: |
+          $status = git status --porcelain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($status) { $status; throw 'Tests modified the checkout' }

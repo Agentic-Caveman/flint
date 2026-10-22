@@ -22,6 +22,7 @@ use std::time::{Duration, UNIX_EPOCH};
 /// Processor AutoRun, which here defines `doskey`; doskey is unavailable, and
 /// without `/d` cmd exits nonzero even when mklink succeeded. The junction is
 /// then verified on disk rather than trusted from an exit status.
+#[cfg(windows)]
 fn create_test_junction(link: impl AsRef<str>, target: impl AsRef<str>) {
     let (link, target) = (link.as_ref(), target.as_ref());
     let comspec =

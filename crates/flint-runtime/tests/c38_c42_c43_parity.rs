@@ -17,10 +17,9 @@
 //! structurally here; byte-equality against CD's temp paths would pin one
 //! machine's paths, not the contract.
 //!
-//! Harness note: the 300-second sleep-clamp row (ref-c43-06) is executed for
-//! real in its own test with the request timeout raised past the clamp, the
-//! same shape CD's harness used (its run took 305.94s wall). The default
-//! 30-second `ExecutionLimits` timeout is kept for every other row.
+//! Harness note: default unit tests verify the 300-second clamp with a
+//! controllable clock. The real-time ref-c43-06 test is explicitly opt-in.
+//! The default 30-second request timeout is kept for every other row.
 use flint_core::error::ErrorCode;
 use flint_runtime::{ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions};
 use std::collections::BTreeMap;
@@ -488,7 +487,9 @@ async fn c43_sleep_date_seq_rows_match_the_observed_reference() {
 
     // ref-c43-21: the recorded SCRIPT is authoritative (delta D — the CD
     // matrix's expected value belonged to a different script).
-    let expected: String = (0..=210).map(|value| format!("{value}\n")).collect();
+    use std::fmt::Write;
+    let mut expected = String::new();
+    for value in 0..=210 { writeln!(expected, "{value}").unwrap(); }
     let (_, run) = run_row("seq 0 210", &[], &[], 30).await;
     expect_ok("ref-c43-21", &run, 0, &expected, "");
 
@@ -508,6 +509,7 @@ async fn c43_sleep_date_seq_rows_match_the_observed_reference() {
 /// the same reason CD's harness raised it. This is the one deliberately
 /// slow test in the suite.
 #[tokio::test]
+#[ignore = "manual real-time timing check (~300 seconds); default tests use a controllable clock"]
 async fn ref_c43_06_sleep_clamp_300_executed_for_real() {
     let start = Instant::now();
     let (_, run) = run_row("sleep 3600", &[], &[], 400).await;

@@ -39,7 +39,7 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-toml = "=1.1.4+spec-1.1.0"
+toml = "=1.1.4"
 url = "2"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",

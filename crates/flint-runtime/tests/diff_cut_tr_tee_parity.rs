@@ -380,7 +380,9 @@ async fn c40_diff_probe_matrix() {
     .into_iter()
     .map(|entry| {
         if entry.id == "c40_diff_line_cap" {
-            let big: String = (0..20001).map(|i| format!("line{i}\n")).collect();
+            use std::fmt::Write;
+            let mut big = String::new();
+            for i in 0..20001 { writeln!(big, "line{i}").unwrap(); }
             entry.preset(&[("big.txt", &big)])
         } else {
             entry

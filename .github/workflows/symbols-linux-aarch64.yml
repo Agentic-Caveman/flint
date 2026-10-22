@@ -15,11 +15,23 @@ name: symbols-linux-aarch64
 
 on:
   push:
+    paths-ignore:
+      - docs/operations/symbol-ci-gates.md
+      - docs/plans/flint-symbol-intelligence-completion.md
+      - README.md
   pull_request:
+    paths-ignore:
+      - docs/operations/symbol-ci-gates.md
+      - docs/plans/flint-symbol-intelligence-completion.md
+      - README.md
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: symbols-linux-aarch64-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-aarch64:
@@ -51,4 +63,4 @@ jobs:
       # installed or contacted. This runs on the x86_64 runner host, so it is
       # fixture coverage only - it is not aarch64 runtime evidence.
       - name: fake-server fixture coverage
-        run: cargo test -p flint-testkit --test symbol_session_contract
+        run: cargo test -p flint-testkit --all-features --test symbol_session_contract --locked --offline

@@ -13,10 +13,8 @@ name: symbols-real-servers
 
 on:
   workflow_dispatch:
-  # `workflow_dispatch` is only dispatchable once the workflow file exists on
-  # the default branch. Until this branch is merged, a push to the
-  # certification branch is what makes the gate executable without merging to
-  # `main`. The filter keeps it off every other branch.
+  # Until manual dispatch is available on the default branch, explicitly opt in
+  # with [symbols-real] in the pushed commit message.
   push:
     branches:
       - codex/flint-symbol-intelligence-plan
@@ -29,6 +27,7 @@ permissions:
 
 jobs:
   real-servers:
+    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[symbols-real]')
     name: real servers (linux-glibc-x86_64)
     runs-on: ubuntu-latest
     steps:

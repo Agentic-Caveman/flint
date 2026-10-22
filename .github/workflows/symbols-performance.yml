@@ -1,9 +1,7 @@
 # F06 warm-project latency gate (specification Section 24.1) - COLLECT ONLY.
 #
-# Not a per-push gate. `workflow_dispatch` is only dispatchable once the
-# workflow file exists on the default branch, so a push scoped to the
-# certification branch is what makes this gate executable without merging to
-# `main`. No other branch triggers it.
+# Manual collection. Until dispatch is available on the default branch, opt in
+# with [symbols-perf] in the pushed commit message; ordinary pushes skip the job.
 #
 # GitHub-hosted runners are shared, so this workflow collects p95 data only;
 # enforcement (FLINT_ENFORCE_SYMBOL_PERF=1) belongs on a controlled release
@@ -26,6 +24,7 @@ permissions:
 
 jobs:
   performance:
+    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[symbols-perf]')
     name: performance collect-only (linux-glibc-x86_64)
     runs-on: ubuntu-latest
     steps:

@@ -134,9 +134,9 @@ pub async fn run_outcome(
     command: SymbolsCommand,
     context: SymbolsContext,
 ) -> Result<SymbolsOutcome, CommandFailure> {
-    let outcome = match command {
+    match command {
         #[cfg(feature = "release-tools")]
-        SymbolsCommand::Catalog { .. } => return Err(crate::command_failure(64, "catalog commands require the operator release entrypoint")),
+        SymbolsCommand::Catalog { .. } => Err(crate::command_failure(64, "catalog commands require the operator release entrypoint")),
         SymbolsCommand::Describe => describe(&context).await,
         SymbolsCommand::Detect => detect(&context).await,
         SymbolsCommand::Status => status(&context).await,
@@ -169,8 +169,7 @@ pub async fn run_outcome(
         SymbolsCommand::Uninstall { language, version } => {
             uninstall(&context, &language, version)
         }
-    };
-    outcome
+    }
 }
 
 pub async fn run(command: SymbolsCommand, context: SymbolsContext) -> Result<i32, CommandFailure> {

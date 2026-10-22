@@ -146,7 +146,7 @@ fn tracked_workspace_builds_and_tests_after_unrelated_relocation() {
     let destination = tempfile::tempdir().unwrap();
     copy_repository(&source, destination.path()).unwrap();
     let output = Command::new(env!("CARGO"))
-        .args(["test", "--workspace", "--offline"])
+        .args(["test", "--workspace", "--all-features", "--locked", "--offline"])
         .env("FLINT_RELOCATION_CHILD", "1")
         .env("CARGO_TARGET_DIR", destination.path().join("target"))
         .current_dir(destination.path())

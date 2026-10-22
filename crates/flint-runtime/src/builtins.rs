@@ -3819,6 +3819,16 @@ pub(crate) fn run_sleep(
     deadline: Option<std::time::Instant>,
     cwd: &Path,
 ) -> Result<BuiltinOutput, FlintError> {
+    run_sleep_with_clock(args, deadline, cwd, std::time::Instant::now, std::thread::sleep)
+}
+
+fn run_sleep_with_clock(
+    args: &[String],
+    deadline: Option<std::time::Instant>,
+    cwd: &Path,
+    now: impl Fn() -> std::time::Instant,
+    sleep: impl Fn(std::time::Duration),
+) -> Result<BuiltinOutput, FlintError> {
     let Some(raw) = args.first() else {
         let mut result = output(Vec::new(), 1, cwd);
         result.stderr = b"sleep: missing operand\n".to_vec();
@@ -3832,24 +3842,24 @@ pub(crate) fn run_sleep(
         )
     })?;
     let seconds = seconds.clamp(0.0, 300.0);
-    let start = std::time::Instant::now();
+    let start = now();
     loop {
         // The deadline wins the boundary tie: the executed reference
         // reports 124 for `timeout 5 sleep 5`, where the sleep would end
         // exactly at the deadline, so the deadline is checked BEFORE the
         // sleep's own completion.
         if let Some(deadline) = deadline {
-            if std::time::Instant::now() >= deadline {
+            if now() >= deadline {
                 return Ok(output(Vec::new(), 124, cwd));
             }
         }
-        let elapsed = start.elapsed().as_secs_f64();
+        let elapsed = now().duration_since(start).as_secs_f64();
         if elapsed >= seconds {
             break;
         }
         let remaining = seconds - elapsed;
         let slice = remaining.min(0.05);
-        std::thread::sleep(std::time::Duration::from_secs_f64(slice));
+        sleep(std::time::Duration::from_secs_f64(slice));
     }
     Ok(output(Vec::new(), 0, cwd))
 }
@@ -4274,6 +4284,39 @@ mod tests {
         DuTargetSnapshot, DuTraversalSnapshot, ErrorCode,
     };
     use crate::filesystem::FileSystem;
+
+    #[test]
+    fn sleep_clamp_and_deadline_use_controllable_time() {
+        use std::cell::Cell;
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        let cases = [
+            ("-5", None, 0, Duration::ZERO),
+            ("0.05s", None, 0, Duration::from_millis(50)),
+            ("299", None, 0, Duration::from_secs(299)),
+            ("300", None, 0, Duration::from_secs(300)),
+            ("3600", None, 0, Duration::from_secs(300)),
+            ("3600", Some(1), 124, Duration::from_secs(1)),
+            ("5", Some(5), 124, Duration::from_secs(5)),
+        ];
+        for (raw, deadline_secs, expected_code, expected_elapsed) in cases {
+            let start = Instant::now();
+            let clock = Cell::new(start);
+            let deadline = deadline_secs.map(|seconds| start + Duration::from_secs(seconds));
+            let result = super::run_sleep_with_clock(
+                &[raw.into()], deadline, Path::new("."),
+                || clock.get(),
+                |duration| {
+                    assert!(duration > Duration::ZERO && duration <= Duration::from_millis(50));
+                    clock.set(clock.get() + duration);
+                },
+            ).unwrap();
+            assert_eq!(result.code, expected_code, "{raw}, deadline {deadline_secs:?}");
+            assert_eq!(clock.get().duration_since(start), expected_elapsed, "{raw}");
+            assert!(result.stdout.is_empty() && result.stderr.is_empty());
+        }
+    }
 
     #[test]
     fn c10_effect_interpretation_is_side_effect_free_and_uses_builtin_targets() {

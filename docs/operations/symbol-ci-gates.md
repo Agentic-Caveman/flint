@@ -1,7 +1,8 @@
 # Symbol CI Gates (F06/S18)
 
-Status: definitions only. These workflows have not been executed. Nothing in
-this document is evidence that any gate passes.
+This document defines the current workflow contract. Passing receipts and their
+tested commits are recorded in `docs/plans/flint-symbol-intelligence-completion.md`;
+a workflow definition or skipped job is never evidence of a passing gate.
 
 ## Workflows
 
@@ -9,32 +10,37 @@ this document is evidence that any gate passes.
 | --- | --- | --- | --- |
 | `symbols-unit.yml` | push, pull request, manual | `windows-latest`, `ubuntu-latest` | MSRV unit gate |
 | `symbols-linux-aarch64.yml` | push, pull request, manual | `ubuntu-latest` | build-only aarch64 gate |
-| `symbols-real-servers.yml` | weekly schedule, manual | `ubuntu-latest` | real-server fixtures |
-| `symbols-performance.yml` | manual only | `ubuntu-latest` | latency collection |
+| `symbols-real-servers.yml` | weekly, manual, explicit `[symbols-real]` push | `ubuntu-latest` | real-server fixtures |
+| `symbols-performance.yml` | manual, explicit `[symbols-perf]` push | `ubuntu-latest` | latency collection |
 
 ## symbols-unit.yml
 
 ```text
-cargo +1.85.0 check --workspace --all-targets --all-features --locked
+cargo fetch --locked
+cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+cargo +1.85.0 check --workspace --all-targets --all-features --locked --offline
 cargo build --workspace --all-features --locked --offline
 cargo test --workspace --all-features --locked --offline
-cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
-cargo test -p flint-testkit --test owned_process_contract -- --test-threads=1
-cargo test -p flint-testkit --test independence
-git diff --check
-git status --short
+cargo test -p flint-testkit --all-features --test owned_process_contract --locked --offline -- --test-threads=1
+cargo test -p flint-testkit --all-features --test owned_process_contract --locked --offline -- --test-threads=1
+git -c core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol show --format= --check HEAD
 ```
 
 Proves: the workspace compiles, builds, tests, and lints clean at the MSRV on
 Windows x86_64 and Linux glibc x86_64, and the owned-process contract and
 workspace independence hold on both.
 
-Does not prove: installer, real-server, cache, rename, security, soak, or
-performance gates; `cargo test --workspace` is not a substitute for those suites.
+The suite includes fake-server installer/cache/rename/security and soak contracts.
+It does not replace published-component installation, real-server semantics or
+controlled performance evidence on the executed platform.
 
-`owned_process_contract` lives in `flint-testkit`, not `flint-runtime`
-(`crates/flint-testkit/tests/owned_process_contract.rs`); the S18 command list
-in the implementation plan still shows the stale `-p flint-runtime` form.
+`owned_process_contract` lives in `flint-testkit`. Two explicit serial runs provide
+the required lifecycle evidence. The workspace suite already runs independence
+and one fresh all-feature, locked, offline relocated suite: do not invoke it again.
+The workflow fails if `git status --porcelain` is nonempty after testing.
+
+The whitespace gate recognizes the repository's historical CRLF text files while
+still rejecting trailing spaces, trailing blank lines and space-before-tab errors.
 
 ## symbols-linux-aarch64.yml
 
@@ -98,3 +104,37 @@ lifecycle, security, cache, and rename gates pass on it.
 - Linux glibc aarch64 requires build plus appropriate fixture coverage.
 
 No workflow in this directory closes a platform row on its own.
+
+## Efficient iteration and receipt reuse
+
+Run the exact workspace/all-target/all-feature Clippy command locally before a
+final full test run. A scoped crate check is insufficient. CI fetches locked
+dependencies first, then lints before building/testing. Superseded unit and
+cross-build runs on one ref are cancelled.
+
+The explicit push markers above keep expensive jobs available while manual
+dispatch is unavailable on the default branch. Ordinary pushes skip those jobs;
+never count that skip as certification. Documentation-only changes to this guide,
+the completion ledger or README do not restart unit/cross-build workflows.
+
+The 300-second timing witness is ignored by default, including relocation. Its
+shared implementation has deterministic clock coverage. Run real time explicitly:
+
+```text
+cargo test -p flint-runtime --test c38_c42_c43_parity ref_c43_06_sleep_clamp_300_executed_for_real -- --ignored --exact
+```
+
+The coverage census inventories source files once and excludes generated targets.
+The fake LSP locator uses the executing test's Cargo output directory and builds
+at most once per process, including custom `CARGO_TARGET_DIR` configurations.
+These optimizations preserve the existing coverage and protocol assertions.
+
+Prepared real-server state is supplied with `FLINT_TEST_SYMBOL_STATE`, so semantic,
+handoff and performance retries reuse verified components rather than reinstalling
+all four languages. Carry a receipt forward only after documenting why the changed
+files cannot invalidate it. A local controlled performance run additionally sets
+`FLINT_ENFORCE_SYMBOL_PERF=1`; a collect-only success proves no threshold guarantee.
+Python workspace-symbol absence remains an explicit capability gap.
+
+Runtime-only fixes do not alter published component archives or manifest pins.
+Never republish immutable release objects merely to obtain new test receipts.
