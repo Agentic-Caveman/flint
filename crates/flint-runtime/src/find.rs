@@ -958,6 +958,15 @@ fn walk(
     // error class and IoFailure reason the broker typed them with.
     let metadata = fs.metadata(cwd, Path::new(display))?;
     let is_dir = metadata.is_dir();
+    // `metadata` follows links, which is what the reference evaluates for the
+    // entry's own predicates. Descent is a separate decision: a directory
+    // symlink is an entry, never a subtree, so a recursive walk must not be
+    // led out of the workspace through one. `entry_metadata` is the
+    // link-aware view.
+    let is_link = fs
+        .entry_metadata(cwd, Path::new(display))
+        .map(|entry| entry.file_type().is_symlink())
+        .unwrap_or(false);
     let owned_name = Path::new(display)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -978,7 +987,7 @@ fn walk(
         eval.out.extend_from_slice(display.as_bytes());
         eval.out.push(b'\n');
     }
-    if !is_dir || eval.pruned {
+    if !is_dir || is_link || eval.pruned {
         return Ok(());
     }
     if validated.max_depth.is_some_and(|max| depth >= max) {
