@@ -1,6 +1,9 @@
 # F06 warm-project latency gate (specification Section 24.1) - COLLECT ONLY.
 #
-# Manual dispatch only: this must not run on every push.
+# Not a per-push gate. `workflow_dispatch` is only dispatchable once the
+# workflow file exists on the default branch, so a push scoped to the
+# certification branch is what makes this gate executable without merging to
+# `main`. No other branch triggers it.
 #
 # GitHub-hosted runners are shared, so this workflow collects p95 data only;
 # enforcement (FLINT_ENFORCE_SYMBOL_PERF=1) belongs on a controlled release
@@ -14,6 +17,9 @@ name: symbols-performance
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - codex/flint-symbol-intelligence-plan
 
 permissions:
   contents: read

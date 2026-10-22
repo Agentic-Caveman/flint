@@ -31,6 +31,11 @@ fn selected_origin_is_reauthorized_at_redirect_before_denied_target_connects() {
         loop {
             match first.accept() {
                 Ok((mut stream, _)) => {
+                    // Winsock: an accepted socket inherits the listening socket's
+                    // non-blocking mode, so the read below would fail with
+                    // WouldBlock before the request arrives. Restore blocking mode
+                    // so the read timeout applies; genuine errors still surface.
+                    stream.set_nonblocking(false).unwrap();
                     stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
                     let mut request = Vec::new();
                     while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {

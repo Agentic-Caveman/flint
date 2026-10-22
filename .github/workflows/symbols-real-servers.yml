@@ -13,6 +13,13 @@ name: symbols-real-servers
 
 on:
   workflow_dispatch:
+  # `workflow_dispatch` is only dispatchable once the workflow file exists on
+  # the default branch. Until this branch is merged, a push to the
+  # certification branch is what makes the gate executable without merging to
+  # `main`. The filter keeps it off every other branch.
+  push:
+    branches:
+      - codex/flint-symbol-intelligence-plan
   schedule:
     # Weekly, Monday 06:00 UTC.
     - cron: "0 6 * * 1"

@@ -150,7 +150,18 @@ async fn c30_observed_cases_match() {
     check("c30_basename_dot", "basename .", &[], Expect::Ok { status: 0, stdout: "\n", stderr: "" }).await;
     check("c30_basename_dotdot", "basename ..", &[], Expect::Ok { status: 0, stdout: "\n", stderr: "" }).await;
     check("c30_basename_extra_operands", "basename a b c", &[], Expect::Ok { status: 0, stdout: "a\n", stderr: "" }).await;
-    check("c30_basename_windows_backslash", "basename 'C:\\a\\b.txt'", &[], Expect::Ok { status: 0, stdout: "b.txt\n", stderr: "" }).await;
+    // A backslash separates path components only on Windows. On Unix it is an
+    // ordinary filename character, so `basename` returns the whole operand.
+    check(
+        "c30_basename_windows_backslash",
+        "basename 'C:\\a\\b.txt'",
+        &[],
+        Expect::Ok {
+            status: 0,
+            stdout: if cfg!(windows) { "b.txt\n" } else { "C:\\a\\b.txt\n" },
+            stderr: "",
+        },
+    ).await;
     check("c30_basename_windows_forward_slash", "basename 'C:/a/b.txt'", &[], Expect::Ok { status: 0, stdout: "b.txt\n", stderr: "" }).await;
     check("c30_dirname_basic", "dirname /a/b/c", &[], Expect::Ok { status: 0, stdout: "/a/b\n", stderr: "" }).await;
     check("c30_dirname_no_args", "dirname; printf 'END'", &[], Expect::Ok { status: 0, stdout: ".\nEND", stderr: "" }).await;
