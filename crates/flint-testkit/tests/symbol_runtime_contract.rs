@@ -123,6 +123,51 @@ impl SymbolSessionProvider for FixtureSessions {
     }
 }
 
+struct RefusingSupervisor(Arc<AtomicUsize>);
+#[async_trait]
+impl flint_symbols::SymbolProcessSupervisor for RefusingSupervisor {
+    async fn spawn_language_server(&self, _spec: &SymbolProcessSpec)
+        -> Result<flint_symbols::SpawnedSymbolProcess, SymbolError>
+    {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Err(SymbolError::new(SymbolErrorCode::ServerInitializationFailed, "host-controlled launch refused"))
+    }
+}
+
+struct HostControlledSessions(Arc<AtomicUsize>);
+#[async_trait]
+impl SymbolSessionProvider for HostControlledSessions {
+    fn process_supervisor(&self) -> Arc<dyn flint_symbols::SymbolProcessSupervisor> {
+        Arc::new(RefusingSupervisor(self.0.clone()))
+    }
+
+    async fn session_config(&self, project: &flint_core::CanonicalProjectIdentity, language: LanguageKey)
+        -> Result<LanguageSessionConfig, SymbolError>
+    {
+        FixtureSessions(AtomicUsize::new(0)).session_config(project, language).await
+    }
+}
+
+#[tokio::test]
+async fn injected_supervisor_refusal_never_falls_back_to_standalone_spawn() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runtime = base_builder()
+        .symbol_session_provider(Arc::new(HostControlledSessions(calls.clone())))
+        .symbol_trust_provider(Arc::new(Trusted))
+        .symbol_approval_broker(Arc::new(SymbolApprovalBroker::default()))
+        .symbol_artifact_provider(Arc::new(NoArtifacts))
+        .symbol_state_root(state.path().to_path_buf())
+        .build().unwrap();
+    let project = runtime.open_project(workspace.path()).await.unwrap();
+    let error = project.symbols().activate(vec![LanguageKey::Rust]).await.unwrap_err();
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert_eq!(error.code, SymbolErrorCode::ServerInitializationFailed);
+    assert!(error.message.contains("host-controlled launch refused"), "{error:?}");
+    assert!(!project.symbols().status().await.unwrap().enabled);
+}
+
 fn base_builder() -> flint_runtime::FlintRuntimeBuilder {
     FlintRuntime::builder()
         .policy_engine(Arc::new(AllowAll))

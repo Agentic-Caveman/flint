@@ -25,6 +25,13 @@ use tokio::sync::{broadcast, oneshot, Mutex};
 
 #[async_trait]
 pub trait SymbolSessionProvider: Send + Sync {
+    /// Embedding hosts supply their controlled process lane here. The default
+    /// retains standalone behavior; a harness must override this rather than
+    /// launching its servers through standalone OS authority.
+    fn process_supervisor(&self) -> Arc<dyn flint_symbols::SymbolProcessSupervisor> {
+        Arc::new(RuntimeSymbolProcessSupervisor)
+    }
+
     async fn session_config(
         &self,
         project: &CanonicalProjectIdentity,
@@ -320,6 +327,25 @@ impl ProjectSymbols {
         Ok(state.tools.lock().await.find(session, request, cancellation).await)
     }
 
+    /// Search one explicitly selected language in a mixed-language project.
+    /// The host chooses the language; this neither activates a server nor
+    /// silently searches a different language when a query names a file.
+    pub async fn find_in_language(
+        &self,
+        language: LanguageKey,
+        request: FindSymbolRequest,
+        cancellation: SymbolCancellation,
+    ) -> Result<BatchResult<flint_symbols::NormalizedSymbol>, SymbolError> {
+        let state = self.state()?;
+        state.restore_if_needed().await?;
+        state.ensure_enabled()?;
+        validate_find_language(language, &request)?;
+        state.drain_mutations().await?;
+        let mut sessions = state.sessions.lock().await;
+        let session = running_session(&mut sessions, language)?;
+        Ok(state.tools.lock().await.find(session, request, cancellation).await)
+    }
+
     pub async fn references(
         &self,
         request: FindReferencesRequest,
@@ -426,7 +452,7 @@ impl ProjectSymbolState {
             return Err(SymbolError::new(SymbolErrorCode::LanguageNotSelected, "activation requires a language"));
         }
         self.deactivate_locked().await?;
-        let process: Arc<dyn flint_symbols::SymbolProcessSupervisor> = Arc::new(RuntimeSymbolProcessSupervisor);
+        let process = self.session_provider.process_supervisor();
         let workspace: Arc<dyn flint_symbols::SymbolWorkspaceReader> = self.workspace.clone();
         let events: Arc<dyn SymbolEventSink> = self.events.clone();
         let evidence: Arc<dyn SymbolEvidenceSink> = self.evidence.clone();
@@ -741,6 +767,47 @@ fn target_language(target: &flint_symbols::SymbolTarget) -> Option<LanguageKey> 
         flint_symbols::SymbolTarget::Position { path, .. }
         | flint_symbols::SymbolTarget::NamePath { path, .. } => language_for_path(path),
         flint_symbols::SymbolTarget::SymbolId { .. } => None,
+    }
+}
+
+fn validate_find_language(language: LanguageKey, request: &FindSymbolRequest) -> Result<(), SymbolError> {
+    if request.queries.iter().filter_map(|query| query.path.as_deref().and_then(language_for_path))
+        .any(|inferred| inferred != language)
+    {
+        return Err(SymbolError::new(SymbolErrorCode::LanguageNotSelected, "query path conflicts with selected language"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mixed_language_routing_tests {
+    use super::*;
+
+    fn request(path: Option<&str>) -> FindSymbolRequest {
+        serde_json::from_value(serde_json::json!({
+            "queries": [{"namePath": "greeting", "path": path,
+                "matchMode": "exact", "depth": 1, "includeBody": false,
+                "limit": 20, "cursor": null}]
+        })).unwrap()
+    }
+
+    #[test]
+    fn explicit_workspace_language_accepts_pathless_search() {
+        for language in [LanguageKey::Rust, LanguageKey::TypeScript] {
+            assert!(validate_find_language(language, &request(None)).is_ok());
+        }
+    }
+
+    #[test]
+    fn explicit_workspace_language_rejects_cross_language_file() {
+        for (language, own, other) in [
+            (LanguageKey::Rust, "src-tauri/src/lib.rs", "src/main.ts"),
+            (LanguageKey::TypeScript, "src/main.ts", "src-tauri/src/lib.rs"),
+        ] {
+            assert!(validate_find_language(language, &request(Some(own))).is_ok());
+            assert_eq!(validate_find_language(language, &request(Some(other))).unwrap_err().code,
+                SymbolErrorCode::LanguageNotSelected);
+        }
     }
 }
 
