@@ -16,6 +16,12 @@
 //! that observation. The `designed_out` rows (`dir /b`, `del /q`, `md /q`)
 //! remain intentionally absent exactly as they were on CD.
 
+// The receipt was executed on Windows: it pins DOS/Windows alias dispatch,
+// backslash separators, and Windows OS error strings (`os error 145`,
+// `os error 2`). No POSIX receipt covers these aliases, so this file is
+// Windows-only rather than asserting Windows output on Unix.
+#![cfg(windows)]
+
 use flint_core::error::ErrorCode;
 use flint_runtime::{ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions};
 use std::collections::BTreeMap;

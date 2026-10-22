@@ -23,6 +23,11 @@ fn fixture() -> (String, std::thread::JoinHandle<()>) {
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Winsock: an accepted socket inherits the listening socket's
+                    // non-blocking mode, so the read below would return WouldBlock
+                    // before the request arrives and the reply would race the
+                    // client. Restore blocking mode so the read timeout applies.
+                    stream.set_nonblocking(false).unwrap();
                     stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
                     let mut bytes = [0; 8192];
                     let _ = stream.read(&mut bytes);
