@@ -115,40 +115,13 @@ fn terminate_os(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
-    // SAFETY: kill(2) takes no pointers. `terminate_registered` already scoped
-    // this pid to a child Flint started, so this cannot signal a foreign
-    // process by accident.
-    if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
-        return false;
-    }
-    // SIGKILL cannot be caught or ignored, but the child is not finished until
-    // the kernel is. Liveness is probed rather than collected: reaping here
-    // would steal the exit status from the supervisor that owns the child.
-    for _ in 0..500 {
-        if !process_is_live(pid) {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    false
-}
-
-/// Whether `pid` is still running. A zombie has already exited, so it counts as
-/// not live; reaping it remains the owner's job.
-#[cfg(target_os = "linux")]
-fn process_is_live(pid: i32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat
-            .rsplit_once(") ")
-            .map(|(_, rest)| !rest.starts_with('Z'))
-            .unwrap_or(true),
-        Err(_) => false,
-    }
-}
-
-/// Outside Linux there is no portable zombie check, and signal 0 reports a
-/// zombie as live. Delivery of SIGKILL is the strongest evidence available.
-#[cfg(all(not(windows), not(target_os = "linux")))]
-fn process_is_live(_pid: i32) -> bool {
-    false
+    // Ownership invariant: kill(2) borrows no handle and retains nothing; it
+    // signals exactly the pid the registry already scoped to a Flint child.
+    //
+    // SIGKILL cannot be caught or ignored, so successful delivery is
+    // termination. This deliberately does not waitpid: reaping here would steal
+    // the exit status from the supervisor that owns the child, and the runtime
+    // does not read /proc to second-guess the kernel. A pid that has already
+    // gone returns ESRCH and is reported as not terminated.
+    unsafe { libc::kill(pid, libc::SIGKILL) == 0 }
 }
