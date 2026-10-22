@@ -174,8 +174,29 @@ async fn c30_observed_cases_match() {
     check("c30_dirname_relative_child", "dirname ../x", &[], Expect::Ok { status: 0, stdout: "..\n", stderr: "" }).await;
     check("c30_dirname_dotdot_in_path", "dirname a/b/c/..", &[], Expect::Ok { status: 0, stdout: "a/b/c\n", stderr: "" }).await;
     check("c30_dirname_extra_operands", "dirname /a/b /c/d", &[], Expect::Ok { status: 0, stdout: "/a\n", stderr: "" }).await;
-    check("c30_dirname_windows_drive", "dirname 'C:\\a\\b'", &[], Expect::Ok { status: 0, stdout: "C:\\a\n", stderr: "" }).await;
-    check("c30_dirname_windows_unc", "dirname '\\\\server\\share\\f'", &[], Expect::Ok { status: 0, stdout: "\\\\server\\share\\\n", stderr: "" }).await;
+    // Windows path semantics: a backslash separates components only on Windows.
+    // On Unix these operands are single components with no parent, so `dirname`
+    // prints an empty line.
+    check(
+        "c30_dirname_windows_drive",
+        "dirname 'C:\\a\\b'",
+        &[],
+        Expect::Ok {
+            status: 0,
+            stdout: if cfg!(windows) { "C:\\a\n" } else { "\n" },
+            stderr: "",
+        },
+    ).await;
+    check(
+        "c30_dirname_windows_unc",
+        "dirname '\\\\server\\share\\f'",
+        &[],
+        Expect::Ok {
+            status: 0,
+            stdout: if cfg!(windows) { "\\\\server\\share\\\n" } else { "\n" },
+            stderr: "",
+        },
+    ).await;
     check("c30_dirname_windows_forward_slash", "dirname 'C:/a/b'", &[], Expect::Ok { status: 0, stdout: "C:/a\n", stderr: "" }).await;
     check("c30_exit_bare_early_termination", "echo before; exit; echo after", &[], Expect::Ok { status: 0, stdout: "before\n", stderr: "" }).await;
     check("c30_exit_zero", "exit 0; echo after", &[], Expect::Ok { status: 0, stdout: "", stderr: "" }).await;

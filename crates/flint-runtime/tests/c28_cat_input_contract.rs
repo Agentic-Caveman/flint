@@ -361,10 +361,11 @@ impl WorkspaceMutationSink for Discard {
     }
 }
 
-/// Run `script` and return the workspace root alongside every filesystem path
-/// the runtime asked to authorize. The root travels with the list so a caller
-/// can prove the grants stayed inside it.
-async fn authorizations(script: &str) -> (PathBuf, Vec<String>) {
+/// Run `script` and return the workspace alongside every filesystem path the
+/// runtime asked to authorize. The workspace travels with the list so a caller
+/// can prove the grants stayed inside it, and so the directory still exists
+/// when the caller resolves those paths.
+async fn authorizations(script: &str) -> (tempfile::TempDir, Vec<String>) {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let root = workspace.path().to_path_buf();
@@ -395,14 +396,14 @@ async fn authorizations(script: &str) -> (PathBuf, Vec<String>) {
             other => panic!("cat declared an unexpected effect: {other:?}"),
         })
         .collect();
-    (root, paths)
+    (workspace, paths)
 }
 
 /// A pseudo-input is not a filesystem path, so it must not be authorized as one.
 #[tokio::test]
 async fn c28_pseudo_inputs_receive_no_filesystem_authorization() {
     for script in ["cat", "cat -", "cat /dev/stdin", "cat /dev/null"] {
-        let (_root, requested) = authorizations(script).await;
+        let (_workspace, requested) = authorizations(script).await;
         assert!(
             requested.is_empty(),
             "{script} must not declare a filesystem effect, got {requested:?}"
@@ -413,7 +414,8 @@ async fn c28_pseudo_inputs_receive_no_filesystem_authorization() {
 /// Every real operand is authorized, in operand order, and nothing else is.
 #[tokio::test]
 async fn c28_authorization_targets_exactly_the_real_operands_in_order() {
-    let (root, requested) = authorizations("cat - a.txt /dev/null b.txt missing.txt").await;
+    let (workspace, requested) = authorizations("cat - a.txt /dev/null b.txt missing.txt").await;
+    let root = workspace.path();
     let names: Vec<String> = requested
         .iter()
         .map(|path| {
@@ -434,11 +436,17 @@ async fn c28_authorization_targets_exactly_the_real_operands_in_order() {
     // device path on Windows — so containment proves the point without
     // pattern-matching a temp directory's random name. `lexical` hands the
     // policy a verbatim `\\?\` path, which is stripped here only so the
-    // comparison is against the same spelling `root` has.
+    // comparison is on resolved paths, not spellings: a Windows runner hands
+    // the test an 8.3 short name while the policy's verbatim grant carries the
+    // long one.
     for path in &requested {
         let normalized = Path::new(path.strip_prefix(r"\\?\").unwrap_or(path));
         assert!(
-            normalized.starts_with(&root),
+            std::fs::canonicalize(
+                normalized.parent().expect("an authorized operand has a parent"),
+            )
+            .unwrap_or_else(|error| panic!("{path} does not resolve: {error}"))
+            .starts_with(std::fs::canonicalize(root).expect("the workspace root resolves")),
             "{path} escaped the workspace root {root:?}"
         );
     }
