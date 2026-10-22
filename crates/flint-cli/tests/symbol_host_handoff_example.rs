@@ -19,7 +19,7 @@ use flint_cli::open_symbols_context_with_policy;
 use flint_runtime::host::{AuthorizationRequest, PolicyDecision};
 use flint_runtime::production_host::{HostPolicyConfig, PolicyProfile};
 use flint_symbols::{
-    RenameSymbolRequest, SymbolApprovalControl, SymbolCancellation, SymbolTarget,
+    RenameSymbolRequest, SymbolApprovalControl, SymbolCancellation, SymbolErrorCode, SymbolTarget,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -159,50 +159,70 @@ async fn host_supplied_policy_and_approval_govern_a_real_rename() {
 
     // 4. Prepare and apply a real rename per language, approved by the host.
     for (language, file, line, column, old_name, new_name) in FIXTURES {
-        let request = RenameSymbolRequest {
-            target: SymbolTarget::Position {
-                path: PathBuf::from(file),
-                line: *line,
-                column: *column,
-            },
-            new_name: (*new_name).to_string(),
-            preview_only: false,
-        };
-        request.validate().expect("valid rename request");
+        // A plan is bound to the mutation epoch it was prepared against, and the
+        // runtime refuses a stale plan rather than writing over a workspace that
+        // moved. With four real servers and a live watcher, the previous
+        // language's rename can be observed inside this window, so that refusal
+        // is expected here. Re-prepare against the current epoch; the rename must
+        // still land, and any other refusal still fails the example.
+        let mut attempts = 0;
+        let commit = loop {
+            attempts += 1;
+            let request = RenameSymbolRequest {
+                target: SymbolTarget::Position {
+                    path: PathBuf::from(file),
+                    line: *line,
+                    column: *column,
+                },
+                new_name: (*new_name).to_string(),
+                preview_only: false,
+            };
+            request.validate().expect("valid rename request");
 
-        let plan = context
-            .symbols
-            .prepare_rename(request, SymbolCancellation::new())
-            .await
-            .unwrap_or_else(|error| panic!("{language} prepare_rename: {error:?}"));
-        assert!(
-            plan.edit_count >= 1,
-            "{language} plan carried no edits: {plan:?}"
-        );
+            let plan = context
+                .symbols
+                .prepare_rename(request, SymbolCancellation::new())
+                .await
+                .unwrap_or_else(|error| panic!("{language} prepare_rename: {error:?}"));
+            assert!(
+                plan.edit_count >= 1,
+                "{language} plan carried no edits: {plan:?}"
+            );
 
-        // Nothing is applied until the host approves this exact plan.
-        let before = std::fs::read_to_string(project.join(file)).unwrap();
-        assert!(
-            before.contains(old_name),
-            "{language} fixture missing {old_name}"
-        );
+            // Nothing is applied until the host approves this exact plan.
+            let before = std::fs::read_to_string(project.join(file)).unwrap();
+            assert!(
+                before.contains(old_name),
+                "{language} fixture missing {old_name}"
+            );
 
-        let broker = Arc::clone(&context.broker);
-        let plan_id = plan.plan_id.clone();
-        let responder = tokio::spawn(async move {
-            for _ in 0..600 {
-                for pending in broker.pending().await {
-                    if pending.plan_id == plan_id {
-                        let _ = broker.respond(&pending.approval_id, true).await;
-                        return;
+            let broker = Arc::clone(&context.broker);
+            let plan_id = plan.plan_id.clone();
+            let responder = tokio::spawn(async move {
+                for _ in 0..600 {
+                    for pending in broker.pending().await {
+                        if pending.plan_id == plan_id {
+                            let _ = broker.respond(&pending.approval_id, true).await;
+                            return;
+                        }
                     }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            });
+            let commit = context.symbols.apply_rename(&plan.plan_id).await;
+            responder.abort();
+            match commit {
+                Ok(commit) => break commit,
+                Err(error)
+                    if error.code == SymbolErrorCode::RenameConflict
+                        && error.message == "project identity or mutation epoch changed"
+                        && attempts < 3 =>
+                {
+                    eprintln!("{language} plan went stale (attempt {attempts}); re-preparing");
+                }
+                Err(error) => panic!("{language} apply_rename: {error:?}"),
             }
-        });
-        let commit = context.symbols.apply_rename(&plan.plan_id).await;
-        responder.abort();
-        let commit = commit.unwrap_or_else(|error| panic!("{language} apply_rename: {error:?}"));
+        };
 
         let after = std::fs::read_to_string(project.join(file)).unwrap();
         assert!(
