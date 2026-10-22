@@ -16,11 +16,12 @@
 //! that observation. The `designed_out` rows (`dir /b`, `del /q`, `md /q`)
 //! remain intentionally absent exactly as they were on CD.
 
-// The receipt was executed on Windows: it pins DOS/Windows alias dispatch,
-// backslash separators, and Windows OS error strings (`os error 145`,
-// `os error 2`). No POSIX receipt covers these aliases, so this file is
-// Windows-only rather than asserting Windows output on Unix.
-#![cfg(windows)]
+// The receipt was executed on Windows. Most of it pins alias dispatch, which
+// is platform-independent and is therefore asserted on every target. Four rows
+// embed Windows-only evidence -- backslash separators, Windows OS error strings
+// (`os error 145`, `os error 2`), and a PATH entry named `powershell.exe` -- so
+// those run only on Windows. Unix keeps its own coverage of the alias layer
+// instead of losing it.
 
 use flint_core::error::ErrorCode;
 use flint_runtime::{ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions};
@@ -240,13 +241,15 @@ async fn c56_alias_rows_match_the_executed_reference() {
     // ---- G4 POSIX flags on aliases (d1-d4) ----
     check("c56-d1", "del -f missing.txt",
         Expect::Ok { status: 0, stdout: "", stderr: "" }, &[]).await;
-    check("c56-d2", "del missing.txt",
-        Expect::Refusal {
-            code: ErrorCode::ExecutionFailed,
-            construct: "",
-            message: "Flint could not remove <TMP>\\missing.txt: target does not exist",
-        },
-        &[]).await;
+    if cfg!(windows) {
+        check("c56-d2", "del missing.txt",
+            Expect::Refusal {
+                code: ErrorCode::ExecutionFailed,
+                construct: "",
+                message: "Flint could not remove <TMP>\\missing.txt: target does not exist",
+            },
+            &[]).await;
+    }
     check("c56-d3", "md -p a/b/c",
         Expect::Ok { status: 0, stdout: "", stderr: "" },
         &[dir("a/b/c")]).await;
@@ -265,13 +268,15 @@ async fn c56_alias_rows_match_the_executed_reference() {
     check("c56-e1", "del -r somedir",
         Expect::Ok { status: 0, stdout: "", stderr: "" },
         &[absent("somedir"), absent("somedir/x.txt"), absent("somedir/y.txt")]).await;
-    check("c56-e2", "del somedir",
-        Expect::Refusal {
-            code: ErrorCode::ExecutionFailed,
-            construct: "",
-            message: "Flint could not remove <TMP>\\somedir: The directory is not empty. (os error 145)",
-        },
-        &[dir("somedir"), file("somedir/x.txt", "X\n"), file("somedir/y.txt", "Y\n")]).await;
+    if cfg!(windows) {
+        check("c56-e2", "del somedir",
+            Expect::Refusal {
+                code: ErrorCode::ExecutionFailed,
+                construct: "",
+                message: "Flint could not remove <TMP>\\somedir: The directory is not empty. (os error 145)",
+            },
+            &[dir("somedir"), file("somedir/x.txt", "X\n"), file("somedir/y.txt", "Y\n")]).await;
+    }
     check("c56-e3", "del emptydir",
         Expect::Ok { status: 0, stdout: "", stderr: "" },
         &[absent("emptydir")]).await;
@@ -283,13 +288,15 @@ async fn c56_alias_rows_match_the_executed_reference() {
     check("c56-f2", "move only.txt",
         Expect::Ok { status: 1, stdout: "", stderr: "mv: expected source and destination\n" },
         &[absent("dst.txt")]).await;
-    check("c56-f3", "copy missing.txt dst.txt",
-        Expect::Refusal {
-            code: ErrorCode::ExecutionFailed,
-            construct: "",
-            message: "Flint could not open read entry <TMP>\\missing.txt: The system cannot find the file specified. (os error 2)",
-        },
-        &[absent("dst.txt")]).await;
+    if cfg!(windows) {
+        check("c56-f3", "copy missing.txt dst.txt",
+            Expect::Refusal {
+                code: ErrorCode::ExecutionFailed,
+                construct: "",
+                message: "Flint could not open read entry <TMP>\\missing.txt: The system cannot find the file specified. (os error 2)",
+            },
+            &[absent("dst.txt")]).await;
+    }
     // rename onto an existing destination replaces it (the mv contract).
     check("c56-f4", "move src.txt existing.txt",
         Expect::Ok { status: 0, stdout: "", stderr: "" },
@@ -324,14 +331,16 @@ async fn c56_alias_rows_match_the_executed_reference() {
     // finds it on the host-provided effective PATH and reports
     // CapabilityRequired (g5). The harness injects the controlled entry
     // directory above; ambient PATH is never consulted.
-    check("c56-g5", "powershell Get-Content f.txt",
-        Expect::Refusal {
-            code: ErrorCode::CapabilityRequired,
-            construct: "",
-            message: "external command is not present in the Flint capability manifest: powershell",
-        },
-        &[]).await;
+    if cfg!(windows) {
+        check("c56-g5", "powershell Get-Content f.txt",
+            Expect::Refusal {
+                code: ErrorCode::CapabilityRequired,
+                construct: "",
+                message: "external command is not present in the Flint capability manifest: powershell",
+            },
+            &[]).await;
 
+    }
     // ---- G8 PowerShell steer (h1-h5) ----
     check("c56-h1", "Get-Content f.txt",
         Expect::Refusal {

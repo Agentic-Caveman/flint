@@ -19,10 +19,47 @@ use flint_cli::open_symbols_context_with_policy;
 use flint_runtime::host::{AuthorizationRequest, PolicyDecision};
 use flint_runtime::production_host::{HostPolicyConfig, PolicyProfile};
 use flint_symbols::{
-    RenameSymbolRequest, SymbolApprovalControl, SymbolCancellation, SymbolErrorCode, SymbolTarget,
+    RenameSymbolRequest, SymbolApprovalControl, SymbolCancellation, SymbolError, SymbolErrorCode,
+    SymbolTarget,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// The only refusal this example re-prepares for: the plan was bound to a
+/// mutation epoch that moved before the host approved it. Any other conflict,
+/// any other code, and the same wording under a different code must fail the
+/// example rather than be retried.
+fn is_stale_plan_conflict(error: &SymbolError) -> bool {
+    error.code == SymbolErrorCode::RenameConflict
+        && error.message == "project identity or mutation epoch changed"
+}
+
+#[test]
+fn stale_plan_retry_is_narrow() {
+    let stale = SymbolError::new(
+        SymbolErrorCode::RenameConflict,
+        "project identity or mutation epoch changed",
+    );
+    assert!(is_stale_plan_conflict(&stale));
+
+    // Same code, different reason: not retryable.
+    let other_conflict = SymbolError::new(SymbolErrorCode::RenameConflict, "overlapping edit");
+    assert!(!is_stale_plan_conflict(&other_conflict));
+
+    // Same wording, different code: not retryable.
+    for code in [
+        SymbolErrorCode::SourceUnreadable,
+        SymbolErrorCode::ComponentMissing,
+        SymbolErrorCode::ServerCrashed,
+        SymbolErrorCode::RequestTimedOut,
+    ] {
+        let error = SymbolError::new(code, "project identity or mutation epoch changed");
+        assert!(
+            !is_stale_plan_conflict(&error),
+            "{code:?} must not be retried"
+        );
+    }
+}
 
 /// language, file, definition line, definition column, old name, new name
 const FIXTURES: &[(&str, &str, u32, u32, &str, &str)] = &[
@@ -213,11 +250,7 @@ async fn host_supplied_policy_and_approval_govern_a_real_rename() {
             responder.abort();
             match commit {
                 Ok(commit) => break commit,
-                Err(error)
-                    if error.code == SymbolErrorCode::RenameConflict
-                        && error.message == "project identity or mutation epoch changed"
-                        && attempts < 3 =>
-                {
+                Err(error) if is_stale_plan_conflict(&error) && attempts < 3 => {
                     eprintln!("{language} plan went stale (attempt {attempts}); re-preparing");
                 }
                 Err(error) => panic!("{language} apply_rename: {error:?}"),

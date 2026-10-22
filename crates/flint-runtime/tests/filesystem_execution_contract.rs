@@ -630,7 +630,10 @@ async fn recursive_operations_never_follow_directory_symlinks() {
         .execute(request("find . -name secret.txt", workspace.path(), state.path()))
         .await
         .unwrap();
-    assert_eq!(found.stdout.retained, b"real/secret.txt\n");
+    // `find .` prints the root exactly as given, so matches beneath it carry
+    // the `./` prefix. The comparison stays exact on purpose: a walk that
+    // descended through `link` would also emit `./link/secret.txt`.
+    assert_eq!(found.stdout.retained, b"./real/secret.txt\n");
     host.runtime()
         .execute(request("rm -rf link", workspace.path(), state.path()))
         .await

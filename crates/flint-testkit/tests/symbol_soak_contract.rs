@@ -39,6 +39,13 @@ use tokio::sync::Mutex;
 /// the gate slow.
 const CYCLES: usize = 20;
 
+/// The orphan check asserts a property of the whole process table, so the two
+/// tests in this binary must not overlap. The sibling test holds a live
+/// fixture for its whole run, which would otherwise be counted into this
+/// test's baseline and make the vacuity check fail for the wrong reason.
+static FIXTURE_TABLE: std::sync::LazyLock<Mutex<()>> =
+    std::sync::LazyLock::new(|| Mutex::new(()));
+
 #[derive(Default)]
 struct FixtureHost {
     process: RuntimeSymbolProcessSupervisor,
@@ -139,33 +146,55 @@ async fn start_fixture(
     Ok((workspace, session))
 }
 
-/// Count live fixture server processes for this platform.
+/// Count live fixture server processes for this platform, plus a short
+/// description of what the detector actually observed. The description is
+/// only used in failure messages: if the detector ever goes blind, the log
+/// must say why rather than only that the count was zero.
 #[cfg(windows)]
-fn fixture_processes() -> usize {
+fn fixture_processes_probe() -> (usize, String) {
     let output = std::process::Command::new("tasklist")
         .args(["/FI", "IMAGENAME eq flint-fixture-lsp.exe", "/NH"])
         .output();
     match output {
-        Ok(output) => String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|line| line.to_ascii_lowercase().contains("flint-fixture-lsp"))
-            .count(),
-        Err(_) => 0,
+        Ok(output) => {
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let count = text
+                .lines()
+                .filter(|line| line.to_ascii_lowercase().contains("flint-fixture-lsp"))
+                .count();
+            (
+                count,
+                format!(
+                    "tasklist exit {:?}, {} byte(s) of output",
+                    output.status.code(),
+                    text.len()
+                ),
+            )
+        }
+        Err(error) => (0, format!("tasklist could not run: {error}")),
     }
 }
 
 #[cfg(unix)]
-fn fixture_processes() -> usize {
+fn fixture_processes_probe() -> (usize, String) {
     let output = std::process::Command::new("pgrep")
         .args(["-fc", "flint-fixture-lsp"])
         .output();
     match output {
-        Ok(output) => String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(0),
-        Err(_) => 0,
+        Ok(output) => {
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let count = text.trim().parse().unwrap_or(0);
+            (
+                count,
+                format!("pgrep exit {:?}, output {text:?}", output.status.code()),
+            )
+        }
+        Err(error) => (0, format!("pgrep could not run: {error}")),
     }
+}
+
+fn fixture_processes() -> usize {
+    fixture_processes_probe().0
 }
 
 async fn ping(session: &mut LanguageSession) {
@@ -183,6 +212,7 @@ async fn ping(session: &mut LanguageSession) {
 
 #[tokio::test]
 async fn repeated_start_crash_and_shutdown_cycles_leave_no_orphans() {
+    let _table = FIXTURE_TABLE.lock().await;
     let baseline = fixture_processes();
     let started = Instant::now();
 
@@ -201,9 +231,11 @@ async fn repeated_start_crash_and_shutdown_cycles_leave_no_orphans() {
         // The detector must be able to see this live server, otherwise the
         // final zero would prove nothing.
         if cycle == 0 {
+            let (observed, detail) = fixture_processes_probe();
             assert!(
-                fixture_processes() > baseline,
-                "orphan detector cannot see a live fixture process; the leak check would be vacuous"
+                observed > baseline,
+                "orphan detector cannot see a live fixture process; the leak check would be \
+                 vacuous (baseline {baseline}, observed {observed}, detector: {detail})"
             );
         }
 
@@ -296,6 +328,7 @@ async fn repeated_reads_through_one_session_stay_bounded() {
     // A single long-lived session must keep serving reads without growth in
     // result shape or state. This complements the cycle soak: that one proves
     // teardown, this one proves a live session does not degrade.
+    let _table = FIXTURE_TABLE.lock().await;
     let (_workspace, mut session) = start_fixture("normal", SessionTimeouts::test_defaults())
         .await
         .expect("start");
