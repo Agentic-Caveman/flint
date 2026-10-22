@@ -328,9 +328,12 @@ async fn install_publishes_the_verified_catalog_and_resolves_the_session() {
     let expected_entrypoint = installer
         .component_dir("gopls", "v0.23.0", TARGET)
         .join(GOPLS_ENTRY);
+    // Compare resolved files, not spellings: a Windows runner hands the test an
+    // 8.3 short temp path while the session resolves the installed entrypoint
+    // to its long name.
     assert_eq!(
-        config.process.executable,
-        host_execution_form(&expected_entrypoint)
+        std::fs::canonicalize(&config.process.executable).unwrap(),
+        std::fs::canonicalize(host_execution_form(&expected_entrypoint)).unwrap()
     );
     assert_eq!(config.process.working_directory, identity.canonical_root);
     assert_eq!(config.server_identity.component_id, "gopls");
@@ -372,7 +375,10 @@ async fn install_language_covers_the_closure_and_removes_the_toolchain_gap() {
         .await
         .unwrap();
     let gopls_entry = installer.component_dir("gopls", "v0.23.0", TARGET).join(GOPLS_ENTRY);
-    assert_eq!(config.process.executable, host_execution_form(&gopls_entry));
+    assert_eq!(
+        std::fs::canonicalize(&config.process.executable).unwrap(),
+        std::fs::canonicalize(host_execution_form(&gopls_entry)).unwrap()
+    );
     assert!(!config
         .initial_gaps
         .iter()

@@ -5,6 +5,12 @@
 //! sha256 079c10bbd9c2c9a072140d0c62f255b63171f220455df825f49de553c7242748).
 //! Path-bearing outputs are normalized per the matrix's catalogs
 //! (`workspace-abs`, `rfc3339-mtime`, `stat-dir-size`, `df-row-windows`).
+// The receipt was executed on Windows: it pins `df-row-windows`, backslash
+// separators, and Windows OS error strings. POSIX differs by design (`df`
+// refuses), so this file is Windows-only. The POSIX side of that split is
+// asserted in c45_posix_metadata.rs.
+#![cfg(windows)]
+
 use flint_core::error::ErrorCode;
 use flint_runtime::{ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions};
 use std::collections::BTreeMap;
