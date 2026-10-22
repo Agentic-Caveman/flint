@@ -481,12 +481,14 @@ mod c48_tests {
         assert_eq!(extracted.len(), 1);
         assert_eq!(extracted[0], ArchiveEntry::File(PathBuf::from("fine.txt"), b"ok".to_vec()));
 
-        // And an xz bomb dies at the decompression ceiling.
-        let big_tar = vec![0u8; 64 * 1024 * 1024];
+        // A small expansion beyond a small ceiling exercises the same bound.
+        let big_tar = vec![0u8; 64 * 1024];
         let mut writer = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::default()).unwrap();
         writer.write_all(&big_tar).unwrap();
         let bomb = writer.finish().unwrap();
-        assert!(extract_tar_xz(&bomb, 100_000, 1024 * 1024).is_err());
+        let error = extract_tar_xz(&bomb, 100_000, 4096).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ArchiveLimitExceeded);
+        assert_eq!(error.message, "xz decompression limit exceeded");
     }
 
     fn tar_with(entries: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {

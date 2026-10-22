@@ -39,8 +39,12 @@ the required lifecycle evidence. The workspace suite already runs independence
 and one fresh all-feature, locked, offline relocated suite: do not invoke it again.
 The workflow fails if `git status --porcelain` is nonempty after testing.
 
-The whitespace gate recognizes the repository's historical CRLF text files while
-still rejecting trailing spaces, trailing blank lines and space-before-tab errors.
+Checkout fetches the commit and its parent before the early whitespace gate. A
+one-commit shallow checkout would make `git show --check` treat the entire historical
+tree as new, including immutable license notices. The gate recognizes historical
+CRLF text while rejecting actual trailing spaces/blank lines and space-before-tab
+errors. It runs before compilation; the final dirty-tree check also runs after a
+failed test/lint step unless the job was cancelled.
 
 ## symbols-linux-aarch64.yml
 
@@ -111,6 +115,10 @@ Run the exact workspace/all-target/all-feature Clippy command locally before a
 final full test run. A scoped crate check is insufficient. CI fetches locked
 dependencies first, then lints before building/testing. Superseded unit and
 cross-build runs on one ref are cancelled.
+
+Clean CI builds set `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0` and
+`CARGO_INCREMENTAL=0`. This omits large symbol/incremental files, retains debug
+assertions and unoptimized test semantics, and still builds relocation from scratch.
 
 The explicit push markers above keep expensive jobs available while manual
 dispatch is unavailable on the default branch. Ordinary pushes skip those jobs;
