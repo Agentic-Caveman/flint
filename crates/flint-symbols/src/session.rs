@@ -325,6 +325,7 @@ impl LanguageSession {
         };
         session.transition(LanguageSessionState::Initializing, "process spawned").await?;
 
+        let initialize_deadline = tokio::time::Instant::now() + session.timeouts.initialize;
         let response = session
             .client()
             .request_with_cancellation(
@@ -378,6 +379,27 @@ impl LanguageSession {
             .collect::<Vec<_>>());
         if let Err(error) = session.client().notify("initialized", json!({})).await {
             return Err(session.initialization_failure(error).await);
+        }
+        if session.config.server_identity.component_id == "pyright" {
+            // Pyright's workspace/symbol does not await workspace initialization:
+            // it silently skips uninitialized workspaces. Its pinned source-scan
+            // completion notification is the readiness barrier, not an empty
+            // symbol response, a sleep, or a retry. Preserve the startup deadline.
+            let loaded = tokio::time::timeout_at(initialize_deadline, async {
+                while let Some((method, params)) = notification_rx.recv().await {
+                    if pyright_workspace_loaded(&method, &params) {
+                        return true;
+                    }
+                }
+                false
+            }).await.unwrap_or(false);
+            if !loaded {
+                let error = SymbolError::new(
+                    SymbolErrorCode::ServerInitializationFailed,
+                    "Pyright did not report workspace source-scan completion",
+                );
+                return Err(session.initialization_failure(error).await);
+            }
         }
         for expectation in session.config.expected_notifications.clone() {
             let matched = tokio::time::timeout(session.timeouts.initialize, async {
@@ -640,6 +662,9 @@ impl LanguageSession {
         json!({
             "processId": null,
             "rootUri": self.document_uri(Path::new("")),
+            // Servers such as Pyright load projects from initialize, not from
+            // rootUri or a later workspace/workspaceFolders request alone.
+            "workspaceFolders": self.config.workspace_folders.clone(),
             "capabilities": {
                 "general": {"positionEncodings": ["utf-8", "utf-16"]},
                 "textDocument": {
@@ -865,4 +890,46 @@ async fn read_stderr_ring(mut stderr: BoxRead) -> Vec<u8> {
         }
     }
     ring.into_iter().collect()
+}
+
+// Pyright 1.1.411 SourceFileScanner._finish emits these exact English messages.
+// This is a startup signal only; unrelated log messages cannot mark it ready.
+fn pyright_workspace_loaded(method: &str, params: &Value) -> bool {
+    if method != "window/logMessage" {
+        return false;
+    }
+    let Some(message) = params.get("message").and_then(Value::as_str) else {
+        return false;
+    };
+    if message == "No source files found." {
+        return true;
+    }
+    let Some(rest) = message.strip_prefix("Found ") else {
+        return false;
+    };
+    let Some((count, suffix)) = rest.split_once(" source ") else {
+        return false;
+    };
+    matches!(suffix, "file" | "files")
+        && !count.is_empty()
+        && count.bytes().all(|byte| byte.is_ascii_digit())
+        && count.parse::<u64>().is_ok_and(|count| count > 0)
+}
+
+#[cfg(test)]
+mod pyright_readiness_tests {
+    use super::pyright_workspace_loaded;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_source_scan_completion_marks_pyright_ready() {
+        for message in ["Found 1 source file", "Found 12 source files", "No source files found."] {
+            assert!(pyright_workspace_loaded("window/logMessage", &json!({"message": message})));
+        }
+        for message in ["Starting service", "Found a cycle", "Found many source files", "Found 0 source files", "Found 1 source files outside the project"] {
+            assert!(!pyright_workspace_loaded("window/logMessage", &json!({"message": message})));
+        }
+        assert!(!pyright_workspace_loaded("window/showMessage", &json!({"message": "Found 1 source file"})));
+        assert!(!pyright_workspace_loaded("window/logMessage", &json!({})));
+    }
 }

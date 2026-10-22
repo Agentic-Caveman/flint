@@ -59,7 +59,7 @@ jobs:
         env:
           FLINT_RUN_REAL_SEMANTICS: "1"
           FLINT_TEST_SYMBOL_STATE: ${{ github.workspace }}/target/ci-symbol-state
-        run: cargo test -p flint-cli --all-features --test symbol_semantic_conformance -- --ignored --nocapture --test-threads=1
+        run: cargo test -p flint-cli --all-features --test symbol_semantic_conformance --test pyright_workspace_search -- --ignored --nocapture --test-threads=1
 
       - name: F05 host handoff example against real servers
         env:

@@ -142,7 +142,9 @@ handoff and performance retries reuse verified components rather than reinstalli
 all four languages. Carry a receipt forward only after documenting why the changed
 files cannot invalidate it. A local controlled performance run additionally sets
 `FLINT_ENFORCE_SYMBOL_PERF=1`; a collect-only success proves no threshold guarantee.
-Python workspace-symbol absence remains an explicit capability gap.
+Python workspace-symbol lookup is required. The earlier empty-result classification
+as an unsupported capability was incorrect; the initialization/URI defect is fixed.
+An empty known-symbol probe now fails the performance gate instead of skipping it.
 
 Runtime-only fixes do not alter published component archives or manifest pins.
 Never republish immutable release objects merely to obtain new test receipts.

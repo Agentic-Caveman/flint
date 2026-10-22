@@ -555,10 +555,8 @@ async fn six_warm_project_latency_targets_hold() {
         // 4. warm workspace symbol lookup — p95 under 2 s. A different name each
         //    time, with no path, so each is a real workspace search.
         //
-        //    Some servers do not implement workspace-wide symbol search. Probe
-        //    once against a symbol that a path-scoped lookup proved exists: if
-        //    the workspace answer is empty, record a capability gap instead of
-        //    reporting a latency for work the server never performed.
+        //    Require a known symbol before measuring: an empty response is a
+        //    conformance failure, not evidence that a feature is unsupported.
         let probe = &distinct[0];
         let scoped = context
             .symbols
@@ -605,12 +603,13 @@ async fn six_warm_project_latency_targets_hold() {
             .await
             .unwrap_or_else(|error| panic!("workspace probe {}: {error:?}", probe.name));
 
-        if workspace_probe.results[0].items.is_empty() {
-            eprintln!(
-                "[{}] gap: server returns no workspace symbols, so 'warm workspace symbol lookup' is not measured",
-                plan.label
-            );
-        } else {
+        assert!(workspace_probe.results[0].error.is_none(), "workspace probe: {workspace_probe:?}");
+        assert!(
+            !workspace_probe.results[0].items.is_empty(),
+            "{}: workspace search failed to find known symbol {}",
+            plan.label, probe.name
+        );
+        {
             let mut samples = Vec::with_capacity(distinct.len());
             for symbol in &distinct {
                 let request = FindSymbolRequest {

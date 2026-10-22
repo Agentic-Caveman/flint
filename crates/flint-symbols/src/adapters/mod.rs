@@ -264,7 +264,14 @@ fn base_profile(language: LanguageKey, inputs: &AdapterInputs) -> AdapterProfile
 }
 
 fn file_uri(path: &Path) -> String {
-    format!("file:///{}", path.to_string_lossy().replace('\\', "/").trim_start_matches('/'))
+    // Canonical Windows paths carry an OS namespace prefix, not a URI query.
+    let path = path.to_string_lossy().replace('\\', "/");
+    if let Some(unc) = path.strip_prefix("//?/UNC/") {
+        format!("file://{unc}")
+    } else {
+        let path = path.strip_prefix("//?/").unwrap_or(&path);
+        format!("file:///{}", path.trim_start_matches('/'))
+    }
 }
 
 fn valid_digest(value: &str) -> bool {
@@ -273,4 +280,23 @@ fn valid_digest(value: &str) -> bool {
 
 fn drift(message: impl Into<String>) -> SymbolError {
     SymbolError::new(SymbolErrorCode::ComponentDrift, message)
+}
+
+#[cfg(test)]
+mod workspace_uri_tests {
+    use super::file_uri;
+    use std::path::Path;
+
+    #[test]
+    fn workspace_uri_removes_windows_namespace_prefix() {
+        for (path, expected) in [
+            ("//?/C:/project", "file:///C:/project"),
+            ("//?/UNC/server/share/project", "file://server/share/project"),
+            ("C:/project", "file:///C:/project"),
+            ("/home/user/project", "file:///home/user/project"),
+        ] {
+            assert_eq!(file_uri(Path::new(path)), expected);
+        }
+        assert_eq!(file_uri(Path::new(r"\\?\C:\project")), "file:///C:/project");
+    }
 }

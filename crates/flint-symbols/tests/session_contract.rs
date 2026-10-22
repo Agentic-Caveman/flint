@@ -350,6 +350,8 @@ async fn initialized_session_is_degraded_honestly_and_synchronizes_open_document
             server_seen.lock().await.push(method.to_string());
             match method {
                 "initialize" => {
+                    assert_eq!(message["params"]["workspaceFolders"],
+                        json!([{"uri": "file:///C:/fixture", "name": "fixture"}]));
                     assert_eq!(
                         message["params"]["capabilities"]["textDocument"]["documentSymbol"]
                             ["hierarchicalDocumentSymbolSupport"],
@@ -428,7 +430,7 @@ async fn initialized_session_is_degraded_honestly_and_synchronizes_open_document
             },
             initialization_options: json!({}),
             server_configuration: json!([]),
-            workspace_folders: json!([]),
+            workspace_folders: json!([{"uri": "file:///C:/fixture", "name": "fixture"}]),
             required_capabilities: vec![ServerCapability::DocumentSymbols],
             optional_capabilities: vec![ServerCapability::WorkspaceSymbols],
             expected_notifications: vec![ExpectedNotification {
