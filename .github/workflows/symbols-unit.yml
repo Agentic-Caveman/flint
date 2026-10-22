@@ -37,6 +37,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Free disk space (ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          # The relocation gate builds the whole workspace a second time in a
+          # temporary directory. The stock runner image does not have room for
+          # two full builds, and the second one dies with ENOSPC.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - name: Install Rust 1.85.0
         uses: dtolnay/rust-toolchain@stable
         with:

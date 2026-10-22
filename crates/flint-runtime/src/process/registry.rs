@@ -115,13 +115,9 @@ fn terminate_os(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
-    // Ownership invariant: kill(2) borrows no handle and retains nothing; it
-    // signals exactly the pid the registry already scoped to a Flint child.
-    //
     // SIGKILL cannot be caught or ignored, so successful delivery is
     // termination. This deliberately does not waitpid: reaping here would steal
-    // the exit status from the supervisor that owns the child, and the runtime
-    // does not read /proc to second-guess the kernel. A pid that has already
-    // gone returns ESRCH and is reported as not terminated.
+    // the exit status from the supervisor that owns the child.
+    // Ownership invariant: kill(2) borrows no handle and retains nothing.
     unsafe { libc::kill(pid, libc::SIGKILL) == 0 }
 }
