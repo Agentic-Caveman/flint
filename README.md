@@ -47,6 +47,11 @@ flint run "grep -n TODO src/main.rs | head -n 5" --cwd .
 External commands never fall through to `PATH`. A host or local capability registry must
 identify and SHA-256-pin an executable before policy can authorize it.
 
+Direct CLI use defaults to `operator`: ordinary filesystem and HTTP(S) operations use
+your OS permissions. Trusted launchers can narrow them with `--policy-profile` and
+`--policy-file`; inspect the effective rules with `flint --json policy show`.
+See the [host policy format](./docs/policy/host-policy-v1.md) for examples and limits.
+
 ## Why is it different from Bash or PowerShell?
 
 Flint does not wrap or sanitize another shell. It owns its lexer, parser, expansion,
@@ -73,9 +78,9 @@ instead of changing behavior with the installed shell, profile, aliases, or `PAT
 The foundation includes deterministic parsing and expansion, including `$()` command
 substitution; pipelines, redirections, globs, `&&` / `||`, and the documented builtin
 set; brokered filesystem mutations;
-loopback-governed HTTP fetch; validated ZIP, TAR, and gzip-TAR operations; explicit
+policy-governed HTTP(S) fetch; validated ZIP, TAR, and gzip-TAR operations; explicit
 external capabilities; cross-platform process-tree cancellation; JSON results; and
-`flint check`, `flint run`, and `flint version`.
+`flint check`, `flint run`, `flint policy show`, and `flint version`.
 
 The full `agent-shell-1` profile is not implemented: active backtick compatibility,
 control flow, named sessions, and the other later language features remain outside the
@@ -96,7 +101,14 @@ cargo run -p flint-cli -- version
 cargo run -p flint-cli -- run "echo hello" --cwd .
 ```
 
-## Optional Bash differential audit
+## Optional timing and Bash checks
+
+Ordinary tests verify the sleep clamp with a controllable clock. The real-time
+five-minute check is ignored by default, including during relocation. Run it explicitly:
+
+```text
+cargo test -p flint-runtime --test c38_c42_c43_parity ref_c43_06_sleep_clamp_300_executed_for_real -- --ignored --exact
+```
 
 The comparison against a real Bash executable is intentionally ignored during
 ordinary `cargo test --workspace` runs. Run it explicitly when collecting

@@ -17,8 +17,10 @@ pub mod local_host;
 pub mod policy;
 pub mod preference;
 pub mod process;
+pub mod production_host;
 pub mod search;
 
 pub use api::*;
 pub use host::*;
 pub use local_host::*;
+pub use production_host::{HostPolicyConfig, PolicyProfile, ProductionHost};

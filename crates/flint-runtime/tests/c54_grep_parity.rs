@@ -31,21 +31,21 @@ fn case(id: &'static str, script: &str, want_status: i32, want_stdout: &'static 
 
 fn vec_a() -> Vec<u8> {
     let mut bytes = b"needle\n".to_vec();
-    bytes.extend(std::iter::repeat(b'x').take(3065));
+    bytes.extend(std::iter::repeat_n(b'x', 3065));
     bytes.extend(b"\x00\n");
     bytes
 }
 
 fn vec_b() -> Vec<u8> {
     let mut bytes = b"needle\n".to_vec();
-    bytes.extend(std::iter::repeat(b'x').take(81913));
+    bytes.extend(std::iter::repeat_n(b'x', 81913));
     bytes.extend(b"\x00\n");
     bytes
 }
 
 fn vec_c() -> Vec<u8> {
     let mut bytes = Vec::new();
-    bytes.extend(std::iter::repeat(b'x').take(71680));
+    bytes.extend(std::iter::repeat_n(b'x', 71680));
     bytes.extend(b"\x00\n");
     bytes.extend(b"needle\n");
     bytes
@@ -53,7 +53,7 @@ fn vec_c() -> Vec<u8> {
 
 fn vec_d() -> Vec<u8> {
     let mut bytes = b"needle\n".to_vec();
-    bytes.extend(std::iter::repeat(b'x').take(81913));
+    bytes.extend(std::iter::repeat_n(b'x', 81913));
     bytes.extend(b"x\n");
     bytes
 }
@@ -131,7 +131,6 @@ async fn run_case(batch: &str, tree: Vec<(&'static str, Vec<u8>)>, case: &Case) 
             path
         );
     }
-    let got_status = result.shell_exit_code.unwrap_or(-1);
     let got_stdout = String::from_utf8_lossy(&result.stdout.retained).into_owned();
     let got_stderr = String::from_utf8_lossy(&result.stderr.retained).into_owned();
     println!(
@@ -173,7 +172,8 @@ async fn run_case(batch: &str, tree: Vec<(&'static str, Vec<u8>)>, case: &Case) 
 #[tokio::test]
 async fn c54_probe_matrix() {
     // (fixture tree, case) queue; every case runs in its own fresh tempdir.
-    let mut queue: Vec<(Vec<(&'static str, Vec<u8>)>, Case)> = Vec::new();
+    type FixtureCase = (Vec<(&'static str, Vec<u8>)>, Case);
+    let mut queue: Vec<FixtureCase> = Vec::new();
 
     // ---- Batch 1: vectors A/B (CD_C54_AB_RECEIPT.md, observed 2026-10-10) ----
     for (id, script, file, bytes, status, stdout) in [

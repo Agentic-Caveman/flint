@@ -129,6 +129,9 @@ pub struct WorkspaceMutationEvent {
 #[async_trait]
 pub trait PolicyEngine: Send + Sync {
     async fn evaluate(&self, request: AuthorizationRequest) -> Result<PolicyDecision, HostError>;
+
+    /// Host-supplied inspection/evidence metadata; never grants authority.
+    fn policy_metadata(&self) -> Option<serde_json::Value> { None }
 }
 #[async_trait]
 pub trait CapabilityResolver: Send + Sync {

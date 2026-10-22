@@ -51,6 +51,7 @@ pub enum EffectKind {
 pub struct FileSystem {
     root: PathBuf,
     lexical_root: PathBuf,
+    protected_state: Option<PathBuf>,
     granted: Arc<Mutex<Vec<(EffectKind, PathBuf)>>>,
 }
 
@@ -58,7 +59,14 @@ impl FileSystem {
     pub fn new(root: &Path) -> Result<Self, FlintError> {
         let lexical_root = lexically_normalize(&if root.is_absolute() { root.to_path_buf() } else { std::env::current_dir().map_err(io_error)?.join(root) });
         let root = fs::canonicalize(root).map_err(io_error)?;
-        Ok(Self { root, lexical_root, granted: Arc::new(Mutex::new(Vec::new())) })
+        Ok(Self { root, lexical_root, protected_state: None, granted: Arc::new(Mutex::new(Vec::new())) })
+    }
+
+    /// Command effects cannot administer runtime-owned state.
+    pub(crate) fn for_execution(root: &Path, state: &Path) -> Result<Self, FlintError> {
+        let mut broker = Self::new(root)?;
+        broker.protected_state = Some(lexically_normalize(&canonicalize_for_create(state).map_err(io_error)?));
+        Ok(broker)
     }
 
     pub fn root(&self) -> &Path { &self.root }
@@ -341,6 +349,17 @@ impl FileSystem {
 
     pub(crate) fn commit_entries(&self, cwd: &Path, destination: &Path, entries: &[ArchiveEntry]) -> Result<Vec<PathBuf>, FlintError> {
         let base = self.lexical(cwd, destination);
+        // Scope publication to the exact authorized destination, not later commands.
+        let authorized = self.resolve_for_create(cwd, &base, EffectKind::Write)?;
+        if let Ok(metadata) = fs::symlink_metadata(&base) {
+            if is_reparse_point(&metadata) { return Err(denied(&base)); }
+        }
+        if !authorized.starts_with(&self.root) {
+            let mut anchor = authorized.parent().ok_or_else(|| denied(&authorized))?;
+            while !anchor.exists() { anchor = anchor.parent().ok_or_else(|| denied(&authorized))?; }
+            let scoped = Self::new(anchor)?;
+            return scoped.commit_entries(anchor, &authorized, entries);
+        }
         self.ensure_within(&base)?;
         self.preflight_archive_entries(&base, entries)?;
         let mut changed = Vec::new();
@@ -562,6 +581,15 @@ impl FileSystem {
     /// itself lives in the host layer (LocalPolicy and the host
     /// application), per the C36 ruling.
     fn ensure_effect(&self, kind: EffectKind, candidate: &Path) -> Result<(), FlintError> {
+        if kind != EffectKind::Read {
+            if let Some(state) = &self.protected_state {
+                if crate::policy::identity_starts_with(candidate, state) || crate::policy::identity_starts_with(state, candidate) {
+                    return Err(FlintError::new(ErrorCode::PolicyDenied,
+                        "command-channel mutation of runtime control-plane state is forbidden")
+                        .construct("control_plane").with_steer(Steer::new("ask_operator")));
+                }
+            }
+        }
         if candidate.starts_with(&self.root) { return Ok(()); }
         if let Ok(granted) = self.granted.lock() {
             let covered = granted
@@ -669,7 +697,7 @@ fn shell_pathname(path: &Path) -> String {
     }
 }
 
-fn lexically_normalize(path: &Path) -> PathBuf {
+pub(crate) fn lexically_normalize(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {

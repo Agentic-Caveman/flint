@@ -676,7 +676,6 @@ fn braced_assignment_mutates_left_to_right_without_changing_status() {
     )
     .unwrap();
     assert_eq!(expanded.fields, vec!["one:one", "7"]);
-    drop(context);
     assert_eq!(vars.get("X").map(String::as_str), Some("one"));
     assert_eq!(status.current, 7);
     assert_eq!(status.last_substitution, None);
@@ -697,7 +696,6 @@ fn braced_assignment_mutates_left_to_right_without_changing_status() {
     )
     .unwrap();
     assert_eq!(expanded.fields, vec!["oneoneone"]);
-    drop(context);
     assert_eq!(vars.get("X").map(String::as_str), Some("one"));
 }
 
@@ -758,6 +756,7 @@ fn c06_braced_variable_names_are_ascii_identifiers() {
                 last_substitution: None,
             },
         )
+        .map_err(Box::new)
     };
 
     for (raw, expected) in [
@@ -853,6 +852,7 @@ fn c07_arithmetic_contract_is_checked_i64() {
                 last_substitution: None,
             },
         )
+        .map_err(Box::new)
     };
     for (expression, expected) in [
         ("1 + 2", "3"),

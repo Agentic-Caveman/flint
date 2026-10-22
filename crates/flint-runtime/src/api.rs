@@ -627,7 +627,7 @@ async fn execute_request(
     initial_status: i32,
 ) -> Result<InternalExecutionOutcome, FlintError> {
     let ast = parse(&request.script)?;
-    let filesystem = crate::filesystem::FileSystem::new(&request.cwd)?;
+    let filesystem = crate::filesystem::FileSystem::for_execution(&request.cwd, &request.state_root)?;
     // Parent variables seed each pipeline. Only a one-command pipeline
     // commits its command-local mutations; multi-stage members stay isolated.
     // FLINT-ENV-001: the filter marker is part of the shell's own environment
@@ -655,6 +655,15 @@ async fn execute_request(
     // reference continues the script in that case).
     let mut pending_exit: Option<i32> = None;
     let mut evidence = Vec::new();
+    if parent_operation_id.is_none() {
+        if let Some(serde_json::Value::Object(metadata)) = services.policy.policy_metadata() {
+            let operation = OperationIdentity::new(operation_prefix.clone(), None);
+            record_evidence(&services, &events, &mut evidence, budget, &operation, EvidenceEvent {
+                execution_id: id.clone(), sequence: 0, kind: "effective_policy".into(),
+                fields: metadata.into_iter().collect(),
+            }).await?;
+        }
+    }
 
     'lists: for (list_position, list) in ast.lists.iter().enumerate() {
         for (index, pipeline) in std::iter::once(&list.first)
@@ -1636,19 +1645,15 @@ async fn execute_request(
                             for (batch_index, invocation) in plan.invocations.into_iter().enumerate() {
                                 let invocation_operation = operation.child(format!("xargs:{batch_index}"));
                                 let result = match run_xargs_capability(
-                                    &id,
                                     &plan.command,
                                     &invocation,
                                     &pipeline_cwd,
                                     &command_variables,
-                                    &request,
-                                    &services,
-                                    &events,
-                                    &mut evidence,
                                     &mut cancel,
                                     &cancel_reason,
-                                    budget,
-                                    &invocation_operation,
+                                    ChildContext { id: &id, request: &request, services: &services,
+                                        events: &events, evidence: &mut evidence, budget,
+                                        operation: &invocation_operation },
                                 ).await {
                                     Ok(result) => result,
                                     Err(error) => {
@@ -1739,18 +1744,15 @@ async fn execute_request(
                             }
                             if FOUNDATION_BUILTINS.contains(&child_canonical.as_str()) {
                                 match run_builtin_child(
-                                    &id,
                                     &child_canonical,
                                     &child_args,
                                     &pipeline_cwd,
                                     command_variables.get("HOME").map(String::as_str),
                                     &filesystem,
-                                    &services,
-                                    &events,
-                                    &mut evidence,
-                                    budget,
-                                    &operation.child("env:child"),
                                     &command_input,
+                                    ChildContext { id: &id, request: &request, services: &services,
+                                        events: &events, evidence: &mut evidence, budget,
+                                        operation: &operation.child("env:child") },
                                 ).await {
                                     Ok(result) => result,
                                     Err(refusal) => return Ok(failed_result_with_evidence(id, refusal.outcome, refusal.error, &request.limits, evidence).into()),
@@ -1759,19 +1761,15 @@ async fn execute_request(
                                 // The overlay reaches external children through
                                 // the same capability path any command uses.
                                 match run_xargs_capability(
-                                    &id,
                                     &child_canonical,
                                     &child_args,
                                     &pipeline_cwd,
                                     &overlay,
-                                    &request,
-                                    &services,
-                                    &events,
-                                    &mut evidence,
                                     &mut cancel,
                                     &cancel_reason,
-                                    budget,
-                                    &operation.child("env:child"),
+                                    ChildContext { id: &id, request: &request, services: &services,
+                                        events: &events, evidence: &mut evidence, budget,
+                                        operation: &operation.child("env:child") },
                                 ).await {
                                     Ok(result) => result,
                                     Err(error) => {
@@ -1870,18 +1868,15 @@ async fn execute_request(
                                 run_sleep(&child_args, Some(effective), &pipeline_cwd)?
                             } else if FOUNDATION_BUILTINS.contains(&head_canonical.as_str()) {
                                 match run_builtin_child(
-                                    &id,
                                     &head_canonical,
                                     &child_args,
                                     &pipeline_cwd,
                                     command_variables.get("HOME").map(String::as_str),
                                     &filesystem,
-                                    &services,
-                                    &events,
-                                    &mut evidence,
-                                    budget,
-                                    &operation.child("timeout:child"),
                                     &command_input,
+                                    ChildContext { id: &id, request: &request, services: &services,
+                                        events: &events, evidence: &mut evidence, budget,
+                                        operation: &operation.child("timeout:child") },
                                 ).await {
                                     Ok(result) => result,
                                     Err(refusal) => return Ok(failed_result_with_evidence(id, refusal.outcome, refusal.error, &request.limits, evidence).into()),
@@ -1892,19 +1887,15 @@ async fn execute_request(
                                 match tokio::time::timeout(
                                     remaining,
                                     run_xargs_capability(
-                                        &id,
                                         &head,
                                         &child_args,
                                         &pipeline_cwd,
                                         &command_variables,
-                                        &request,
-                                        &services,
-                                        &events,
-                                        &mut evidence,
                                         &mut cancel,
                                         &cancel_reason,
-                                        budget,
-                                        &operation.child("timeout:child"),
+                                        ChildContext { id: &id, request: &request, services: &services,
+                                            events: &events, evidence: &mut evidence, budget,
+                                            operation: &operation.child("timeout:child") },
                                     ),
                                 ).await {
                                     Ok(Ok(result)) => result,
@@ -3936,10 +3927,6 @@ fn run_archive_builtin(
     Ok(result)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the capability boundary keeps cancellation and process-budget inputs explicit"
-)]
 /// One builtin child command dispatched with full authorization: interpret
 /// its effects, evaluate policy, record decisions, permit granted effects,
 /// collect recursive-read snapshots, then execute. `env` and `timeout`
@@ -3952,20 +3939,26 @@ struct ChildRefusal {
     outcome: ExecutionOutcome,
 }
 
+struct ChildContext<'a> {
+    id: &'a str,
+    request: &'a ExecutionRequest,
+    services: &'a RuntimeServices,
+    events: &'a broadcast::Sender<RuntimeEvent>,
+    evidence: &'a mut Vec<EvidenceEvent>,
+    budget: &'a ExecutionBudget,
+    operation: &'a OperationIdentity,
+}
+
 async fn run_builtin_child(
-    id: &str,
     command: &str,
     invocation: &[String],
     pipeline_cwd: &Path,
     home: Option<&str>,
     filesystem: &crate::filesystem::FileSystem,
-    services: &RuntimeServices,
-    events: &broadcast::Sender<RuntimeEvent>,
-    evidence: &mut Vec<EvidenceEvent>,
-    budget: &ExecutionBudget,
-    operation: &OperationIdentity,
     input: &[u8],
+    context: ChildContext<'_>,
 ) -> Result<BuiltinOutput, ChildRefusal> {
+    let ChildContext { id, services, events, evidence, budget, operation, .. } = context;
     let failed = |error: FlintError| ChildRefusal { error, outcome: ExecutionOutcome::Failed };
     let mut child_effects = match interpret_builtin_effects_with_home(command, invocation, home) {
         Ok(effects) => effects,
@@ -4044,20 +4037,15 @@ async fn run_builtin_child(
 }
 
 async fn run_xargs_capability(
-    execution_id: &str,
     command: &str,
     args: &[String],
     cwd: &std::path::Path,
     shell_environment: &BTreeMap<String, String>,
-    request: &ExecutionRequest,
-    services: &RuntimeServices,
-    events: &broadcast::Sender<RuntimeEvent>,
-    evidence: &mut Vec<EvidenceEvent>,
     cancel: &mut oneshot::Receiver<()>,
     cancel_reason: &AtomicU8,
-    budget: &ExecutionBudget,
-    operation: &OperationIdentity,
+    context: ChildContext<'_>,
 ) -> Result<BuiltinOutput, FlintError> {
+    let ChildContext { id: execution_id, request, services, events, evidence, budget, operation } = context;
     if let Some(error) = head_refusal(command) {
         return Err(error);
     }

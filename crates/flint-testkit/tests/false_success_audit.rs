@@ -95,7 +95,7 @@ fn git_bash() -> Result<PathBuf, String> {
 fn check_bash_reference(bash: &Path) -> Result<(), String> {
     // Check that it executes Bash syntax, not just that the path exists or a
     // process can be spawned. This must succeed before the audit can pass.
-    let output = Command::new(&bash)
+    let output = Command::new(bash)
         .args([
             "--noprofile",
             "--norc",

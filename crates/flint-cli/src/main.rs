@@ -1,15 +1,20 @@
 use clap::{Parser, Subcommand};
 use flint_core::{check, ErrorCode, FlintError};
-use flint_runtime::{ExecutionLimits, ExecutionRequest, LocalHost, LocalHostOptions};
+use flint_runtime::{ExecutionLimits, ExecutionRequest, HostPolicyConfig, LocalHostOptions, PolicyProfile, ProductionHost};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "flint", version)]
 struct Cli {
     #[arg(long)]
     json: bool,
+    /// Trusted operator selection; never read from command text or project files.
+    #[arg(long, global = true, value_parser = ["operator", "locked", "supervised", "headless", "trusted-workspace"])]
+    policy_profile: Option<String>,
+    #[arg(long, global = true)]
+    policy_file: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -27,6 +32,25 @@ enum Command {
         state_dir: Option<PathBuf>,
     },
     Version,
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCommand { Show }
+
+fn selected_policy(profile: Option<&str>, file: Option<&Path>, workspace: &Path, state: &Path) -> Result<HostPolicyConfig, Box<FlintError>> {
+    let profile = match profile.unwrap_or("operator") {
+        "operator" => PolicyProfile::Operator,
+        "locked" => PolicyProfile::Locked,
+        "headless" => PolicyProfile::Headless,
+        "trusted-workspace" => PolicyProfile::TrustedWorkspace,
+        "supervised" => PolicyProfile::Supervised,
+        other => return Err(Box::new(FlintError::new(ErrorCode::PolicyDenied, format!("unknown policy profile: {other}")))),
+    };
+    HostPolicyConfig::load(profile, file, workspace, state).map_err(Box::new)
 }
 
 #[tokio::main]
@@ -43,7 +67,20 @@ async fn main() {
 }
 
 async fn execute(cli: Cli) -> Result<i32, (i32, String)> {
+    let profile = cli.policy_profile.as_deref();
+    let policy_file = cli.policy_file.as_deref();
     match cli.command {
+        Command::Policy { command: PolicyCommand::Show } => {
+            let cwd = std::env::current_dir().map_err(|error| (64, error.to_string()))?;
+            let policy = selected_policy(profile, policy_file, &cwd, &default_state_root())
+                .map_err(|error| {
+                    emit_error(cli.json, &error);
+                    (runtime_exit_code(Some(&error)), error.message)
+                })?;
+            if cli.json { println!("{}", json!({"ok": true, "policy": policy})); }
+            else { println!("{}", serde_json::to_string_pretty(&policy).map_err(|error| (70, error.to_string()))?); }
+            Ok(0)
+        }
         Command::Version => {
             if cli.json {
                 println!(
@@ -78,11 +115,16 @@ async fn execute(cli: Cli) -> Result<i32, (i32, String)> {
             state_dir,
         } => {
             let state_root = state_dir.unwrap_or_else(default_state_root);
-            let host = match LocalHost::open_contained(LocalHostOptions {
+            let policy = selected_policy(profile, policy_file, &cwd, &state_root)
+                .map_err(|error| {
+                    emit_error(cli.json, &error);
+                    (runtime_exit_code(Some(&error)), error.message)
+                })?;
+            let host = match ProductionHost::open(LocalHostOptions {
                 workspace_root: cwd.clone(),
                 state_root: state_root.clone(),
                 noninteractive: true,
-            })
+            }, policy)
             .await {
                 Ok(host) => host,
                 Err(error) => {

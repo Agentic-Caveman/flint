@@ -44,10 +44,6 @@ fn stdout(result: &flint_runtime::ExecutionResult) -> String {
     String::from_utf8_lossy(&result.stdout.retained).into_owned()
 }
 
-fn stderr(result: &flint_runtime::ExecutionResult) -> String {
-    String::from_utf8_lossy(&result.stderr.retained).into_owned()
-}
-
 // --- The embedded assignment-derived certificate matrix. ---
 
 #[tokio::test]

@@ -1,7 +1,8 @@
 /target/
 /.serena/
 /.planning-local/
-/docs/
+/docs/*
+!/docs/policy/
 /metadata-offline.json
 /vendor-config.txt
 /the_cave/

@@ -294,11 +294,7 @@ fn range_matches(
         return true;
     }
     if start_now {
-        if end_now {
-            *state = false;
-        } else {
-            *state = true;
-        }
+        *state = !end_now;
         return true;
     }
     false

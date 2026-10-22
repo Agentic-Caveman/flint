@@ -292,8 +292,7 @@ pub fn generate(root: &Path) -> Census {
     let coverage = coverage_map(root, &records);
     let rows = parse_execution_rows(&text);
 
-    let mut tally = Tally::default();
-    tally.total = rows.len();
+    let mut tally = Tally { total: rows.len(), ..Tally::default() };
     let mut census_rows = Vec::new();
     let mut holes = Vec::new();
     for row in &rows {

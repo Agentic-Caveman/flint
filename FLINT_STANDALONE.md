@@ -17,8 +17,11 @@ implementation checklist; checked items record completed work, while the larger
 standalone default and explicitly configured governed-host profiles. The loopback-only,
 workspace-contained `LocalHost` in Section 42.4 is the *historical foundation contract*,
 not the production default. The superseding migration and its pre-launch gates are in
-`PRODUCTION_HOST_MIGRATION_PLAN.md`. This decision changes the intended product contract;
-it does not claim that the production-host migration has already been implemented.
+`PRODUCTION_HOST_MIGRATION_PLAN.md`. The standalone production host and policy selection
+are now implemented. The versioned file format is defined in
+[`docs/policy/host-policy-v1.md`](./docs/policy/host-policy-v1.md).
+Generalized supervised approvals, interactive shell UX, and Symbol Intelligence remain
+outside this standalone implementation.
 
 This repository begins from one public contract. A developer must be able to understand,
 implement, test, and embed Flint without access to any other product, repository, drive,
@@ -691,8 +694,9 @@ optional trusted `--policy-file <ABSOLUTE_PATH>` for effect rules. The exact eff
 profile, authority source, filesystem scope, network rules, and approval behavior
 must be observable through `flint policy show` (human and JSON modes). A malformed
 or unreadable explicitly selected policy fails visibly; it never falls back to the
-permissive operator profile. This syntax is a target contract, not a claim that
-the current foundation CLI already implements these flags.
+permissive operator profile. These flags and `policy show` are implemented; selecting
+`supervised` currently returns typed `approval_required` before execution because the
+generalized trusted approval responder is not implemented.
 
 ### 9.2 Validation and explanation
 

@@ -518,8 +518,7 @@ async fn nested_observed_bytes_debit_the_request_budget() {
     std::fs::write(workspace.path().join("f.txt"), "x".repeat(90)).unwrap();
     // Nested `cat` observes 90 bytes; the outer `echo` re-emits 91. The
     // request-wide total is 181 — no fresh budget for work inside $().
-    let mut limits = ExecutionLimits::default();
-    limits.combined_observed_bytes = 100;
+    let limits = ExecutionLimits { combined_observed_bytes: 100, ..ExecutionLimits::default() };
     let mut execution = request(
         r#"echo "$(cat f.txt)""#,
         workspace.path(),
@@ -537,8 +536,7 @@ async fn observed_budget_boundary_counts_nested_and_outer_together() {
     let (host, workspace, state) = host().await;
     std::fs::write(workspace.path().join("f.txt"), "x".repeat(90)).unwrap();
     let make = |budget: u64| {
-        let mut limits = ExecutionLimits::default();
-        limits.combined_observed_bytes = budget;
+        let limits = ExecutionLimits { combined_observed_bytes: budget, ..ExecutionLimits::default() };
         let mut execution = request(
             r#"echo "$(cat f.txt)""#,
             workspace.path(),

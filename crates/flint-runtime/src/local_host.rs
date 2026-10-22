@@ -21,7 +21,7 @@ pub struct LocalHost {
 
 impl LocalHost {
     pub async fn open(options: LocalHostOptions) -> Result<Self, FlintError> {
-        Self::open_inner(options, false, None).await
+        Self::open_inner(options, false, None, None, None).await
     }
 
     /// C56: open with an explicit PATH-entry list for the capability PATH
@@ -34,20 +34,31 @@ impl LocalHost {
         options: LocalHostOptions,
         path_entries: Option<Vec<std::path::PathBuf>>,
     ) -> Result<Self, FlintError> {
-        Self::open_inner(options, false, path_entries).await
+        Self::open_inner(options, false, path_entries, None, None).await
     }
 
     /// C36 ruling: containment is host policy. This variant builds the same
     /// host with a policy that contains file effects to the workspace root,
     /// for contracts that pin fail-closed denial at the HOST layer.
     pub async fn open_contained(options: LocalHostOptions) -> Result<Self, FlintError> {
-        Self::open_inner(options, true, None).await
+        Self::open_inner(options, true, None, None, None).await
+    }
+
+    /// Share the concrete host services without inheriting foundation policy.
+    pub(crate) async fn open_with_policy(
+        options: LocalHostOptions,
+        policy: Arc<dyn PolicyEngine>,
+        event_tee: Option<Arc<dyn EventSink>>,
+    ) -> Result<Self, FlintError> {
+        Self::open_inner(options, false, None, Some(policy), event_tee).await
     }
 
     async fn open_inner(
         options: LocalHostOptions,
         contained: bool,
         path_entries: Option<Vec<std::path::PathBuf>>,
+        configured_policy: Option<Arc<dyn PolicyEngine>>,
+        event_tee: Option<Arc<dyn EventSink>>,
     ) -> Result<Self, FlintError> {
         let workspace = crate::filesystem::canonicalize_or_create(&options.workspace_root)
             .map_err(|e| FlintError::new(flint_core::ErrorCode::IoDenied, e.to_string()))?;
@@ -74,11 +85,9 @@ impl LocalHost {
             path: state.join("evidence/events.jsonl"),
             lock: Mutex::new(()),
         });
-        let events = Arc::new(LocalEventSink);
-        let policy = Arc::new(LocalPolicy {
-            workspace: workspace.clone(),
-            contained,
-        });
+        let events = event_tee.unwrap_or_else(|| Arc::new(LocalEventSink));
+        let policy: Arc<dyn PolicyEngine> = configured_policy.unwrap_or_else(||
+            Arc::new(LocalPolicy { workspace: workspace.clone(), contained }));
         let resolver = Arc::new(LocalCapabilities { capabilities, path_entries });
         let mutations = Arc::new(LocalMutationSink);
         let runtime = FlintRuntime::builder()

@@ -510,7 +510,7 @@ fn run_comm(
             },
         };
 
-        let mut refill = [false; 2];
+        let refill;
         if order == 0 {
             if !plan.suppress3 {
                 let line = inputs[0].current.clone().unwrap_or_default();
@@ -696,19 +696,14 @@ pub(crate) enum TextInput {
 /// whose every line pairs -- pass silently. The gate is global across both
 /// inputs, and at end-of-file the last two lines are re-checked because an
 /// unpairable line may have been discovered since the previous refill.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum OrderCheck {
+    #[default]
     Default,
     /// Always report, and treat the first report as fatal.
     Always,
     /// Never report.
     Never,
-}
-
-impl Default for OrderCheck {
-    fn default() -> Self {
-        OrderCheck::Default
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3099,7 +3094,7 @@ pub(crate) fn run_builtin_with_effects(
                                 if plan.number {
                                     out.extend(format!("{}:", index + 1).as_bytes());
                                 }
-                                out.extend_from_slice(text[start..end].as_bytes());
+                                out.extend_from_slice(&text.as_bytes()[start..end]);
                                 out.push(b'\n');
                             }
                         }
@@ -3149,7 +3144,7 @@ pub(crate) fn run_builtin_with_effects(
                             out.extend_from_slice(b"--\n");
                         }
                         prev_group = Some((source_index, end));
-                        for index in start..=end {
+                        for (index, line) in lines.iter().enumerate().take(end + 1).skip(start) {
                             let is_selected = selected.contains(&index);
                             if show_names {
                                 if let Some(display) = &source.display {
@@ -3167,7 +3162,7 @@ pub(crate) fn run_builtin_with_effects(
                                     .as_bytes(),
                                 );
                             }
-                            out.extend_from_slice(lines[index]);
+                            out.extend_from_slice(line);
                         }
                     }
                 }
@@ -3464,7 +3459,7 @@ pub(crate) fn run_builtin_with_effects(
             let mount = target.display().to_string();
             match crate::process::disk_space_kib(&target) {
                 Ok((total_kib, used_kib, avail_kib)) => {
-                    let pct = if total_kib > 0 { used_kib * 100 / total_kib } else { 0 };
+                    let pct = (used_kib * 100).checked_div(total_kib).unwrap_or(0);
                     let stdout = format!(
                         "Filesystem     1K-blocks       Used  Available Use% Mounted on\n{:<14} {:>9} {:>10} {:>10} {:>3}% {}\n",
                         "volume", total_kib, used_kib, avail_kib, pct, mount
@@ -3495,7 +3490,7 @@ pub(crate) fn run_builtin_with_effects(
                             let lexical = filesystem.lexical(cwd, Path::new(operand));
                             let mut refusal =
                                 text_coreutils::open_failure(&lexical, &error.message);
-                            refusal.io_failure = error.io_failure.clone();
+                            refusal.io_failure = error.io_failure;
                             return Err(refusal);
                         }
                     };
@@ -3823,6 +3818,16 @@ pub(crate) fn run_sleep(
     deadline: Option<std::time::Instant>,
     cwd: &Path,
 ) -> Result<BuiltinOutput, FlintError> {
+    run_sleep_with_clock(args, deadline, cwd, std::time::Instant::now, std::thread::sleep)
+}
+
+fn run_sleep_with_clock(
+    args: &[String],
+    deadline: Option<std::time::Instant>,
+    cwd: &Path,
+    now: impl Fn() -> std::time::Instant,
+    sleep: impl Fn(std::time::Duration),
+) -> Result<BuiltinOutput, FlintError> {
     let Some(raw) = args.first() else {
         let mut result = output(Vec::new(), 1, cwd);
         result.stderr = b"sleep: missing operand\n".to_vec();
@@ -3836,24 +3841,24 @@ pub(crate) fn run_sleep(
         )
     })?;
     let seconds = seconds.clamp(0.0, 300.0);
-    let start = std::time::Instant::now();
+    let start = now();
     loop {
         // The deadline wins the boundary tie: the executed reference
         // reports 124 for `timeout 5 sleep 5`, where the sleep would end
         // exactly at the deadline, so the deadline is checked BEFORE the
         // sleep's own completion.
         if let Some(deadline) = deadline {
-            if std::time::Instant::now() >= deadline {
+            if now() >= deadline {
                 return Ok(output(Vec::new(), 124, cwd));
             }
         }
-        let elapsed = start.elapsed().as_secs_f64();
+        let elapsed = now().duration_since(start).as_secs_f64();
         if elapsed >= seconds {
             break;
         }
         let remaining = seconds - elapsed;
         let slice = remaining.min(0.05);
-        std::thread::sleep(std::time::Duration::from_secs_f64(slice));
+        sleep(std::time::Duration::from_secs_f64(slice));
     }
     Ok(output(Vec::new(), 0, cwd))
 }
@@ -4278,6 +4283,39 @@ mod tests {
         DuTargetSnapshot, DuTraversalSnapshot, ErrorCode,
     };
     use crate::filesystem::FileSystem;
+
+    #[test]
+    fn sleep_clamp_and_deadline_use_controllable_time() {
+        use std::cell::Cell;
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        let cases = [
+            ("-5", None, 0, Duration::ZERO),
+            ("0.05s", None, 0, Duration::from_millis(50)),
+            ("299", None, 0, Duration::from_secs(299)),
+            ("300", None, 0, Duration::from_secs(300)),
+            ("3600", None, 0, Duration::from_secs(300)),
+            ("3600", Some(1), 124, Duration::from_secs(1)),
+            ("5", Some(5), 124, Duration::from_secs(5)),
+        ];
+        for (raw, deadline_secs, expected_code, expected_elapsed) in cases {
+            let start = Instant::now();
+            let clock = Cell::new(start);
+            let deadline = deadline_secs.map(|seconds| start + Duration::from_secs(seconds));
+            let result = super::run_sleep_with_clock(
+                &[raw.into()], deadline, Path::new("."),
+                || clock.get(),
+                |duration| {
+                    assert!(duration > Duration::ZERO && duration <= Duration::from_millis(50));
+                    clock.set(clock.get() + duration);
+                },
+            ).unwrap();
+            assert_eq!(result.code, expected_code, "{raw}, deadline {deadline_secs:?}");
+            assert_eq!(clock.get().duration_since(start), expected_elapsed, "{raw}");
+            assert!(result.stdout.is_empty() && result.stderr.is_empty());
+        }
+    }
 
     #[test]
     fn c10_effect_interpretation_is_side_effect_free_and_uses_builtin_targets() {

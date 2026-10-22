@@ -164,7 +164,8 @@ pub(super) fn sort(plan: &SortPlan, fs: &FileSystem, cwd: &Path, input: &[u8]) -
     let b=match read_input(fs,cwd,Some(operand),input)? {Ok(b)=>b,Err(f)=>return Ok(operand_failure("sort",operand,f,cwd))};
     let text=String::from_utf8_lossy(&b); let mut lines:Vec<_>=text.lines().collect();
     if plan.numeric {lines.sort_by(|a,b|a.trim().parse::<f64>().ok().partial_cmp(&b.trim().parse::<f64>().ok()).unwrap_or(std::cmp::Ordering::Equal));} else {lines.sort();}
-    if plan.reverse {lines.reverse();} if plan.unique {lines.dedup();}
+    if plan.reverse {lines.reverse();}
+    if plan.unique {lines.dedup();}
     Ok(output(lines.iter().flat_map(|l|l.as_bytes().iter().copied().chain(std::iter::once(b'\n'))).collect(),0,cwd))
 }
 pub(super) fn uniq(plan: &UniqPlan, fs: &FileSystem, cwd: &Path, input: &[u8]) -> Result<BuiltinOutput, FlintError> {
@@ -452,7 +453,7 @@ fn parse_field_list(spec: &str) -> Result<Vec<FieldRange>, FlintError> {
         // return every field.
         let end = match tail {
             None => Some(start),
-            Some(rest) if rest.is_empty() => None,
+            Some("") => None,
             Some(rest) => Some(
                 rest.parse::<usize>()
                     .map_err(|_| runtime_error("cut: invalid field value"))?,
