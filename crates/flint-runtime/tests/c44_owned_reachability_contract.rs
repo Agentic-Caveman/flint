@@ -85,7 +85,7 @@ struct OwnedCase {
     stderr: &'static str,
 }
 
-static OWNED_CASES: [OwnedCase; 17] = [
+static OWNED_CASES: [OwnedCase; 18] = [
     // --- file operands ---
     OwnedCase {
         id: "nl-file",
@@ -169,7 +169,16 @@ static OWNED_CASES: [OwnedCase; 17] = [
         stdout: "eno\neerht\ncba\n",
         stderr: "",
     },
-    // --- stdin via `-` (piped, so the public runtime really feeds stdin) ---
+    // --- stdin via a pipe ---
+    OwnedCase {
+        id: "nl-default-stdin",
+        head: "nl",
+        category: Category::Stdin,
+        script: "printf 'x\\ny\\n' | nl",
+        status: 0,
+        stdout: "     1\tx\n     2\ty\n",
+        stderr: "",
+    },
     OwnedCase {
         id: "nl-stdin",
         head: "nl",

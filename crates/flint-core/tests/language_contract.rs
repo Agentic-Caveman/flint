@@ -63,6 +63,23 @@ fn foundation_rejects_unsupported_constructs() {
 }
 
 #[test]
+fn foundation_refuses_active_process_substitution() {
+    for (script, start) in [
+        ("diff <(printf a) <(printf b)", 5),
+        ("printf a >(cat)", 9),
+    ] {
+        let error = check(script).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
+        assert_eq!(error.construct.as_deref(), Some("process_substitution"));
+        let span = error.span.unwrap();
+        assert_eq!((span.start, span.end), (start, start + 2));
+    }
+    for script in ["echo '<(literal)'", r"echo \>(literal)", "cat < '(file)'", "echo ok # >(comment)"] {
+        assert!(check(script).is_ok(), "{script}");
+    }
+}
+
+#[test]
 fn c08_backticks_normalize_to_the_existing_substitution_contract() {
     let active = check("echo `printf nested`").unwrap();
     assert_eq!(

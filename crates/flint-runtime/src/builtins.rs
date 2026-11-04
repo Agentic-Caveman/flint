@@ -414,6 +414,9 @@ fn parse_nl_plan(args: &[String]) -> NlPlan {
         inputs.push(if arg == "-" { TextInput::Stdin } else { TextInput::File(arg.to_string()) });
         index += 1;
     }
+    if inputs.is_empty() && refusal.is_none() {
+        inputs.push(TextInput::Stdin);
+    }
     NlPlan { number_all, inputs, refusal }
 }
 

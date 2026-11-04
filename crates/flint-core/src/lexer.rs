@@ -145,6 +145,14 @@ fn redirect_at(source: &str, start: usize) -> Result<Option<Token>, FlintError> 
     if i >= b.len() || !matches!(b[i], b'<' | b'>') {
         return Ok(None);
     }
+    if b.get(i + 1) == Some(&b'(') {
+        return Err(FlintError::new(
+            ErrorCode::UnsupportedConstruct,
+            "process substitution is not supported",
+        )
+        .at(Span { start: i, end: i + 2 })
+        .construct("process_substitution"));
+    }
     let fd = if i > fd_start {
         Some(
             source[fd_start..i]

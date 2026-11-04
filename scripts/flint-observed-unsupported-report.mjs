@@ -630,7 +630,7 @@ function analyzeShellConstructs(shape, infos, classification, issues) {
     add("quoting", "honest refusal", "lexer rejects unterminated quotes or a trailing escape", "unsupported shell syntax", "unterminated quote or escape");
   }
   if (hasProcessSubstitution(shape)) {
-    add("process substitution", "false acceptance", "current lexer accepts the shape as ordinary redirections/words; the inert differential control proves a wrong AST", "known false-success / semantic mismatch", "process substitution is not implemented and is currently misparsed", "swebench-process-substitution-control");
+    add("process substitution", "honest refusal", "lexer rejects active process substitution", "unsupported shell syntax", "process substitution is outside foundation-1", "swebench-process-substitution-control");
   }
   const foreignPowershell = Boolean(classification?.powershellSpecific);
   const foreignDos = Boolean(classification?.dosSpecific);
@@ -991,7 +991,6 @@ function aggregateConstructs(shapeRows, evaluations) {
 
 function aggregateFalseSuccess(shapeRows, evaluations) {
   const evidence = [
-    { id: "swebench-process-substitution-control", construct: "process substitution", matcher: hasProcessSubstitution, classification: "FALSE_ACCEPTANCE", proof: "wrong AST / redirection parse" },
     { id: "arithmetic-precedence", construct: "arithmetic expansion", matcher: (shape) => /echo\s+\$\(\(2\s*\+\s*3\s*\*\s*4\)\)/.test(shape), classification: "FALSE_ACCEPTANCE", proof: "accepted then fails with invalid expansion" },
     { id: "quote-dollar-in-single", construct: "single-quote expansion", matcher: hasDollarInSingleQuotes, classification: "FALSE_EXECUTION_SUCCESS", proof: "single-quoted dollar expands" },
     { id: "awk-field/awk-separator", construct: "awk-related expansion", matcher: (shape) => /\bawk\b/.test(shape) && /\$\d/.test(shape), classification: "FALSE_ACCEPTANCE", proof: "awk program field variable reaches Flint expander" },

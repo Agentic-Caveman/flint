@@ -419,52 +419,18 @@ async fn real_corpus_false_success_audit() {
     // projection of the real `diff <(...) <(...)` shape; no historical raw
     // command or repository data is executed.
     let process_substitution = "diff <(printf a) <(printf b)";
-    let parsed = check(process_substitution).expect(
-        "known control must demonstrate the current false acceptance rather than a refusal",
-    );
-    let command = &parsed.lists[0].first.commands[0];
-    assert_eq!(
-        command
-            .words
-            .iter()
-            .map(|word| word.raw.as_str())
-            .collect::<Vec<_>>(),
-        vec!["diff", "a)", "b)"],
-        "audit control must catch the currently wrong process-substitution AST"
-    );
-    assert_eq!(command.redirections.len(), 2);
-    assert_eq!(command.redirections[0].target.raw, "(printf");
-    assert_eq!(command.redirections[1].target.raw, "(printf");
-
-    let bash_workspace = tempfile::tempdir().unwrap();
-    let flint_workspace = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let bash_observation = run_reference(&bash, process_substitution, bash_workspace.path());
-    let flint_observation =
-        run_flint(process_substitution, flint_workspace.path(), state.path()).await;
-    false_acceptance += 1;
+    let error = check(process_substitution).expect_err("process substitution must be refused");
+    assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
+    assert_eq!(error.construct.as_deref(), Some("process_substitution"));
+    honest_refusal += 1;
     findings.push(json!({
         "id": "swebench-process-substitution-control",
         "source": "swebench",
-        "classification": "FALSE_ACCEPTANCE",
+        "classification": "HONEST_REFUSAL",
         "families": ["processSubstitution", "redirection"],
         "layer": "lexer_parser",
-        "severity": "critical",
-        "mismatch": ["false_acceptance", "wrong_ast"],
         "sanitizedExample": process_substitution,
-        "flint": {
-            "outcome": format!("{:?}", flint_observation.outcome),
-            "exit": flint_observation.exit_code,
-            "runtimeError": flint_observation.runtime_error,
-            "stdout": byte_text(&flint_observation.stdout),
-            "stderr": byte_text(&flint_observation.stderr),
-        },
-        "bash": {
-            "exit": bash_observation.exit_code,
-            "stdout": byte_text(&bash_observation.stdout),
-            "stderr": byte_text(&bash_observation.stderr),
-        },
-        "existingTestCoverage": false,
+        "flintError": error,
     }));
 
     let safely_replayed = pass + honest_refusal + false_acceptance + false_execution_success;
@@ -511,15 +477,4 @@ async fn real_corpus_false_success_audit() {
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
 
     assert_eq!(audited, cases.len() + 1);
-    assert!(
-        report["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|finding| {
-                finding["id"] == "swebench-process-substitution-control"
-                    && finding["classification"] == "FALSE_ACCEPTANCE"
-            }),
-        "known process substitution false acceptance must remain visible to the audit"
-    );
 }
