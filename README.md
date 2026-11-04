@@ -7,8 +7,8 @@
 Flint gives coding agents familiar, shell-like command ergonomics without handing their
 scripts to Bash, PowerShell, `cmd.exe`, or another ambient host shell.
 
-> **Project status:** The standalone `foundation-1` milestone is implemented and tested on Windows and Linux. macOS Tier 1 verification is still required before a stable release.
-> Flint is still early software: there are no supported release artifacts yet, and it is not ready for production use.
+> **Project status:** The standalone `foundation-1` milestone is implemented and tested on Windows and Linux. The release rollout starts with Windows, followed by Linux and macOS.
+> Windows packages can be built locally. No signed release has been published yet.
 
 ## What is Flint?
 
@@ -84,14 +84,14 @@ external capabilities; cross-platform process-tree cancellation; JSON results; a
 
 The full `agent-shell-1` profile is not implemented: active backtick compatibility,
 control flow, named sessions, and the other later language features remain outside the
-current foundation. Installers, signed release artifacts, stable packaging, secrets,
-approval suspension, JSON-RPC/MCP adapters, and Symbol Intelligence are also not
-implemented.
+current foundation. Secrets, approval suspension, JSON-RPC/MCP adapters, and Symbol
+Intelligence are also not implemented.
 
 ## Can I install or try it?
 
-There are no supported binaries or installers yet. Developers can build the current
-foundation with Rust 1.85 or newer:
+The [Windows packaging instructions](./packaging/windows/README.md) cover building
+and installing the x64 MSI and portable ZIP. Developers can build the current
+foundation from source with Rust 1.85 or newer:
 
 ```text
 git clone https://github.com/Agentic-Caveman/flint.git

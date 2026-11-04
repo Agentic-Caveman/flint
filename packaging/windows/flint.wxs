@@ -1,0 +1,29 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Flint" Manufacturer="Agentic Caveman" Version="$(Version)"
+           UpgradeCode="40f50a02-e071-430a-a8b1-7d80c67bf055" Scope="perUser">
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Flint is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="PreviousInstallFolder" Root="HKCU" Key="Software\Flint\Installer"
+                      Name="InstallDir" Type="raw" Bitness="always64" />
+    </Property>
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Flint">
+          <Component Id="FlintCli" Guid="0a47cd6f-da2b-49a2-b95b-11b40d6be80c">
+            <File Id="FlintExe" Source="$(Payload)" Name="flint.exe" />
+            <RegistryValue Root="HKCU" Key="Software\Flint\Installer" Name="InstallDir"
+                           Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+            <Environment Id="FlintPath" Name="PATH" Value="[INSTALLFOLDER]"
+                         Action="set" Part="last" System="no" />
+            <RemoveFolder Id="RemoveFlintFolder" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Flint" Title="Flint">
+      <ComponentRef Id="FlintCli" />
+    </Feature>
+  </Package>
+</Wix>
