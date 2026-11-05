@@ -7,8 +7,23 @@
 Flint gives coding agents familiar, shell-like command ergonomics without handing their
 scripts to Bash, PowerShell, `cmd.exe`, or another ambient host shell.
 
-> **Project status:** The standalone `foundation-1` milestone is implemented and tested on Windows and Linux. The release rollout starts with Windows, followed by Linux and macOS.
-> Windows packages can be built locally. No signed release has been published yet.
+> **Preview status.** Windows x64 is the first release target, followed by Linux and macOS.
+> The standalone `foundation-1` MSI and portable ZIP passed clean Windows 11 tests.
+> The MSI also passed install and uninstall from a standard user account.
+
+## Try the Windows x64 preview
+
+The MSI and portable ZIP will be available on [GitHub Releases](https://github.com/Agentic-Caveman/flint/releases).
+To try them before publication, follow the [Windows build instructions](./packaging/windows/README.md).
+
+- **MSI:** Install Flint for your account. Open a new PowerShell window and run `flint version`.
+  Remove Flint through **Settings → Apps → Installed apps**.
+- **Portable ZIP:** Extract the ZIP, open PowerShell in the extracted folder, and run
+  `.\flint.exe version`.
+
+The preview packages are unsigned. Windows may show **Unknown Publisher** when
+you open the downloaded MSI. Compare the package's SHA-256 hash with the
+`SHA256SUMS.txt` published alongside it.
 
 ## What is Flint?
 
@@ -82,16 +97,17 @@ policy-governed HTTP(S) fetch; validated ZIP, TAR, and gzip-TAR operations; expl
 external capabilities; cross-platform process-tree cancellation; JSON results; and
 `flint check`, `flint run`, `flint policy show`, and `flint version`.
 
-The full `agent-shell-1` profile is not implemented: active backtick compatibility,
-control flow, named sessions, and the other later language features remain outside the
-current foundation. Secrets, approval suspension, JSON-RPC/MCP adapters, and Symbol
-Intelligence are also not implemented.
+The foundation covers a subset of the planned `agent-shell-1` profile. Control
+flow, named sessions, and process substitution are outside that subset. Secrets
+and generalized approval suspension are planned.
 
-## Can I install or try it?
+Symbol Intelligence and its stdio/MCP adapters live on the
+[Symbol Intelligence integration branch](https://github.com/Agentic-Caveman/flint/tree/codex/flint-symbol-intelligence-plan).
+The Windows x64 preview from `main` ships the standalone CLI.
 
-The [Windows packaging instructions](./packaging/windows/README.md) cover building
-and installing the x64 MSI and portable ZIP. Developers can build the current
-foundation from source with Rust 1.85 or newer:
+## Build from source
+
+Build the current foundation with Rust 1.85 or newer.
 
 ```text
 git clone https://github.com/Agentic-Caveman/flint.git
@@ -124,9 +140,8 @@ command; it does not silently skip. On Windows, install Git for Windows or set
 be available on `PATH`, or `FLINT_GIT_BASH` may specify an explicit executable.
 An invalid explicit path is an error, never a reason to select another Bash.
 
-The audit currently *reports* known compatibility mismatches; a successful
-test run confirms the audit executed, not that Flint has zero mismatches. A
-separate release policy must assess its JSON findings before certifying parity.
+The audit reports compatibility mismatches in its JSON output. Review those
+findings when assessing parity, even if the test exits successfully.
 
 ## Specification and contributing
 
