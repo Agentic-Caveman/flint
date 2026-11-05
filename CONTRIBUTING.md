@@ -1,0 +1,52 @@
+# Contributing to Flint
+
+Flint is licensed under [Apache-2.0](./LICENSE). Contributions are welcome from
+individuals and organizations, including those using AI-assisted development.
+Contributors retain copyright to their own original work. Flint does **not**
+require a Contributor License Agreement (CLA) or copyright assignment.
+
+## Developer Certificate of Origin (DCO)
+
+Every non-merge commit in a pull request must be signed off under the
+[Developer Certificate of Origin 1.1](./DCO). The sign-off certifies that
+you have the right to submit your contribution under Apache-2.0; it is not
+a copyright transfer or a cryptographic Git signature.
+
+When committing, run:
+
+```sh
+git commit -s -m "Describe your change"
+```
+
+Git adds a trailer to the commit message:
+
+```text
+Signed-off-by: Your Name <you@example.com>
+```
+
+Use a name and email you are authorized to certify with. Set `user.name`
+and `user.email` in Git before committing. The sign-off must match the
+commit author identity; GitHub's no-reply email is acceptable when it is
+also the author email. If you forgot the sign-off, amend your commit with
+`git commit --amend --signoff` and update the pull request. The DCO check
+runs automatically on pull requests. Existing commits in the repository
+are not retroactively subject to this check.
+
+## What to submit
+
+- Follow [FLINT_STANDALONE.md](./FLINT_STANDALONE.md), the canonical public
+  specification. Propose a spec change alongside changes to execution behavior.
+- Include focused regression tests for new behavior and bug fixes. Preserve
+  host independence, relocatability, and cross-platform guarantees.
+- Run `cargo test --workspace` where practical and disclose skipped or
+  failing tests in the pull request.
+- Identify third-party material and preserve its original license and
+  attribution requirements. Do not submit code you cannot legally license.
+- AI-assisted contributions are permitted. The human submitter is responsible
+  for verifying behavior, originality, provenance, and license compatibility;
+  AI involvement does not waive the DCO requirement.
+
+Intentional submissions for inclusion in Flint are licensed under Apache-2.0
+as provided by Section 5 of that license, unless explicitly stated otherwise.
+Maintainers decide whether changes are accepted; a sign-off does not require
+a pull request to be merged.

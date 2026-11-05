@@ -5,6 +5,7 @@ PATH. Open a new terminal after installation and run `flint version`. Uninstall
 through Installed Apps. For portable use, extract the ZIP and run
 `.\flint.exe version`. Pass `--state-dir` to `flint run` to choose where it stores
 runtime state.
+Both the MSI and portable ZIP include Flint's `LICENSE` and `NOTICE` files.
 
 ## Build
 

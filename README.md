@@ -149,3 +149,7 @@ findings when assessing parity, even if the test exits successfully.
 architecture, security model, public API definition, and foundation plan. Contributors
 should treat it as the source of truth and preserve the executable independence,
 relocation, and cross-platform contract tests in this repository.
+
+Flint is licensed under the [Apache License, Version 2.0](./LICENSE).
+See [NOTICE](./NOTICE) for project attribution. Contributions follow
+[CONTRIBUTING.md](./CONTRIBUTING.md), including DCO sign-off; no CLA is required.

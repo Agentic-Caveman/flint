@@ -18,6 +18,13 @@ $ErrorActionPreference = 'Stop'
 $target = 'x86_64-pc-windows-msvc'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $targetDir = Join-Path $root 'target'
+$license = Join-Path $root 'LICENSE'
+$notice = Join-Path $root 'NOTICE'
+foreach ($file in @($license, $notice)) {
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) {
+        throw "Required distribution notice missing: $file"
+    }
+}
 $wix = (Get-Command $WixPath -CommandType Application).Source
 if (!$UnsignedPreview) {
     $signtool = (Get-Command $SignToolPath -CommandType Application).Source
@@ -75,9 +82,10 @@ if ($UnsignedPreview) { $name += '-unsigned-preview' }
 $msi = Join-Path $packages "$name.msi"
 $zip = Join-Path $packages "$name.zip"
 Invoke-Checked $wix @('build', '-arch', 'x64', '-d', "Version=$version", '-d', "Payload=$payload",
+    '-d', "License=$license", '-d', "Notice=$notice",
     '-pdbtype', 'none', (Join-Path $PSScriptRoot 'flint.wxs'), '-o', $msi)
 Sign-Artifact $msi
-Compress-Archive -LiteralPath $payload -DestinationPath $zip
+Compress-Archive -LiteralPath @($payload, $license, $notice) -DestinationPath $zip
 Get-FileHash -LiteralPath @($msi, $zip) -Algorithm SHA256 | ForEach-Object {
     "$($_.Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($_.Path))"
 } | Set-Content -LiteralPath (Join-Path $packages 'SHA256SUMS.txt') -Encoding ascii

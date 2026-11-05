@@ -13,6 +13,8 @@
         <Directory Id="INSTALLFOLDER" Name="Flint">
           <Component Id="FlintCli" Guid="0a47cd6f-da2b-49a2-b95b-11b40d6be80c">
             <File Id="FlintExe" Source="$(Payload)" Name="flint.exe" />
+            <File Id="FlintLicense" Source="$(License)" Name="LICENSE" />
+            <File Id="FlintNotice" Source="$(Notice)" Name="NOTICE" />
             <RegistryValue Root="HKCU" Key="Software\Flint\Installer" Name="InstallDir"
                            Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
             <Environment Id="FlintPath" Name="PATH" Value="[INSTALLFOLDER]"
