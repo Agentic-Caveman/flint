@@ -1,6 +1,6 @@
 # Production host policy v1
 
-Authority: canonical `FLINT_STANDALONE.md` §§3.11, 17.6–17.8, 23.1 and `PRODUCTION_HOST_MIGRATION_PLAN.md` P1. This file defines the implemented v1 policy contract. It does not grant execution authority.
+Authority: canonical `FLINT_STANDALONE.md` §§3.11, 17.6–17.8 and 23.1. This file defines the implemented v1 policy contract. It does not grant execution authority.
 
 ## Selection and provenance
 

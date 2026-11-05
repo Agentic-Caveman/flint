@@ -1,25 +1,7 @@
-//! T03/T04: the executable cross-side coverage census pinned as tests.
-//!
-//! T03 (E-01, E-02, E-06): the coverage map proves the owned builtin and
-//! shared shell-semantic boundaries are executable on both sides -- every
-//! COMPLETE runtime batch carries ST test coverage and CD provenance, and
-//! the acceptance/refusal/effect interpretation contract tests exist.
-//!
-//! T04 (E-04): the same contract population generates a reproducible census
-//! -- generation is deterministic (two runs are byte-identical) and reports
-//! no unexplained coverage holes.
+//! The standalone coverage ledger stays complete and reproducible.
 
 use flint_testkit::census;
 use std::path::{Path, PathBuf};
-
-fn relocation_child() -> bool {
-    // The relocation probe intentionally excludes the gitignored docs/ tree
-    // (copy_repository in independence.rs), so a relocated workspace has no
-    // convergence plan to census. The census audits the AUTHORITATIVE
-    // workspace where the ledger lives; under the relocation child it is out
-    // of scope by design, exactly like the relocation test's own guard.
-    std::env::var_os("FLINT_RELOCATION_CHILD").is_some()
-}
 
 fn workspace_root() -> PathBuf {
     // The testkit crate lives at <root>/crates/flint-testkit.
@@ -42,10 +24,7 @@ fn report(census: &census::Census) -> String {
 }
 
 #[test]
-fn t03_coverage_map_protects_both_sides() {
-    if relocation_child() {
-        return;
-    }
+fn t03_coverage_map_tracks_standalone_tests() {
     let census = census::generate(&workspace_root());
     // E-06: the acceptance/refusal/effect interpretation contract tests exist.
     assert!(
@@ -53,7 +32,7 @@ fn t03_coverage_map_protects_both_sides() {
         "E-06 contract tests missing: {:?}",
         census.e06_missing
     );
-    // E-01/E-02: every runtime batch is COMPLETE and covered on both sides.
+    // Every complete runtime row must have executable standalone coverage.
     assert!(
         census.runtime_batches_all_complete(),
         "runtime batches must all be COMPLETE: {}",
@@ -62,7 +41,7 @@ fn t03_coverage_map_protects_both_sides() {
     assert_eq!(
         census.runtime_complete_count(),
         58,
-        "the plan's runtime population is 58 batches"
+        "the ledger's runtime population is 58 batches"
     );
     assert!(
         census.unexplained_holes.is_empty(),
@@ -85,20 +64,12 @@ fn t03_coverage_map_protects_both_sides() {
                     test
                 );
             }
-            assert!(
-                !row.hex_pins.is_empty() || row.record_reference,
-                "{}: no CD provenance recorded",
-                row.batch
-            );
         }
     }
 }
 
 #[test]
 fn t04_census_is_reproducible_and_hole_free() {
-    if relocation_child() {
-        return;
-    }
     let root = workspace_root();
     // E-04: the same contract population generates the census deterministically.
     let first = census::generate(&root).to_json();

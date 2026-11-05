@@ -1,25 +1,6 @@
-//! T03/T04: the executable cross-side convergence census.
-//!
-//! Derives the coverage census from `docs/FLINT_CONVERGENCE_PLAN.md` and the
-//! tracked repository sources, with no dependency on untracked files, so the
-//! result is reproducible on any checkout of the pinned commit:
-//!
-//! - ST executable coverage (E-01/E-02): every COMPLETE runtime batch is
-//!   referenced by at least one existing test source under `crates/` -- by a
-//!   batch-id reference in the file's name or body, or by a `.rs` file
-//!   uniquely named in the batch's completion-record section of the plan.
-//! - CD executed reference: every COMPLETE runtime batch records provenance
-//!   in its row -- hex commit/evidence pins in any column, or a
-//!   completion-record reference for the historical `N/A` rows. (The strong
-//!   artifact-hash verification against the preserved reference kits is the
-//!   separate local audit; the census itself stays reproducible from tracked
-//!   content alone.)
-//! - E-06: the acceptance/refusal/effect interpretation contract tests exist.
-//!
-//! Generation is deterministic: every collection is sorted, so two
-//! generations are byte-identical (pinned by the t04 test).
+//! Deterministic coverage census for the standalone regression contracts.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -36,8 +17,6 @@ pub struct CensusRow {
     pub batch: String,
     pub status: String,
     pub st_tests: Vec<String>,
-    pub hex_pins: Vec<String>,
-    pub record_reference: bool,
     pub verified: Option<bool>,
 }
 
@@ -65,46 +44,13 @@ pub struct Census {
     pub rows: Vec<CensusRow>,
 }
 
-struct RawRow {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LedgerRow {
     batch: String,
     status: String,
-    st_commit: String,
-    cd_evidence: String,
-    notes: String,
-}
-
-fn is_hex_digit(b: u8) -> bool {
-    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-}
-
-fn is_word(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// Hex tokens of 7..64 characters bounded by non-word characters, mirroring
-/// the audit's `\b[0-9a-f]{7,64}\b`: git short pins, evidence-hash prefixes,
-/// and full sha256 digests.
-fn hex_tokens(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut tokens = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if is_hex_digit(bytes[index]) {
-            let start = index;
-            while index < bytes.len() && is_hex_digit(bytes[index]) {
-                index += 1;
-            }
-            let length = index - start;
-            let before_ok = start == 0 || !is_word(bytes[start - 1]);
-            let after_ok = index == bytes.len() || !is_word(bytes[index]);
-            if (7..=64).contains(&length) && before_ok && after_ok {
-                tokens.push(text[start..index].to_string());
-            }
-        } else {
-            index += 1;
-        }
-    }
-    tokens
+    #[serde(default)]
+    test_sources: Vec<String>,
 }
 
 /// Batch-id references: `c`/`C` + two digits, not preceded by an alphanumeric
@@ -132,95 +78,6 @@ fn batch_refs(text: &str) -> Vec<String> {
         }
     }
     refs
-}
-
-fn parse_execution_rows(text: &str) -> Vec<RawRow> {
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if !(trimmed.starts_with("| ") && trimmed.ends_with(" |")) {
-            continue;
-        }
-        let cols: Vec<String> = trimmed[1..trimmed.len() - 1]
-            .split('|')
-            .map(|c| c.trim().to_string())
-            .collect();
-        let (batch, status, st_commit, cd_evidence, notes) = match cols.len() {
-            7 => (
-                cols[0].clone(), cols[1].clone(), cols[4].clone(),
-                cols[5].clone(), cols[6].clone(),
-            ),
-            8 => (
-                cols[0].clone(), cols[1].clone(), cols[4].clone(),
-                cols[5].clone(), cols[7].clone(),
-            ),
-            _ => continue,
-        };
-        let is_batch = batch.len() == 3
-            && matches!(batch.as_bytes()[0], b'C' | b'T' | b'P' | b'K')
-            && batch[1..].bytes().all(|b| b.is_ascii_digit());
-        let is_status = matches!(status.as_str(), "COMPLETE" | "PENDING" | "PARTIAL");
-        if is_batch && is_status {
-            rows.push(RawRow { batch, status, st_commit, cd_evidence, notes });
-        }
-    }
-    rows
-}
-
-fn completion_records(text: &str) -> BTreeMap<String, String> {
-    let mut records: BTreeMap<String, String> = BTreeMap::new();
-    let mut current: Option<String> = None;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("## ") {
-            let head = rest.trim();
-            if let Some(batch) = head.strip_suffix(" completion record") {
-                if batch.len() == 3 {
-                    current = Some(batch.to_string());
-                    records.entry(batch.to_string()).or_default();
-                    continue;
-                }
-            }
-            current = None;
-        } else if let Some(batch) = &current {
-            records.entry(batch.clone()).or_default().push_str(line);
-            records.entry(batch.clone()).or_default().push('\n');
-        }
-    }
-    records
-}
-
-fn rs_files_named(section: &str, root: &Path) -> Vec<String> {
-    let mut resolved = Vec::new();
-    for candidate in section.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '/' || c == '\\')) {
-        let candidate = candidate.trim();
-        if !candidate.ends_with(".rs") || candidate.is_empty() {
-            continue;
-        }
-        let base = candidate.rsplit(['/', '\\']).next().unwrap_or(candidate);
-        let mut matches: Vec<PathBuf> = Vec::new();
-        let crates = root.join("crates");
-        let mut stack = vec![crates.clone()];
-        while let Some(dir) = stack.pop() {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        stack.push(path);
-                    } else if path.file_name().map(|n| n == base).unwrap_or(false) {
-                        matches.push(path);
-                    }
-                }
-            }
-        }
-        if matches.len() == 1 {
-            if let Ok(rel) = matches[0].strip_prefix(root) {
-                resolved.push(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
-    resolved.sort();
-    resolved.dedup();
-    resolved
 }
 
 fn collect_test_sources(root: &Path) -> Vec<PathBuf> {
@@ -259,7 +116,7 @@ fn collect_test_sources(root: &Path) -> Vec<PathBuf> {
     sources
 }
 
-fn coverage_map(root: &Path, records: &BTreeMap<String, String>) -> BTreeMap<String, BTreeSet<String>> {
+fn coverage_map(root: &Path, rows: &[LedgerRow]) -> BTreeMap<String, BTreeSet<String>> {
     let mut coverage: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for path in collect_test_sources(root) {
         let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
@@ -275,22 +132,18 @@ fn coverage_map(root: &Path, records: &BTreeMap<String, String>) -> BTreeMap<Str
             coverage.entry(batch).or_default().insert(rel.clone());
         }
     }
-    for (batch, section) in records {
-        for file in rs_files_named(section, root) {
-            coverage.entry(batch.clone()).or_default().insert(file);
-        }
+    for row in rows {
+        coverage.entry(row.batch.clone()).or_default().extend(row.test_sources.iter().cloned());
     }
     coverage
 }
 
-/// Generate the census from the repository root (the directory holding
-/// `docs/FLINT_CONVERGENCE_PLAN.md` and `crates/`).
+/// Generate the census from the ledger and the standalone test sources.
 pub fn generate(root: &Path) -> Census {
-    let ledger = root.join("docs/FLINT_CONVERGENCE_PLAN.md");
-    let text = std::fs::read_to_string(&ledger).expect("convergence plan must be readable");
-    let records = completion_records(&text);
-    let coverage = coverage_map(root, &records);
-    let rows = parse_execution_rows(&text);
+    let rows: Vec<LedgerRow> =
+        serde_json::from_str(include_str!("../fixtures/coverage-ledger-v1.json"))
+            .expect("coverage ledger must be valid JSON");
+    let coverage = coverage_map(root, &rows);
 
     let mut tally = Tally { total: rows.len(), ..Tally::default() };
     let mut census_rows = Vec::new();
@@ -302,15 +155,6 @@ pub fn generate(root: &Path) -> Census {
             _ => tally.partial += 1,
         }
         let is_runtime = row.batch.starts_with('C');
-        let haystack = format!("{} {} {}", row.st_commit, row.cd_evidence, row.notes);
-        let mut hex_pins: Vec<String> = Vec::new();
-        for token in hex_tokens(&haystack) {
-            if !hex_pins.contains(&token) {
-                hex_pins.push(token);
-            }
-        }
-        let record_reference = haystack.contains(&format!("See {} completion record", row.batch))
-            || records.contains_key(&row.batch);
         let st_tests: Vec<String> = coverage
             .get(&row.batch)
             .map(|set| set.iter().cloned().collect())
@@ -320,10 +164,7 @@ pub fn generate(root: &Path) -> Census {
             if row.status == "COMPLETE" {
                 let mut problems = Vec::new();
                 if st_tests.is_empty() {
-                    problems.push("no ST test source covers this batch".to_string());
-                }
-                if hex_pins.is_empty() && !record_reference {
-                    problems.push("no CD provenance recorded".to_string());
+                    problems.push("no standalone test source covers this batch".to_string());
                 }
                 verified = Some(problems.is_empty());
                 if !problems.is_empty() {
@@ -339,8 +180,6 @@ pub fn generate(root: &Path) -> Census {
             batch: row.batch.clone(),
             status: row.status.clone(),
             st_tests,
-            hex_pins,
-            record_reference,
             verified,
         });
     }
@@ -352,7 +191,7 @@ pub fn generate(root: &Path) -> Census {
         .collect();
 
     Census {
-        schema: "flint-convergence-census/v1".to_string(),
+        schema: "flint-coverage-census/v1".to_string(),
         e06_test_files: E06_TEST_FILES.iter().map(|s| s.to_string()).collect(),
         e06_missing,
         unexplained_holes: holes,

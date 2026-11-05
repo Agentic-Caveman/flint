@@ -10,3 +10,8 @@
 /reports/
 *.rs.bk
 /.wrangler/
+
+/corpus/frozen/
+/corpus/reports/
+/PRODUCTION_HOST_MIGRATION_PLAN.md
+/corpus/REMINE.md

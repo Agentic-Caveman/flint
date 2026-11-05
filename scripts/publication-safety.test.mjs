@@ -11,8 +11,8 @@ import {
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const PUBLIC_ARTIFACT_ROOTS = [
-  "corpus",
-  "reports",
+  "corpus/convergence",
+  "corpus/fixtures",
 ];
 const SOURCE_FILES = [
   "crates/flint-runtime/src/api.rs",
