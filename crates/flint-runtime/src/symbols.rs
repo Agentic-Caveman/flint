@@ -779,6 +779,16 @@ fn validate_find_language(language: LanguageKey, request: &FindSymbolRequest) ->
     Ok(())
 }
 
+fn language_for_path(path: &Path) -> Option<LanguageKey> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => Some(LanguageKey::TypeScript),
+        "py" | "pyi" => Some(LanguageKey::Python),
+        "rs" => Some(LanguageKey::Rust),
+        "go" => Some(LanguageKey::Go),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod mixed_language_routing_tests {
     use super::*;
@@ -808,15 +818,5 @@ mod mixed_language_routing_tests {
             assert_eq!(validate_find_language(language, &request(Some(other))).unwrap_err().code,
                 SymbolErrorCode::LanguageNotSelected);
         }
-    }
-}
-
-fn language_for_path(path: &Path) -> Option<LanguageKey> {
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => Some(LanguageKey::TypeScript),
-        "py" | "pyi" => Some(LanguageKey::Python),
-        "rs" => Some(LanguageKey::Rust),
-        "go" => Some(LanguageKey::Go),
-        _ => None,
     }
 }
