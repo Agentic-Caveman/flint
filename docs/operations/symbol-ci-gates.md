@@ -1,8 +1,7 @@
 # Symbol CI Gates (F06/S18)
 
-This document defines the current workflow contract. Passing receipts and their
-tested commits are recorded in `docs/plans/flint-symbol-intelligence-completion.md`;
-a workflow definition or skipped job is never evidence of a passing gate.
+These workflows check the Symbol Intelligence build, tests, and platform behavior.
+Check the result of each workflow before claiming platform support.
 
 ## Workflows
 

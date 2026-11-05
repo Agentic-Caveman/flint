@@ -25,9 +25,8 @@ implementation checklist; checked items record completed work, while the larger
 
 **Production-host decision (2026-10-20):** Part I now defines an operator-oriented
 standalone default and explicitly configured governed-host profiles. The loopback-only,
-workspace-contained `LocalHost` in Section 42.4 is the *historical foundation contract*,
-not the production default. The superseding migration and its pre-launch gates are in
-`PRODUCTION_HOST_MIGRATION_PLAN.md`. This decision changes the intended product contract;
+workspace-contained `LocalHost` in Section 42.4 records the historical foundation contract.
+Part I defines the production default and configured profiles. This decision changes the intended product contract;
 it does not claim that the production-host migration has already been implemented.
 
 This repository begins from one public contract. A developer must be able to understand,
@@ -1125,7 +1124,7 @@ outcome, and an explicit grant executes them. Arguments containing PowerShell
 syntax never change a host's classification, and a host's presence never
 reclassifies a cmdlet head.
 
-**DOS/CMD boundary.** The cmd.exe internal commands Code Dweller owns as
+**DOS/CMD boundary.** The cmd.exe internal commands recognized as
 compatibility aliases — `move`, `ren`, `rename`, `copy`, `del`, `erase`, `md`,
 and `dir` — are recognized compatibility forms: they are refused before
 resolution with a steer to the Flint builtin that covers the request
@@ -2452,8 +2451,7 @@ comparisons rather than indiscriminate raw-history persistence or execution.
 `literalCommandHeadsByUniqueCommand` and `literalCommandHeadsByInvocation` fields
 currently contain normalized heads. Their "literal" label distinguishes direct
 from delegated/effective commands, not exact spelling. Clarifying those fields
-and separating representations for shared behavioral grading are pending T01/T02
-acceptance work in the convergence plan. The existing standalone executed corpus
+and separating representations for shared behavioral grading are tracked by the fixture contract tests. The existing standalone executed corpus
 uses curated inert fixtures; no normalized-histogram replay defect was established
 in that suite. Focused literal classification tests belong to C14/C15 before
 their later incorporation into shared proof tooling.
@@ -3301,9 +3299,6 @@ be smuggled into the production-host migration as a fallback or silent executabl
 resolution path. It must maintain a non-escalating boundary for harness-controlled
 sessions and honestly distinguish opaque external-program assurance.
 
-The implementation sequence and acceptance matrix for the pre-launch change are
-defined in `PRODUCTION_HOST_MIGRATION_PLAN.md`.
-
 ---
 
 # Part II — Foundation Milestone
@@ -3892,7 +3887,7 @@ and rejects drift. It passes the verified absolute path to the process superviso
 completed `foundation-1` milestone; their loopback-only default and workspace
 containment are **not** the production standalone authority contract. The
 production requirements in Sections 3.11, 17.6-17.8 and 23.1 supersede these
-defaults. Migration guidance is in `PRODUCTION_HOST_MIGRATION_PLAN.md`.
+defaults.
 
 `LocalHost::open` is production code, not a test fixture:
 

@@ -1,9 +1,7 @@
 //! C32 -- `xargs` semantics converge with the pinned reference.
 //!
 //! Reference: Git for Windows Bash 5.3.9 / GNU xargs 4.10.0. Every
-//! (status, stdout, effect) triple below is the reference's *observed* result,
-//! recorded by the P02 probe (`docs/convergence/P02-xargs-empty-input-probe.md`)
-//! and extended there for the `-I`/`-0`/`-n` empty-input forms.
+//! (status, stdout, effect) triple records the reference's observed result.
 //!
 //! The load-bearing invariant is that `-r`/`--no-run-if-empty` suppresses the
 //! child *completely*: no dispatch, no stdout, no mutation, no child capability

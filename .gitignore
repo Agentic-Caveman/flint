@@ -5,8 +5,6 @@ target/
 /docs/*
 !/docs/specs/
 !/docs/specs/**
-!/docs/plans/
-!/docs/plans/**
 !/docs/protocol/
 !/docs/protocol/**
 !/docs/embedding/
@@ -21,3 +19,8 @@ target/
 /vendor/
 /reports/
 *.rs.bk
+
+/corpus/frozen/
+/corpus/reports/
+/PRODUCTION_HOST_MIGRATION_PLAN.md
+/corpus/REMINE.md
