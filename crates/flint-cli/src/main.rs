@@ -41,6 +41,23 @@ enum Command {
 #[derive(Subcommand)]
 enum PolicyCommand { Show }
 
+// The CLI is the host: supply only the home-directory essentials explicitly.
+// The reusable runtime must continue to use only its request environment.
+fn shell_environment() -> BTreeMap<String, String> {
+    let mut environment = BTreeMap::new();
+    if let Ok(home) = std::env::var("HOME") {
+        environment.insert("HOME".to_string(), home);
+    }
+    #[cfg(windows)]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            environment.entry("HOME".to_string()).or_insert_with(|| profile.clone());
+        }
+        environment.insert("USERPROFILE".to_string(), profile);
+    }
+    environment
+}
+
 fn selected_policy(profile: Option<&str>, file: Option<&Path>, workspace: &Path, state: &Path) -> Result<HostPolicyConfig, Box<FlintError>> {
     let profile = match profile.unwrap_or("operator") {
         "operator" => PolicyProfile::Operator,
@@ -136,7 +153,7 @@ async fn execute(cli: Cli) -> Result<i32, (i32, String)> {
                 script,
                 cwd,
                 state_root,
-                environment: BTreeMap::new(),
+                environment: shell_environment(),
                 limits: ExecutionLimits::default(),
                 correlation: BTreeMap::new(),
             };

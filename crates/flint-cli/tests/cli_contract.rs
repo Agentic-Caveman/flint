@@ -4,6 +4,34 @@ fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_flint-cli"))
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_cli_home_defaults_without_ambient_inheritance() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    for (home, profile, expected_home, expected_profile) in [
+        (None, Some("C:/Users/Test Home"), "C:/Users/Test Home", "C:/Users/Test Home"),
+        (Some("C:/Explicit"), Some("C:/Users/Test Home"), "C:/Explicit", "C:/Users/Test Home"),
+        (Some(""), Some("C:/Users/Test Home"), "", "C:/Users/Test Home"),
+        (None, None, "", ""),
+        (None, Some(""), "", ""),
+    ] {
+        let mut command = cli();
+        command.env_remove("HOME").env_remove("USERPROFILE");
+        if let Some(home) = home { command.env("HOME", home); }
+        if let Some(profile) = profile { command.env("USERPROFILE", profile); }
+        let output = command
+            .env("FLINT_TEST_PRIVATE_TOKEN", "must-not-inherit")
+            .args(["run", "printf '<%s>|<%s>|<%s>|<%s>' \"$HOME/.cargo/registry/src\" \"$USERPROFILE\" \"$FLINT_TEST_PRIVATE_TOKEN\" \"$FLINT_ENV_FILTERED\"", "--cwd"])
+            .arg(workspace.path())
+            .arg("--state-dir")
+            .arg(state.path())
+            .output().unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), format!("<{expected_home}/.cargo/registry/src>|<{expected_profile}>|<>|<1>"));
+    }
+}
+
 #[test]
 fn version_reports_foundation_profile() {
     let output = cli().arg("version").output().unwrap();
