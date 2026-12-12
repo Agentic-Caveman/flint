@@ -1,14 +1,14 @@
 pub mod registry;
 
+#[cfg(not(windows))]
+pub(crate) use unix::disk_space_kib;
+#[cfg(unix)]
+pub(crate) use unix::try_lock_file;
 #[cfg(windows)]
 pub(crate) use windows::{
     canonical_file_path, delete_on_close, disk_space_kib, file_identity, file_link_count,
     publish_file, retain_on_close, windows_ordinal_equal,
 };
-#[cfg(unix)]
-pub(crate) use unix::try_lock_file;
-#[cfg(not(windows))]
-pub(crate) use unix::disk_space_kib;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -159,7 +159,11 @@ async fn run_platform(
     let group = ProcessGroup(pid);
     let _registration = registry::Registration::new(
         pid as u32,
-        spec.executable.file_name().unwrap_or(spec.executable.as_os_str()).to_string_lossy().into_owned(),
+        spec.executable
+            .file_name()
+            .unwrap_or(spec.executable.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
     );
     let mut stdin = child.stdin.take().expect("piped stdin");
     match spec.stdin {

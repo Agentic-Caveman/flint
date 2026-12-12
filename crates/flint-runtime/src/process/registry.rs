@@ -27,7 +27,13 @@ fn children() -> &'static Mutex<BTreeMap<u32, ChildEntry>> {
 /// Record a Flint-started child.
 pub fn register(pid: u32, command: String) {
     if let Ok(mut children) = children().lock() {
-        children.insert(pid, ChildEntry { command, started: Instant::now() });
+        children.insert(
+            pid,
+            ChildEntry {
+                command,
+                started: Instant::now(),
+            },
+        );
     }
 }
 
@@ -71,16 +77,25 @@ impl Drop for Registration {
 /// reports the scoped refusal. A registered child is terminated through the
 /// operating system and removed from the registry.
 pub fn terminate_registered(pid: u32) -> bool {
-    let Ok(mut entries) = children().lock() else { return false; };
-    if !entries.contains_key(&pid) { return false; }
+    let Ok(mut entries) = children().lock() else {
+        return false;
+    };
+    if !entries.contains_key(&pid) {
+        return false;
+    }
     let terminated = terminate_os(pid);
-    if terminated { entries.remove(&pid); }
+    if terminated {
+        entries.remove(&pid);
+    }
     terminated
 }
 
 /// Whether `pid` names a process Flint itself started right now.
 pub fn is_registered(pid: u32) -> bool {
-    children().lock().map(|c| c.contains_key(&pid)).unwrap_or(false)
+    children()
+        .lock()
+        .map(|c| c.contains_key(&pid))
+        .unwrap_or(false)
 }
 
 #[cfg(windows)]

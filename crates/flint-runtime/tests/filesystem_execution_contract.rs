@@ -1,12 +1,14 @@
-use flint_core::ErrorCode;
-use flint_runtime::{ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions};
 use async_trait::async_trait;
-use flint_runtime::{
-    AuthorizationRequest, CapabilityRequest, CapabilityResolution, CapabilityResolver,
-    EventSink, EvidenceSink, FlintRuntime, HostError, PolicyDecision,
-    PolicyEngine, RuntimeEvent, WorkspaceMutationEvent, WorkspaceMutationSink,
-};
+use flint_core::ErrorCode;
 use flint_runtime::evidence::EvidenceEvent;
+use flint_runtime::{
+    AuthorizationRequest, CapabilityRequest, CapabilityResolution, CapabilityResolver, EventSink,
+    EvidenceSink, FlintRuntime, HostError, PolicyDecision, PolicyEngine, RuntimeEvent,
+    WorkspaceMutationEvent, WorkspaceMutationSink,
+};
+use flint_runtime::{
+    ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,9 +48,15 @@ fn create_test_junction(link: impl AsRef<str>, target: impl AsRef<str>) {
     );
 }
 
-
 fn request(script: &str, cwd: &Path, state: &Path) -> ExecutionRequest {
-    ExecutionRequest { script: script.into(), cwd: cwd.into(), state_root: state.into(), environment: BTreeMap::new(), limits: ExecutionLimits::default(), correlation: BTreeMap::new() }
+    ExecutionRequest {
+        script: script.into(),
+        cwd: cwd.into(),
+        state_root: state.into(),
+        environment: BTreeMap::new(),
+        limits: ExecutionLimits::default(),
+        correlation: BTreeMap::new(),
+    }
 }
 
 #[cfg(windows)]
@@ -66,35 +74,73 @@ async fn mixed_separators_in_verbatim_disk_paths_share_the_filesystem_identity()
         workspace_root: workspace.path().into(),
         state_root: state.path().into(),
         noninteractive: true,
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 
-    let read = host.runtime().execute(request(
-        &format!("cat '{mixed_input}'"), workspace.path(), state.path(),
-    )).await.unwrap();
+    let read = host
+        .runtime()
+        .execute(request(
+            &format!("cat '{mixed_input}'"),
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
     assert_eq!(read.shell_exit_code, Some(0), "{read:?}");
     assert_eq!(read.stdout.retained, b"fixture\n");
 
-    let write = host.runtime().execute(request(
-        &format!("cat '{mixed_input}' > '{mixed_output}'"), workspace.path(), state.path(),
-    )).await.unwrap();
+    let write = host
+        .runtime()
+        .execute(request(
+            &format!("cat '{mixed_input}' > '{mixed_output}'"),
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
     assert_eq!(write.shell_exit_code, Some(0), "{write:?}");
-    assert_eq!(std::fs::read(nested.join("output.txt")).unwrap(), b"fixture\n");
+    assert_eq!(
+        std::fs::read(nested.join("output.txt")).unwrap(),
+        b"fixture\n"
+    );
 }
 
 #[tokio::test]
 async fn filesystem_builtins_redirections_globs_and_search_are_governed() {
-    let workspace = tempfile::tempdir().unwrap(); let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("a.rs"), "Flint\n").unwrap();
     std::fs::write(workspace.path().join("b.rs"), "Runtime\n").unwrap();
-    let host = LocalHost::open(LocalHostOptions { workspace_root: workspace.path().into(), state_root: state.path().into(), noninteractive: true }).await.unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
 
     let result = host.runtime().execute(request("cat *.rs | sort > combined.txt; cp combined.txt copy.txt; mv copy.txt moved.txt; find . -name '*.txt' -type f", workspace.path(), state.path())).await.unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
-    assert_eq!(std::fs::read(workspace.path().join("combined.txt")).unwrap(), b"Flint\nRuntime\n");
+    assert_eq!(
+        std::fs::read(workspace.path().join("combined.txt")).unwrap(),
+        b"Flint\nRuntime\n"
+    );
     assert!(workspace.path().join("moved.txt").is_file());
-    assert_eq!(String::from_utf8(result.stdout.retained).unwrap(), "./combined.txt\n./moved.txt\n");
+    assert_eq!(
+        String::from_utf8(result.stdout.retained).unwrap(),
+        "./combined.txt\n./moved.txt\n"
+    );
 
-    let result = host.runtime().execute(request("rm moved.txt; test -e moved.txt", workspace.path(), state.path())).await.unwrap();
+    let result = host
+        .runtime()
+        .execute(request(
+            "rm moved.txt; test -e moved.txt",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(result.shell_exit_code, Some(1));
     assert!(!workspace.path().join("moved.txt").exists());
@@ -121,7 +167,11 @@ async fn diff_two_files_emit_unified_output_and_exit_convention() {
 
     let same = host
         .runtime()
-        .execute(request("diff same-a.txt same-b.txt", workspace.path(), state.path()))
+        .execute(request(
+            "diff same-a.txt same-b.txt",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     assert_eq!(same.outcome, ExecutionOutcome::Completed, "{same:?}");
@@ -131,10 +181,18 @@ async fn diff_two_files_emit_unified_output_and_exit_convention() {
 
     let different = host
         .runtime()
-        .execute(request("diff -u before.txt after.txt", workspace.path(), state.path()))
+        .execute(request(
+            "diff -u before.txt after.txt",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
-    assert_eq!(different.outcome, ExecutionOutcome::Completed, "{different:?}");
+    assert_eq!(
+        different.outcome,
+        ExecutionOutcome::Completed,
+        "{different:?}"
+    );
     assert_eq!(different.shell_exit_code, Some(1));
     assert_eq!(
         different.stdout.retained,
@@ -165,7 +223,11 @@ async fn diff_two_files_merge_nearby_changes_into_one_unified_hunk() {
 
     let result = host
         .runtime()
-        .execute(request("diff -u before.txt after.txt", workspace.path(), state.path()))
+        .execute(request(
+            "diff -u before.txt after.txt",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
 
@@ -193,13 +255,20 @@ async fn diff_missing_operand_reports_command_status_two() {
 
     let result = host
         .runtime()
-        .execute(request("diff present.txt missing.txt", workspace.path(), state.path()))
+        .execute(request(
+            "diff present.txt missing.txt",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
 
     assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
     assert_eq!(result.shell_exit_code, Some(2));
-    assert_eq!(result.stderr.retained, b"diff: missing.txt: No such file or directory\n");
+    assert_eq!(
+        result.stderr.retained,
+        b"diff: missing.txt: No such file or directory\n"
+    );
     assert!(result.stdout.retained.is_empty());
 }
 
@@ -231,7 +300,11 @@ async fn du_sh_reports_recursive_workspace_size_in_human_readable_form() {
 
     let small = host
         .runtime()
-        .execute(request("du -sh nested/two.bin", workspace.path(), state.path()))
+        .execute(request(
+            "du -sh nested/two.bin",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     assert_eq!(small.outcome, ExecutionOutcome::Completed, "{small:?}");
@@ -258,16 +331,39 @@ async fn du_defaults_to_postorder_and_summarizes_multiple_targets() {
     .await
     .unwrap();
 
-    let tree = host.runtime().execute(request("du", workspace.path(), state.path())).await.unwrap();
+    let tree = host
+        .runtime()
+        .execute(request("du", workspace.path(), state.path()))
+        .await
+        .unwrap();
     assert_eq!(tree.outcome, ExecutionOutcome::Completed, "{tree:?}");
-    assert_eq!(tree.stdout.retained, b"1\t./Alpha/a\n1\t./Alpha/z\n2\t./Alpha\n1\t./Beta\n3\t.\n");
+    assert_eq!(
+        tree.stdout.retained,
+        b"1\t./Alpha/a\n1\t./Alpha/z\n2\t./Alpha\n1\t./Beta\n3\t.\n"
+    );
 
-    let summary = host.runtime().execute(request("du -s Alpha Beta", workspace.path(), state.path())).await.unwrap();
+    let summary = host
+        .runtime()
+        .execute(request("du -s Alpha Beta", workspace.path(), state.path()))
+        .await
+        .unwrap();
     assert_eq!(summary.outcome, ExecutionOutcome::Completed, "{summary:?}");
     assert_eq!(summary.stdout.retained, b"2\tAlpha\n1\tBeta\n");
 
-    let long_summary = host.runtime().execute(request("du --summarize Alpha Beta", workspace.path(), state.path())).await.unwrap();
-    assert_eq!(long_summary.outcome, ExecutionOutcome::Completed, "{long_summary:?}");
+    let long_summary = host
+        .runtime()
+        .execute(request(
+            "du --summarize Alpha Beta",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        long_summary.outcome,
+        ExecutionOutcome::Completed,
+        "{long_summary:?}"
+    );
     assert_eq!(long_summary.stdout.retained, summary.stdout.retained);
 }
 
@@ -280,7 +376,9 @@ async fn du_denies_a_descendant_before_running_the_builtin() {
     std::fs::write(tree.join("denied.bin"), b"secret").unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let runtime = FlintRuntime::builder()
-        .policy_engine(Arc::new(DenyDuDescendant { requests: requests.clone() }))
+        .policy_engine(Arc::new(DenyDuDescendant {
+            requests: requests.clone(),
+        }))
         .capability_resolver(Arc::new(NoCapabilities))
         .evidence_sink(Arc::new(NoopEvidence))
         .event_sink(Arc::new(NoopEvents))
@@ -288,10 +386,16 @@ async fn du_denies_a_descendant_before_running_the_builtin() {
         .build()
         .unwrap();
 
-    let result = runtime.execute(request("du -sh tree", workspace.path(), state.path())).await.unwrap();
+    let result = runtime
+        .execute(request("du -sh tree", workspace.path(), state.path()))
+        .await
+        .unwrap();
 
     assert_eq!(result.outcome, ExecutionOutcome::Denied, "{result:?}");
-    assert_eq!(result.runtime_error.as_ref().map(|error| &error.code), Some(&ErrorCode::PolicyDenied));
+    assert_eq!(
+        result.runtime_error.as_ref().map(|error| &error.code),
+        Some(&ErrorCode::PolicyDenied)
+    );
     assert!(result.stdout.retained.is_empty());
     assert!(requests.lock().unwrap().iter().any(|request| matches!(
         request,
@@ -322,7 +426,10 @@ async fn du_executes_the_authorized_size_snapshot_without_rewalking() {
         .build()
         .unwrap();
 
-    let result = runtime.execute(request("du -s tree", workspace.path(), state.path())).await.unwrap();
+    let result = runtime
+        .execute(request("du -s tree", workspace.path(), state.path()))
+        .await
+        .unwrap();
 
     assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
     assert_eq!(result.stdout.retained, b"2\ttree\n");
@@ -440,8 +547,10 @@ async fn host_containment_policy_fails_closed_with_a_steer() {
     }
 
     let parent = tempfile::tempdir().unwrap();
-    let workspace = parent.path().join("workspace"); let state = parent.path().join("state");
-    std::fs::create_dir_all(&workspace).unwrap(); std::fs::create_dir_all(&state).unwrap();
+    let workspace = parent.path().join("workspace");
+    let state = parent.path().join("state");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
     std::fs::write(parent.path().join("secret.txt"), "secret").unwrap();
     let runtime = FlintRuntime::builder()
         .policy_engine(std::sync::Arc::new(ContainingPolicy {
@@ -454,11 +563,17 @@ async fn host_containment_policy_fails_closed_with_a_steer() {
         .build()
         .unwrap();
 
-    let result = runtime.execute(request("cat ../secret.txt", &workspace, &state)).await.unwrap();
+    let result = runtime
+        .execute(request("cat ../secret.txt", &workspace, &state))
+        .await
+        .unwrap();
 
     assert_eq!(result.outcome, ExecutionOutcome::Denied);
     let error = result.runtime_error.unwrap();
-    assert!(matches!(error.code, ErrorCode::PolicyDenied | ErrorCode::IoDenied));
+    assert!(matches!(
+        error.code,
+        ErrorCode::PolicyDenied | ErrorCode::IoDenied
+    ));
     assert!(error.steer.is_some());
 }
 
@@ -579,12 +694,16 @@ impl CapabilityResolver for NoCapabilities {
 struct NoopEvidence;
 #[async_trait]
 impl EvidenceSink for NoopEvidence {
-    async fn append(&self, _event: EvidenceEvent) -> Result<(), HostError> { Ok(()) }
+    async fn append(&self, _event: EvidenceEvent) -> Result<(), HostError> {
+        Ok(())
+    }
 }
 struct NoopEvents;
 #[async_trait]
 impl EventSink for NoopEvents {
-    async fn emit(&self, _event: RuntimeEvent) -> Result<(), HostError> { Ok(()) }
+    async fn emit(&self, _event: RuntimeEvent) -> Result<(), HostError> {
+        Ok(())
+    }
 }
 struct MutationRecorder(Arc<Mutex<Vec<WorkspaceMutationEvent>>>);
 #[async_trait]
@@ -610,7 +729,11 @@ async fn mutations_are_reported_in_complete_monotonic_operations() {
         .unwrap();
 
     let result = runtime
-        .execute(request("touch one.txt; echo Flint > two.txt", workspace.path(), state.path()))
+        .execute(request(
+            "touch one.txt; echo Flint > two.txt",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
 
@@ -621,7 +744,9 @@ async fn mutations_are_reported_in_complete_monotonic_operations() {
     assert_eq!(events[1].epoch, 2);
     assert!(events.iter().all(|event| event.complete));
     let canonical_workspace = workspace.path().canonicalize().unwrap();
-    assert!(events.iter().all(|event| event.project_root == canonical_workspace));
+    assert!(events
+        .iter()
+        .all(|event| event.project_root == canonical_workspace));
     assert!(events
         .iter()
         .flat_map(|event| event.paths.iter())
@@ -648,7 +773,11 @@ async fn recursive_operations_never_follow_directory_symlinks() {
 
     let found = host
         .runtime()
-        .execute(request("find . -name secret.txt", workspace.path(), state.path()))
+        .execute(request(
+            "find . -name secret.txt",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     assert_eq!(found.outcome, ExecutionOutcome::Completed, "{found:?}");
@@ -658,7 +787,10 @@ async fn recursive_operations_never_follow_directory_symlinks() {
         .await
         .unwrap();
     assert!(!workspace.path().join("link").exists());
-    assert_eq!(std::fs::read(workspace.path().join("real/secret.txt")).unwrap(), b"safe");
+    assert_eq!(
+        std::fs::read(workspace.path().join("real/secret.txt")).unwrap(),
+        b"safe"
+    );
 }
 
 #[cfg(windows)]
@@ -679,7 +811,11 @@ async fn glob_expansion_renders_windows_paths_with_shell_slashes() {
 
     let result = host
         .runtime()
-        .execute(request("echo CaseDir/*.txt", workspace.path(), state.path()))
+        .execute(request(
+            "echo CaseDir/*.txt",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
 
@@ -705,7 +841,11 @@ async fn glob_expansion_renders_windows_paths_with_shell_slashes() {
 
     let result = host
         .runtime()
-        .execute(request("echo CaseDir/./*.txt", workspace.path(), state.path()))
+        .execute(request(
+            "echo CaseDir/./*.txt",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
 
@@ -715,18 +855,19 @@ async fn glob_expansion_renders_windows_paths_with_shell_slashes() {
     let absolute_workspace = workspace.path().to_string_lossy().replace('\\', "/");
     let result = host
         .runtime()
-        .execute(
-            request(
-                &format!("echo \"{absolute_workspace}/CaseDir/\"*.txt"),
-                workspace.path(),
-                state.path(),
-            ),
-        )
+        .execute(request(
+            &format!("echo \"{absolute_workspace}/CaseDir/\"*.txt"),
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
 
     assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
-    assert_eq!(result.stdout.retained, format!("{absolute_workspace}/CaseDir/Inside.txt\n").as_bytes());
+    assert_eq!(
+        result.stdout.retained,
+        format!("{absolute_workspace}/CaseDir/Inside.txt\n").as_bytes()
+    );
 }
 
 #[tokio::test]
@@ -919,13 +1060,18 @@ fn glob_rejects_outside_junction_candidates_and_missing_tails() {
     std::fs::create_dir_all(&cycle_a).unwrap();
     std::fs::create_dir_all(&cycle_b).unwrap();
     std::fs::write(cycle_a.join("marker.txt"), "a").unwrap();
-    for (link, target) in [(cycle_a.join("back"), &cycle_b), (cycle_b.join("back"), &cycle_a)] {
+    for (link, target) in [
+        (cycle_a.join("back"), &cycle_b),
+        (cycle_b.join("back"), &cycle_a),
+    ] {
         let link = link.to_string_lossy().into_owned();
         let target = target.to_string_lossy().into_owned();
         create_test_junction(link, target);
     }
     assert_eq!(
-        filesystem.glob(&workspace, "CycleA/*/*/marker.txt").unwrap(),
+        filesystem
+            .glob(&workspace, "CycleA/*/*/marker.txt")
+            .unwrap(),
         ["CycleA/back/back/marker.txt"]
     );
 }
@@ -951,9 +1097,21 @@ async fn c29_mutations_honor_double_dash_for_dash_prefixed_paths() {
             .execute(request(command, workspace.path(), state.path()))
             .await
             .unwrap();
-        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{command}: {result:?}");
-        assert_eq!(workspace.path().join(path).is_dir(), is_directory, "{command}");
-        assert_eq!(workspace.path().join(path).is_file(), !is_directory, "{command}");
+        assert_eq!(
+            result.outcome,
+            ExecutionOutcome::Completed,
+            "{command}: {result:?}"
+        );
+        assert_eq!(
+            workspace.path().join(path).is_dir(),
+            is_directory,
+            "{command}"
+        );
+        assert_eq!(
+            workspace.path().join(path).is_file(),
+            !is_directory,
+            "{command}"
+        );
     }
 
     let result = host
@@ -1006,7 +1164,9 @@ async fn c29_touch_timestamp_is_not_a_write_target() {
 async fn c29_touch_updates_read_only_files_and_directories() {
     use std::os::windows::fs::OpenOptionsExt;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+    };
 
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
@@ -1022,8 +1182,12 @@ async fn c29_touch_updates_read_only_files_and_directories() {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
             .unwrap();
-        file.set_times(std::fs::FileTimes::new().set_modified(old).set_accessed(old))
-            .unwrap();
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(old)
+                .set_accessed(old),
+        )
+        .unwrap();
     };
     set_stamp(&readonly);
     set_stamp(&directory);
@@ -1040,7 +1204,11 @@ async fn c29_touch_updates_read_only_files_and_directories() {
     .unwrap();
     let result = host
         .runtime()
-        .execute(request("touch d/readonly d/sub", workspace.path(), state.path()))
+        .execute(request(
+            "touch d/readonly d/sub",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     let readonly_metadata = std::fs::metadata(&readonly).unwrap();
@@ -1055,17 +1223,31 @@ async fn c29_touch_updates_read_only_files_and_directories() {
     std::fs::set_permissions(&readonly, permissions).unwrap();
 
     assert_eq!(result.shell_exit_code, Some(0), "{result:?}");
-    assert!(readonly_after > old, "read-only file was not touched: {readonly_after:?}");
-    assert!(readonly_accessed > old, "read-only file access time was not touched: {readonly_accessed:?}");
-    assert!(directory_after > old, "directory was not touched: {directory_after:?}");
-    assert!(directory_accessed > old, "directory access time was not touched: {directory_accessed:?}");
+    assert!(
+        readonly_after > old,
+        "read-only file was not touched: {readonly_after:?}"
+    );
+    assert!(
+        readonly_accessed > old,
+        "read-only file access time was not touched: {readonly_accessed:?}"
+    );
+    assert!(
+        directory_after > old,
+        "directory was not touched: {directory_after:?}"
+    );
+    assert!(
+        directory_accessed > old,
+        "directory access time was not touched: {directory_accessed:?}"
+    );
     assert_eq!(contents, b"preserve");
 
     let result = host
         .runtime()
-        .execute(
-            request("touch -t 202001020304.05 d/sub", workspace.path(), state.path()),
-        )
+        .execute(request(
+            "touch -t 202001020304.05 d/sub",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     assert_eq!(result.shell_exit_code, Some(0), "{result:?}");
@@ -1113,17 +1295,32 @@ async fn c29_touch_timestamp_failure_and_missing_parent_report_shell_errors() {
     .unwrap();
 
     for (command, target, diagnostic) in [
-        ("touch -t invalid bad-stamp.txt", "bad-stamp.txt", "touch: invalid date format"),
-        ("touch missing-parent/file.txt", "missing-parent/file.txt", "No such file or directory"),
+        (
+            "touch -t invalid bad-stamp.txt",
+            "bad-stamp.txt",
+            "touch: invalid date format",
+        ),
+        (
+            "touch missing-parent/file.txt",
+            "missing-parent/file.txt",
+            "No such file or directory",
+        ),
     ] {
         let result = host
             .runtime()
             .execute(request(command, workspace.path(), state.path()))
             .await
             .unwrap();
-        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{command}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            ExecutionOutcome::Completed,
+            "{command}: {result:?}"
+        );
         assert_eq!(result.shell_exit_code, Some(1));
-        assert!(String::from_utf8_lossy(&result.stderr.retained).contains(diagnostic), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr.retained).contains(diagnostic),
+            "{result:?}"
+        );
         assert!(!workspace.path().join(target).exists());
     }
 }
@@ -1155,32 +1352,75 @@ async fn c29_mutation_matrix_preserves_owned_operand_behavior() {
     assert_eq!(run!("mkdir one").shell_exit_code, Some(1));
     assert_eq!(run!("mkdir no-parent/child").shell_exit_code, Some(1));
     assert!(!workspace.path().join("no-parent").exists());
-    assert_eq!(run!("mkdir -p nested/path").outcome, ExecutionOutcome::Completed);
-    assert_eq!(run!("mkdir -p nested/path").outcome, ExecutionOutcome::Completed);
-    assert_eq!(run!("mkdir --parents long/parents").outcome, ExecutionOutcome::Completed);
+    assert_eq!(
+        run!("mkdir -p nested/path").outcome,
+        ExecutionOutcome::Completed
+    );
+    assert_eq!(
+        run!("mkdir -p nested/path").outcome,
+        ExecutionOutcome::Completed
+    );
+    assert_eq!(
+        run!("mkdir --parents long/parents").outcome,
+        ExecutionOutcome::Completed
+    );
 
-    assert_eq!(run!("touch first.txt second.txt").outcome, ExecutionOutcome::Completed);
+    assert_eq!(
+        run!("touch first.txt second.txt").outcome,
+        ExecutionOutcome::Completed
+    );
     std::fs::write(workspace.path().join("existing.txt"), b"preserve").unwrap();
-    assert_eq!(run!("touch existing.txt").outcome, ExecutionOutcome::Completed);
-    assert_eq!(std::fs::read(workspace.path().join("existing.txt")).unwrap(), b"preserve");
+    assert_eq!(
+        run!("touch existing.txt").outcome,
+        ExecutionOutcome::Completed
+    );
+    assert_eq!(
+        std::fs::read(workspace.path().join("existing.txt")).unwrap(),
+        b"preserve"
+    );
 
-    assert_eq!(run!("rm first.txt second.txt").outcome, ExecutionOutcome::Completed);
+    assert_eq!(
+        run!("rm first.txt second.txt").outcome,
+        ExecutionOutcome::Completed
+    );
     assert!(!workspace.path().join("first.txt").exists());
     assert!(!workspace.path().join("second.txt").exists());
-    assert_eq!(run!("rm -f absent.txt").outcome, ExecutionOutcome::Completed);
-    assert_eq!(run!("rm --force absent-long.txt").outcome, ExecutionOutcome::Completed);
-    assert_eq!(run!("mkdir directory; touch directory/child").outcome, ExecutionOutcome::Completed);
+    assert_eq!(
+        run!("rm -f absent.txt").outcome,
+        ExecutionOutcome::Completed
+    );
+    assert_eq!(
+        run!("rm --force absent-long.txt").outcome,
+        ExecutionOutcome::Completed
+    );
+    assert_eq!(
+        run!("mkdir directory; touch directory/child").outcome,
+        ExecutionOutcome::Completed
+    );
     assert_eq!(run!("rm directory").shell_exit_code, Some(1));
     assert!(workspace.path().join("directory/child").is_file());
     assert_eq!(run!("rm -r directory").outcome, ExecutionOutcome::Completed);
     assert!(!workspace.path().join("directory").exists());
-    assert_eq!(run!("mkdir -p recursive/child; touch recursive/child/file").outcome, ExecutionOutcome::Completed);
-    assert_eq!(run!("rm -rf recursive").outcome, ExecutionOutcome::Completed);
+    assert_eq!(
+        run!("mkdir -p recursive/child; touch recursive/child/file").outcome,
+        ExecutionOutcome::Completed
+    );
+    assert_eq!(
+        run!("rm -rf recursive").outcome,
+        ExecutionOutcome::Completed
+    );
     assert!(!workspace.path().join("recursive").exists());
 
-    for (index, flags) in ["-R", "--recursive", "-fr", "-Rf", "-fR", "--force --recursive"]
-        .into_iter()
-        .enumerate()
+    for (index, flags) in [
+        "-R",
+        "--recursive",
+        "-fr",
+        "-Rf",
+        "-fR",
+        "--force --recursive",
+    ]
+    .into_iter()
+    .enumerate()
     {
         let tree = format!("owned-tree-{index}");
         std::fs::create_dir_all(workspace.path().join(&tree)).unwrap();
@@ -1201,7 +1441,11 @@ async fn c29_mutation_matrix_preserves_owned_operand_behavior() {
         ("touch --bad refused-file", "refused-file"),
     ] {
         let result = run!(command);
-        assert_eq!(result.outcome, ExecutionOutcome::Failed, "{command}: {result:?}");
+        assert_eq!(
+            result.outcome,
+            ExecutionOutcome::Failed,
+            "{command}: {result:?}"
+        );
         assert_eq!(
             result.runtime_error.as_ref().map(|error| &error.code),
             Some(&ErrorCode::UnsupportedOption)

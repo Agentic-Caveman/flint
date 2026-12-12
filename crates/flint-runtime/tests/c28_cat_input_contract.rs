@@ -1,4 +1,4 @@
-﻿//! C28 / D-15 â€” `cat` stdin, special-input, and per-operand failure behavior.
+//! C28 / D-15 â€” `cat` stdin, special-input, and per-operand failure behavior.
 //!
 //! Code Dweller's `cat` is the only reader that accepts more than one operand,
 //! so it is the only one that can show multi-operand continuation at all. Its
@@ -35,8 +35,8 @@ use flint_runtime::evidence::EvidenceEvent;
 use flint_runtime::{
     AuthorizationRequest, CapabilityRequest, CapabilityResolution, CapabilityResolver, EventSink,
     EvidenceSink, ExecutionLimits, ExecutionOutcome, ExecutionRequest, FlintRuntime, HostError,
-    LocalHost, LocalHostOptions, PolicyDecision, PolicyEngine, RuntimeEvent, WorkspaceMutationEvent,
-    WorkspaceMutationSink,
+    LocalHost, LocalHostOptions, PolicyDecision, PolicyEngine, RuntimeEvent,
+    WorkspaceMutationEvent, WorkspaceMutationSink,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -434,13 +434,22 @@ async fn c28_authorization_targets_exactly_the_real_operands_in_order() {
     // This handles Windows 8.3 aliases and macOS /var aliases without
     // accepting any different directory or weakening the ordered operand set.
     for (path, name) in requested.iter().zip(["a.txt", "b.txt", "missing.txt"]) {
-        assert!(path.is_absolute(), "authorization must name an absolute target: {path:?}");
+        assert!(
+            path.is_absolute(),
+            "authorization must name an absolute target: {path:?}"
+        );
         let parent = path.parent().expect("authorized operand has a parent");
-        assert_eq!(parent.canonicalize().expect("authorized parent resolves"), root,
-            "{path:?} escaped the workspace root");
+        assert_eq!(
+            parent.canonicalize().expect("authorized parent resolves"),
+            root,
+            "{path:?} escaped the workspace root"
+        );
         assert_eq!(path.file_name().unwrap(), name);
         if name != "missing.txt" {
-            assert_eq!(path.canonicalize().unwrap(), root.join(name).canonicalize().unwrap());
+            assert_eq!(
+                path.canonicalize().unwrap(),
+                root.join(name).canonicalize().unwrap()
+            );
         } else {
             assert!(!path.exists(), "missing operand unexpectedly exists");
         }

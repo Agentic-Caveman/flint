@@ -32,13 +32,21 @@ pub(crate) fn disk_space_kib(path: &Path) -> Result<(u64, u64, u64), std::io::Er
     let stats = unsafe { stats.assume_init() };
     let size = u128::from(stats.f_frsize);
     let kib = |blocks| u64::try_from(u128::from(blocks) * size / 1024).unwrap_or(u64::MAX);
-    Ok((kib(stats.f_blocks), kib(stats.f_blocks.saturating_sub(stats.f_bfree)), kib(stats.f_bavail)))
+    Ok((
+        kib(stats.f_blocks),
+        kib(stats.f_blocks.saturating_sub(stats.f_bfree)),
+        kib(stats.f_bavail),
+    ))
 }
 
 #[cfg(unix)]
 pub(super) fn terminate_owned_pid(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else { return false; };
-    if pid <= 0 { return false; }
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
     // Ownership invariant: the registry holds its lock and has verified this positive owned child PID; never signal a group or arbitrary PID here.
     unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
 }
