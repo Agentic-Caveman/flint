@@ -67,4 +67,4 @@ jobs:
         shell: bash
         run: |
           rustup run "$RUST_TOOLCHAIN" rustc -vV
-          rustup run "$RUST_TOOLCHAIN" cargo test --workspace --locked
+          rustup run "$RUST_TOOLCHAIN" cargo test --workspace --locked --no-fail-fast
