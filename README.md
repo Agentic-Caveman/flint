@@ -105,6 +105,16 @@ Symbol Intelligence and its stdio/MCP adapters live on the
 [Symbol Intelligence integration branch](https://github.com/Agentic-Caveman/flint/tree/codex/flint-symbol-intelligence-plan).
 The Windows x64 preview from `main` ships the standalone CLI.
 
+## Continuous integration
+
+[![Standalone CI](https://github.com/Agentic-Caveman/flint/actions/workflows/standalone-ci.yml/badge.svg?event=pull_request)](https://github.com/Agentic-Caveman/flint/actions/workflows/standalone-ci.yml)
+
+Pull requests require DCO sign-off, formatting for changed Rust files, and
+successful compilation and workspace tests on Windows x64, Linux x64 and
+macOS ARM64. The separate manual qualification workflow runs the public
+foundation checks and curated Bash comparison. See
+[CONTRIBUTING.md](./CONTRIBUTING.md#continuous-integration) for details.
+
 ## Build from source
 
 Build the current foundation with Rust 1.85 or newer.
