@@ -33,6 +33,37 @@ pub struct FetchRequest {
 }
 
 pub async fn send(execution_id: &str, request: &FetchRequest, limit: u64, policy: &dyn PolicyEngine) -> Result<FetchResponse, FlintError> {
+    send_with_options(execution_id, request, limit, policy, TransferOptions::default(), &mut TransferReport::default())
+        .await.map(|(response, _)| response)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TransferOptions {
+    pub follow_redirects: bool,
+    pub explicit_method: bool,
+    pub implicit_content_type: bool,
+    pub collect_heads: bool,
+}
+
+impl Default for TransferOptions {
+    fn default() -> Self {
+        Self { follow_redirects: true, explicit_method: false, implicit_content_type: false, collect_heads: false }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TransferReport {
+    pub status: u16,
+    pub content_type: String,
+    pub size: usize,
+    pub content_length: Option<u64>,
+}
+
+pub(crate) async fn send_with_options(
+    execution_id: &str, request: &FetchRequest, limit: u64, policy: &dyn PolicyEngine,
+    options: TransferOptions,
+    report: &mut TransferReport,
+) -> Result<(FetchResponse, Vec<u8>), FlintError> {
     let mut url = Url::parse(&request.url).map_err(|error| FlintError::new(ErrorCode::NetworkDenied, error.to_string()))?;
     let initial_origin = url.origin();
     // No ambient proxy. Every URL is validated and authorized here, and
@@ -42,7 +73,6 @@ pub async fn send(execution_id: &str, request: &FetchRequest, limit: u64, policy
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(request.timeout)
         .build().map_err(network_error)?;
     let host = url.host_str().unwrap_or_default().to_string();
     let mut method = if request.head_only { reqwest::Method::HEAD } else {
@@ -51,18 +81,35 @@ pub async fn send(execution_id: &str, request: &FetchRequest, limit: u64, policy
     };
     let mut body = request.body.clone();
     let mut authorized_urls = Vec::new();
+    let mut heads = Vec::new();
+    let started = std::time::Instant::now();
     for _ in 0..=10 {
         validate_url(&url)?;
         authorize(execution_id, &url, policy).await?;
         authorized_urls.push(url.as_str().to_string());
-        let mut outbound = client.request(method.clone(), url.clone());
+        let remaining = request.timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(FlintError::new(ErrorCode::ExecutionFailed, "fetch request timed out")
+                .construct("fetch").with_shell_exit_code(28));
+        }
+        let mut outbound = client.request(method.clone(), url.clone()).timeout(remaining);
         for (name, value) in &request.headers {
             if url.origin() != initial_origin && name.eq_ignore_ascii_case("cookie") { continue; }
+            if body.is_none() && options.implicit_content_type && name.eq_ignore_ascii_case("content-type") { continue; }
             outbound = outbound.header(name.as_str(), value.as_str());
         }
         if let Some(bytes) = &body { outbound = outbound.body(bytes.clone()); }
         let response = outbound.send().await.map_err(network_error)?;
-        if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        report.status = response.status().as_u16();
+        report.content_type = response.headers().get(reqwest::header::CONTENT_TYPE)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+            .unwrap_or_default();
+        report.content_length = response.content_length();
+        report.size = 0;
+        if options.collect_heads {
+            append_response_head(&mut heads, &response);
+        }
+        if options.follow_redirects && matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             if let Some(location) = response
                 .headers()
                 .get(LOCATION)
@@ -72,7 +119,9 @@ pub async fn send(execution_id: &str, request: &FetchRequest, limit: u64, policy
             {
                 if let Ok(target) = url.join(location) {
                     if !matches!(response.status().as_u16(), 307 | 308) {
-                        method = if request.head_only { reqwest::Method::HEAD } else { reqwest::Method::GET };
+                        if !options.explicit_method {
+                            method = if request.head_only { reqwest::Method::HEAD } else { reqwest::Method::GET };
+                        }
                         body = None;
                     }
                     url = target;
@@ -96,18 +145,24 @@ pub async fn send(execution_id: &str, request: &FetchRequest, limit: u64, policy
         if !request.head_only {
             let mut stream = response.bytes_stream();
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(network_error)?;
+                let chunk = chunk.map_err(|error| {
+                    let timed_out = error.is_timeout();
+                    let error = network_error(error);
+                    if timed_out { error } else { error.with_shell_exit_code(18) }
+                })?;
                 let remaining = limit.saturating_sub(bytes.len() as u64);
                 let take = usize::try_from(remaining).unwrap_or(usize::MAX);
                 if chunk.len() > take {
                     bytes.extend_from_slice(&chunk[..take]);
+                    report.size = bytes.len();
                     truncated = true;
                     break;
                 }
                 bytes.extend_from_slice(&chunk);
+                report.size = bytes.len();
             }
         }
-        return Ok(FetchResponse {
+        return Ok((FetchResponse {
             bytes,
             method: if request.head_only { "HEAD".into() } else { request.method.clone() },
             status,
@@ -116,9 +171,35 @@ pub async fn send(execution_id: &str, request: &FetchRequest, limit: u64, policy
             final_url: url.to_string(),
             authorized_urls,
             truncated,
-        });
+        }, heads));
     }
-    Err(FlintError::new(ErrorCode::ExecutionFailed, "redirect limit exceeded").construct("fetch"))
+    Err(FlintError::new(ErrorCode::ExecutionFailed, "redirect limit exceeded")
+        .construct("fetch").with_shell_exit_code(47))
+}
+
+fn append_response_head(target: &mut Vec<u8>, response: &reqwest::Response) {
+    let version = match response.version() {
+        reqwest::Version::HTTP_09 => "0.9",
+        reqwest::Version::HTTP_10 => "1.0",
+        reqwest::Version::HTTP_2 => "2",
+        reqwest::Version::HTTP_3 => "3",
+        _ => "1.1",
+    };
+    let status = response.status();
+    let reason = status.canonical_reason().unwrap_or_default();
+    let status_line = if matches!(version, "2" | "3") {
+        format!("HTTP/{version} {}\r\n", status.as_u16())
+    } else {
+        format!("HTTP/{version} {} {reason}\r\n", status.as_u16())
+    };
+    target.extend_from_slice(status_line.as_bytes());
+    for (name, value) in response.headers() {
+        target.extend_from_slice(name.as_str().as_bytes());
+        target.extend_from_slice(b": ");
+        target.extend_from_slice(value.as_bytes());
+        target.extend_from_slice(b"\r\n");
+    }
+    target.extend_from_slice(b"\r\n");
 }
 
 fn validate_url(url: &Url) -> Result<(), FlintError> {
@@ -136,12 +217,14 @@ async fn authorize(execution_id: &str, url: &Url, policy: &dyn PolicyEngine) -> 
 }
 
 fn network_error(error: reqwest::Error) -> FlintError {
-    let message = if error.is_timeout() {
+    let timed_out = error.is_timeout();
+    let message = if timed_out {
         format!("fetch request timed out: {error}")
     } else {
         error.to_string()
     };
     FlintError::new(ErrorCode::ExecutionFailed, message).construct("fetch")
+        .with_shell_exit_code(if timed_out { 28 } else { 7 })
 }
 
 #[cfg(test)]

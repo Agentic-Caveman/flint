@@ -186,7 +186,9 @@ async fn execute(cli: Cli) -> Result<i32, (i32, String)> {
                     use std::io::Write;
                     let _ = std::io::stderr().write_all(&result.stderr.retained);
                 }
-                if let Some(error) = &result.runtime_error {
+                if let Some(error) = result.runtime_error.as_ref().filter(|error| {
+                    error.shell_exit_code.is_none() || result.stderr.observed_bytes == 0
+                }) {
                     eprintln!("{error}");
                 }
             }

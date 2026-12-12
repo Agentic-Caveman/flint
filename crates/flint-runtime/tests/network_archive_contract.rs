@@ -534,6 +534,33 @@ async fn c52_include_and_fail_modes_route_headers_and_output() {
     assert_eq!(evidence.fields["responseBytes"], serde_json::json!(7));
 }
 
+#[tokio::test]
+async fn phase1_curl_clusters_publish_headers_and_render_bounded_write_out() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    }).await.unwrap();
+    let (url, server) = serve_once(response(
+        "200 OK", &["Content-Length: 2", "Content-Type: text/plain", "Connection: close"], b"OK",
+    )).await;
+
+    let result = host.runtime().execute(request(
+        format!("curl -sSDheaders.txt -obody.txt -w '%{{http_code}} %{{size_download}} %{{content_type}}' {url}"),
+        workspace.path(), state.path(),
+    )).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    server.await.unwrap();
+    assert_eq!(result.stdout.retained, b"200 2 text/plain");
+    assert!(result.stderr.retained.is_empty());
+    assert_eq!(std::fs::read(workspace.path().join("body.txt")).unwrap(), b"OK");
+    let headers = std::fs::read_to_string(workspace.path().join("headers.txt")).unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers:?}");
+    assert!(headers.contains("content-type: text/plain\r\n"), "{headers:?}");
+}
+
 async fn serve_routes(
     routes: Vec<(&'static str, Vec<u8>)>,
 ) -> (String, tokio::task::JoinHandle<Vec<String>>) {

@@ -30,6 +30,154 @@ use windows_sys::Win32::System::Threading::{
 
 pub const OWNERSHIP_INVARIANT: &str = "every spawned child belongs to the Flint-owned Job Object";
 
+pub(crate) fn publish_file(
+    source: &[u16],
+    destination: &[u16],
+    replace: bool,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    if source.last() != Some(&0) || destination.last() != Some(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unterminated Windows path",
+        ));
+    }
+    let mut flags = MOVEFILE_WRITE_THROUGH;
+    if replace {
+        flags |= MOVEFILE_REPLACE_EXISTING;
+    }
+    // Ownership invariant: both pointers name NUL-terminated buffers borrowed for this call.
+    let status = unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) };
+    if status == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[link(name = "kernel32")]
+// Ownership invariant: the caller supplies lengths bounded by the borrowed UTF-16 slices.
+unsafe extern "system" {
+    fn CompareStringOrdinal(
+        left: *const u16,
+        left_len: i32,
+        right: *const u16,
+        right_len: i32,
+        ignore_case: i32,
+    ) -> i32;
+}
+
+pub(crate) fn windows_ordinal_equal(left: &[u16], right: &[u16]) -> bool {
+    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+    else {
+        return false;
+    };
+    // Ownership invariant: both pointers and lengths are from live borrowed slices.
+    let order =
+        unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) };
+    order == 2
+}
+
+fn file_information(
+    file: &std::fs::File,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // Ownership invariant: file owns this live handle, and info is writable for the duration of the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+pub(crate) fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    let info = file_information(file)?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+pub(crate) fn file_link_count(file: &std::fs::File) -> std::io::Result<u32> {
+    Ok(file_information(file)?.nNumberOfLinks)
+}
+
+pub(crate) fn canonical_file_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut buffer = vec![0u16; 512];
+    loop {
+        // Ownership invariant: the file handle stays live and buffer is writable for the advertised length.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        if written == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if written < buffer.len() {
+            return Ok(OsString::from_wide(&buffer[..written]).into());
+        }
+        buffer.resize(written + 1, 0);
+    }
+}
+
+pub(crate) fn delete_on_close(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // Ownership invariant: the live file handle and disposition buffer remain valid during the call.
+    let status = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if status == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn retain_on_close(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfoEx, SetFileInformationByHandle, FILE_DISPOSITION_FLAG_ON_CLOSE,
+        FILE_DISPOSITION_INFO_EX,
+    };
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_ON_CLOSE,
+    };
+    // Ownership invariant: the creation handle and disposition buffer stay alive throughout the call.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&disposition as *const FILE_DISPOSITION_INFO_EX).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    } == 0
+    {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 pub async fn run(
     spec: ProcessSpec,
     cancel: &mut oneshot::Receiver<()>,

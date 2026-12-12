@@ -30,6 +30,25 @@ fn main() {
             thread::sleep(Duration::from_secs(60));
         }
         Some("hold-child") => thread::sleep(Duration::from_secs(60)),
+        Some("read-file") => {
+            let path = args.next().expect("file to open");
+            let bytes = std::fs::read(path).expect("redirect target opens before child runs");
+            let payload = args.next().expect("expected bytes or empty string");
+            assert_eq!(bytes, payload.as_bytes());
+            println!("captured");
+        }
+        Some("write-file") => {
+            let path = args.next().expect("redirect target");
+            assert!(std::fs::read(&path).expect("placeholder").is_empty());
+            std::fs::write(path, b"child update").expect("update placeholder");
+            println!("captured");
+        }
+        Some("hold-visible-output") => {
+            let path = args.next().expect("redirect target");
+            assert!(std::fs::read(path).expect("placeholder").is_empty());
+            std::fs::write(args.next().expect("ready path"), b"ready").expect("signal parent");
+            thread::sleep(Duration::from_secs(30));
+        }
         _ => std::process::exit(64),
     }
 }

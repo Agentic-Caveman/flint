@@ -144,6 +144,12 @@ pub trait CapabilityResolver: Send + Sync {
         CapabilityProbe::Unknown
     }
 
+    /// Return the pinned executable for an already-approved command without
+    /// resolving it, requesting a capability, or searching PATH.
+    fn approved_executable_path(&self, _command: &str) -> Option<PathBuf> {
+        None
+    }
+
     /// C56: PATH evidence for the capability-required classification. A real
     /// executable that merely lacks a manifest entry is requestable
     /// (`CapabilityRequired`), not unknown. The default is `None`; the local

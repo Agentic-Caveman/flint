@@ -119,11 +119,11 @@ cargo run -p flint-cli -- run "echo hello" --cwd .
 
 ## Optional timing and Bash checks
 
-Ordinary tests verify the sleep clamp with a controllable clock. The real-time
-five-minute check is ignored by default, including during relocation. Run it explicitly:
+Ordinary tests verify sleep deadlines with a controllable clock and check that
+overlong requests report the duration limit immediately. Run the latter check directly:
 
 ```text
-cargo test -p flint-runtime --test c38_c42_c43_parity ref_c43_06_sleep_clamp_300_executed_for_real -- --ignored --exact
+cargo test -p flint-runtime --test c38_c42_c43_parity overlong_sleep_reports_the_limit_without_waiting -- --exact
 ```
 
 The comparison against a real Bash executable is intentionally ignored during

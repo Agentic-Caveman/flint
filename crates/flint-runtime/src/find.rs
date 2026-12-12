@@ -29,7 +29,7 @@
 //! traversal visits entries in sorted order per directory for determinism.
 
 use crate::filesystem::FileSystem;
-use flint_core::{ErrorCode, FlintError, Steer};
+use flint_core::{ErrorCode, FlintError, IoFailure, Steer};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -51,7 +51,7 @@ pub enum FindPredicate {
     Type(char),
     Mtime(std::cmp::Ordering, u64),
     Mmin(std::cmp::Ordering, u64),
-    Size(std::cmp::Ordering, u64),
+    Size(std::cmp::Ordering, u64, u64),
     /// Strictly newer than this instant (`-newermt`). Resolved in the host's
     /// local timezone at parse time.
     NewerMt(SystemTime),
@@ -520,12 +520,16 @@ impl<'a> FindParser<'a> {
 
         let mut max_depth = None;
         let mut saw_action = false;
-        let expr = parse_or(
-            &mut self,
-            &mut max_depth,
-            &mut saw_action,
-            false,
-        )?;
+        let expr = if self.peek().is_none() {
+            FindExpr::True
+        } else {
+            parse_or(
+                &mut self,
+                &mut max_depth,
+                &mut saw_action,
+                false,
+            )?
+        };
         if let Some(trailing) = self.peek() {
             let message = if trailing.starts_with('-') || trailing == ")" {
                 format!("find: unexpected argument '{trailing}' after the expression")
@@ -693,12 +697,12 @@ fn parse_primary(
             let count: u64 = digits.parse().map_err(|_| {
                 FlintError::new(ErrorCode::ExecutionFailed, format!("find: invalid -size value {value}"))
             })?;
-            let bytes = match unit {
-                "" | "b" => count * 512,
-                "c" => count,
-                "k" => count * 1024,
-                "M" => count * 1024 * 1024,
-                "G" => count * 1024 * 1024 * 1024,
+            let unit_bytes = match unit {
+                "" | "b" => 512,
+                "c" => 1,
+                "k" => 1024,
+                "M" => 1024 * 1024,
+                "G" => 1024 * 1024 * 1024,
                 other => {
                     return Err(FlintError::new(
                         ErrorCode::UnsupportedConstruct,
@@ -706,7 +710,7 @@ fn parse_primary(
                     ))
                 }
             };
-            Ok(FindExpr::Predicate(FindPredicate::Size(ordering, bytes)))
+            Ok(FindExpr::Predicate(FindPredicate::Size(ordering, count, unit_bytes)))
         }
         "-exec" | "-execdir" | "-delete" | "-ok" => Err(FlintError::new(
             ErrorCode::PolicyDenied,
@@ -809,35 +813,28 @@ impl FindEval<'_> {
             // modified 2.7 days ago counts as 2 days old.
             FindPredicate::Mtime(ordering, days) => {
                 age_in(self.entry.modified, self.now, 86_400)
-                    .unwrap_or(0)
-                    .cmp(days)
-                    == *ordering
+                    .is_some_and(|age| age.cmp(&i128::from(*days)) == *ordering)
             }
-            // Minutes compare elapsed time at full precision on this host's
-            // reference (pinned against Git Bash findutils 4.10): `+n`/`-n`
-            // test raw elapsed time against n*60, bare `n` selects the
-            // whole-minute window ending at n.
             FindPredicate::Mmin(ordering, minutes) => {
-                let Some(age) = self
-                    .entry
-                    .modified
-                    .and_then(|modified| self.now.duration_since(modified).ok())
-                else {
-                    return false;
-                };
-                let upper = std::time::Duration::from_secs(minutes.saturating_mul(60));
-                let lower = upper.saturating_sub(std::time::Duration::from_secs(60));
-                match ordering {
-                    std::cmp::Ordering::Greater => age > upper,
-                    std::cmp::Ordering::Less => age < upper,
-                    std::cmp::Ordering::Equal => age >= lower && age < upper,
-                }
+                const NANOS_PER_MINUTE: i128 = 60_000_000_000;
+                let upper = i128::from(*minutes) * NANOS_PER_MINUTE;
+                signed_age_nanos(self.entry.modified, self.now).is_some_and(|age| {
+                    match ordering {
+                        std::cmp::Ordering::Greater => age > upper,
+                        std::cmp::Ordering::Less => age < upper,
+                        std::cmp::Ordering::Equal => (upper - NANOS_PER_MINUTE..upper).contains(&age),
+                    }
+                })
             }
-            FindPredicate::Size(ordering, bytes) => {
-                if self.entry.is_dir {
-                    return false;
-                }
-                self.entry.len.cmp(bytes) == *ordering
+            FindPredicate::Size(ordering, count, unit_bytes) => {
+                // Git Bash findutils reports Windows directories as zero-size,
+                // even when the filesystem metadata exposes their allocation.
+                let size = if cfg!(windows) && self.entry.is_dir {
+                    0
+                } else {
+                    self.entry.len
+                };
+                size.div_ceil(*unit_bytes).cmp(count) == *ordering
             }
             // STRICTLY newer: a file stamped at the exact threshold instant is
             // not selected, matching the reference on the boundary. An entry
@@ -849,10 +846,16 @@ impl FindEval<'_> {
     }
 }
 
-fn age_in(modified: Option<SystemTime>, now: SystemTime, unit_secs: u64) -> Option<u64> {
-    now.duration_since(modified?)
-        .ok()
-        .map(|age| age.as_secs() / unit_secs)
+fn age_in(modified: Option<SystemTime>, now: SystemTime, unit_secs: u64) -> Option<i128> {
+    signed_age_nanos(modified, now)
+        .map(|age| age.div_euclid(i128::from(unit_secs) * 1_000_000_000))
+}
+
+fn signed_age_nanos(modified: Option<SystemTime>, now: SystemTime) -> Option<i128> {
+    match now.duration_since(modified?) {
+        Ok(age) => i128::try_from(age.as_nanos()).ok(),
+        Err(error) => i128::try_from(error.duration().as_nanos()).ok().map(|age| -age),
+    }
 }
 
 /// `find`-style glob over a single string: `*`, `?`, `[set]`, `[a-c]`,
@@ -936,11 +939,45 @@ pub fn run_find(
     cwd: &Path,
     validated: &ValidatedFind,
 ) -> Result<Vec<u8>, FlintError> {
+    walk_starts(fs, cwd, validated, |_, error| Err(error))
+}
+
+pub(crate) fn run_find_command(
+    fs: &FileSystem,
+    cwd: &Path,
+    validated: &ValidatedFind,
+) -> Result<(Vec<u8>, Vec<u8>), FlintError> {
+    let mut diagnostics = Vec::new();
+    let output = walk_starts(fs, cwd, validated, |start, error| {
+        let reason = match (&error.code, error.io_failure) {
+            (ErrorCode::ExecutionFailed, Some(IoFailure::NotFound)) => "No such file or directory",
+            (ErrorCode::ExecutionFailed, Some(IoFailure::NotADirectory)) => "Not a directory",
+            (ErrorCode::ExecutionFailed, Some(IoFailure::PermissionDenied)) => "Permission denied",
+            _ => return Err(error),
+        };
+        diagnostics.extend_from_slice(format!("find: '{start}': {reason}\n").as_bytes());
+        Ok(())
+    })?;
+    Ok((output, diagnostics))
+}
+
+fn walk_starts(
+    fs: &FileSystem,
+    cwd: &Path,
+    validated: &ValidatedFind,
+    mut start_error: impl FnMut(&str, FlintError) -> Result<(), FlintError>,
+) -> Result<Vec<u8>, FlintError> {
     let now = SystemTime::now();
     let mut out = Vec::new();
     for start in &validated.starts {
-        let trimmed = start.trim_end_matches(['/', '\\']);
-        walk(fs, cwd, trimmed, 0, validated, now, &mut out)?;
+        let metadata = match fs.metadata(cwd, Path::new(start)) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                start_error(start, error)?;
+                continue;
+            }
+        };
+        walk(fs, cwd, start, metadata, 0, validated, now, &mut out)?;
     }
     Ok(out)
 }
@@ -949,14 +986,12 @@ fn walk(
     fs: &FileSystem,
     cwd: &Path,
     display: &str,
+    metadata: std::fs::Metadata,
     depth: usize,
     validated: &ValidatedFind,
     now: SystemTime,
     out: &mut Vec<u8>,
 ) -> Result<(), FlintError> {
-    // Operational failures propagate unchanged, so the C09 envelope keeps the
-    // error class and IoFailure reason the broker typed them with.
-    let metadata = fs.metadata(cwd, Path::new(display))?;
     let is_dir = metadata.is_dir();
     let owned_name = Path::new(display)
         .file_name()
@@ -985,14 +1020,24 @@ fn walk(
         return Ok(());
     }
     let mut entries = fs.read_dir(cwd, Path::new(display))?;
+    #[cfg(windows)]
+    entries.sort_by_cached_key(|entry| {
+        entry
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    });
+    #[cfg(not(windows))]
     entries.sort();
     for child in entries {
         let name = child
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let child_display = format!("{display}/{name}");
-        walk(fs, cwd, &child_display, depth + 1, validated, now, out)?;
+        let separator = if display.ends_with(['/', '\\']) { "" } else { "/" };
+        let child_display = format!("{display}{separator}{name}");
+        let metadata = fs.metadata(cwd, Path::new(&child_display))?;
+        walk(fs, cwd, &child_display, metadata, depth + 1, validated, now, out)?;
     }
     Ok(())
 }
@@ -1000,6 +1045,96 @@ fn walk(
 #[cfg(test)]
 mod newermt_tests {
     use super::*;
+
+    #[test]
+    fn age_units_floor_both_past_and_future_instants() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100_000);
+        assert_eq!(
+            age_in(Some(now - std::time::Duration::from_secs(61)), now, 60),
+            Some(1)
+        );
+        assert_eq!(
+            age_in(Some(now + std::time::Duration::from_secs(1)), now, 60),
+            Some(-1)
+        );
+        assert_eq!(
+            age_in(Some(now + std::time::Duration::from_secs(61)), now, 60),
+            Some(-2)
+        );
+    }
+
+    #[test]
+    fn mmin_uses_signed_elapsed_windows_at_exact_boundaries() {
+        fn matches(
+            now: SystemTime,
+            modified: SystemTime,
+            ordering: std::cmp::Ordering,
+            minutes: u64,
+        ) -> bool {
+            let mut output = Vec::new();
+            FindEval {
+                entry: FindEntry {
+                    display: "f",
+                    file_name: "f",
+                    is_dir: false,
+                    len: 1,
+                    modified: Some(modified),
+                },
+                now,
+                pruned: false,
+                out: &mut output,
+            }
+            .predicate(&FindPredicate::Mmin(ordering, minutes))
+        }
+
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let exact_minute_ago = now - std::time::Duration::from_secs(60);
+        let one_second_future = now + std::time::Duration::from_secs(1);
+
+        assert!(matches(
+            now,
+            now - std::time::Duration::from_secs(30),
+            std::cmp::Ordering::Equal,
+            1
+        ));
+        assert!(!matches(
+            now,
+            now - std::time::Duration::from_secs(30),
+            std::cmp::Ordering::Equal,
+            0
+        ));
+        assert!(matches(
+            now,
+            now - std::time::Duration::from_secs(30),
+            std::cmp::Ordering::Greater,
+            0
+        ));
+        assert!(!matches(now, now, std::cmp::Ordering::Equal, 0));
+        assert!(!matches(
+            now,
+            exact_minute_ago,
+            std::cmp::Ordering::Equal,
+            1
+        ));
+        assert!(matches(
+            now,
+            exact_minute_ago,
+            std::cmp::Ordering::Equal,
+            2
+        ));
+        assert!(matches(
+            now,
+            one_second_future,
+            std::cmp::Ordering::Less,
+            0
+        ));
+        assert!(matches(
+            now,
+            one_second_future,
+            std::cmp::Ordering::Equal,
+            0
+        ));
+    }
 
     fn parse(args: &[&str]) -> Result<ValidatedFind, FlintError> {
         parse_find(&args.iter().map(|word| word.to_string()).collect::<Vec<_>>())

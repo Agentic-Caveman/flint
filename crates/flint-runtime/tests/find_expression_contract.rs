@@ -5,7 +5,7 @@
 //! Flint-sorted and listings are asserted exactly.
 
 use flint_runtime::{ExecutionRequest, ExecutionLimits, ExecutionOutcome, LocalHost, LocalHostOptions};
-use flint_core::{ErrorCode, IoFailure};
+use flint_core::ErrorCode;
 use flint_runtime::find::{parse_find, FindExpr, FindPredicate};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -305,20 +305,28 @@ async fn time_windows_follow_the_pinned_reference_arithmetic() {
     };
     stamp("old.txt", now - Duration::from_secs(3 * 86_400 + 3_600));
     stamp("fresh.txt", now - Duration::from_secs(30));
+    stamp("future.txt", now + Duration::from_secs(86_400));
     let (host, _state_guard) = host_for(workspace.path()).await;
 
-    // Days truncate FIRST: 3d+1h is 3 whole days. Minutes compare elapsed
-    // time at full precision (pinned reference arithmetic).
+    // Day tests floor signed age. Minute tests use intervals and exact bounds.
     for (name, expr, expected) in [
+        ("fresh.txt", "-mtime 0", true),
         ("fresh.txt", "-mtime +2", false),
         ("old.txt", "-mtime +2", true),
         ("old.txt", "-mtime +3", false),
+        ("future.txt", "-mtime 0", false),
+        ("future.txt", "-mtime -1", true),
+        ("future.txt", "-mtime +0", false),
         ("fresh.txt", "-mmin -1", true),
-        ("fresh.txt", "-mmin +0", true), // any positive elapsed time exceeds 0 minutes
+        ("fresh.txt", "-mmin +0", true),
         ("fresh.txt", "-mmin +1", false),
-        ("fresh.txt", "-mmin 1", true), // bare n = the whole-minute window ending at n
+        ("fresh.txt", "-mmin 0", false),
+        ("fresh.txt", "-mmin 1", true),
         ("fresh.txt", "-mmin 2", false),
         ("old.txt", "-mmin +30", true),
+        ("future.txt", "-mmin -360", true),
+        ("future.txt", "-mmin +360", false),
+        ("future.txt", "-mmin 0", false),
     ] {
         let result = host
             .runtime()
@@ -336,6 +344,153 @@ async fn time_windows_follow_the_pinned_reference_arithmetic() {
             "{name} {expr} -> {got:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn size_predicates_compare_gnu_rounded_up_units() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    for (name, size) in [
+        ("empty", 0),
+        ("one", 1),
+        ("two", 2),
+        ("five", 5),
+        ("block", 512),
+        ("over-block", 513),
+        ("under-kib", 1023),
+        ("kib", 1024),
+        ("over-kib", 1025),
+    ] {
+        std::fs::write(workspace.path().join(name), vec![b'x'; size]).unwrap();
+    }
+    let (host, _state_guard) = host_for(workspace.path()).await;
+
+    for (expr, expected) in [
+        ("-size 1c", "./one\n"),
+        ("-size +1c", "./block\n./five\n./kib\n./over-block\n./over-kib\n./two\n./under-kib\n"),
+        ("-size -1c", "./empty\n"),
+        ("-size 1", "./block\n./five\n./one\n./two\n"),
+        ("-size -1", "./empty\n"),
+        ("-size 1k", "./block\n./five\n./kib\n./one\n./over-block\n./two\n./under-kib\n"),
+        ("-size 2k", "./over-kib\n"),
+    ] {
+        let result = host
+            .runtime()
+            .execute(request(
+                &format!("find . -maxdepth 1 -type f {expr} | sort"),
+                workspace.path(),
+                state.path(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(result.stdout.retained).unwrap(),
+            expected,
+            "{expr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn find_defaults_to_print_and_preserves_start_path_spelling() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join("d/sub")).unwrap();
+    let (host, _state_guard) = host_for(workspace.path()).await;
+
+    let bare = host
+        .runtime()
+        .execute(request("find", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    let explicit = host
+        .runtime()
+        .execute(request("find .", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(bare.shell_exit_code, Some(0), "{bare:?}");
+    assert_eq!(bare.stdout.retained, explicit.stdout.retained);
+
+    for (script, expected) in [
+        ("find d/ -maxdepth 0", "d/\n"),
+        ("find d// -maxdepth 0", "d//\n"),
+    ] {
+        let result = host
+            .runtime()
+            .execute(request(script, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(result.stdout.retained).unwrap(),
+            expected,
+            "{script}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn find_orders_windows_entries_case_insensitively() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let directory = workspace.path().join("d");
+    std::fs::create_dir(&directory).unwrap();
+    for name in ["B.TXT", "a.txt", ".hidden", "f"] {
+        std::fs::write(directory.join(name), b"x").unwrap();
+    }
+    let (host, _state_guard) = host_for(workspace.path()).await;
+    let result = host
+        .runtime()
+        .execute(request("find d -type f", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(result.stdout.retained).unwrap(),
+        "d/.hidden\nd/a.txt\nd/B.TXT\nd/f\n"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn size_predicates_include_directories_with_zero_reported_size() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let directory = workspace.path().join("d");
+    std::fs::create_dir_all(directory.join("sub")).unwrap();
+    std::fs::create_dir(directory.join("emptydir")).unwrap();
+    for (name, size) in [
+        ("a.txt", 5),
+        ("empty", 0),
+        ("tool.exe", 512),
+        ("readonly", 1),
+        ("with space", 1025),
+        (".hidden", 3),
+        ("old.txt", 1024),
+        ("future.txt", 513),
+        ("recent.txt", 1023),
+    ] {
+        std::fs::write(directory.join(name), vec![b'x'; size]).unwrap();
+    }
+    std::fs::write(directory.join("sub/b.txt"), b"xx").unwrap();
+    assert_eq!(std::fs::metadata(directory.join("emptydir")).unwrap().len(), 0);
+    assert!(
+        std::fs::metadata(&directory).unwrap().len() > 0,
+        "the fixture must expose the Windows directory allocation size"
+    );
+    let (host, _state_guard) = host_for(workspace.path()).await;
+    let result = host
+        .runtime()
+        .execute(request(
+            "find d -maxdepth 1 -size -1 | sort",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(result.stdout.retained).unwrap(),
+        "d\nd/empty\nd/emptydir\nd/sub\n"
+    );
 }
 
 #[tokio::test]
@@ -543,7 +698,6 @@ async fn find_error_spellings_carry_the_reference_classes() {
         ("find . -lname x", ErrorCode::UnsupportedConstruct, "find does not support -lname"),
         ("find . -name a b", ErrorCode::UnsupportedConstruct, "paths must precede expression: 'b'"),
         ("find . -name a ')'", ErrorCode::UnsupportedConstruct, "unexpected argument ')' after the expression"),
-        ("find .", ErrorCode::UnsupportedConstruct, "expected an expression"),
     ] {
         let result = host
             .runtime()
@@ -601,21 +755,24 @@ async fn find_policy_and_formatting_refusals_carry_the_reference_steers() {
 }
 
 #[tokio::test]
-async fn missing_start_path_is_an_operational_failure_not_a_parse_invention() {
+async fn find_continues_other_starts_after_ordinary_operand_errors() {
     let (workspace, state, host) = seeded_tree().await;
     let result = host
         .runtime()
         .execute(request(
-            "find does-not-exist -name '*.rs'",
+            "find does-not-exist x.rs/child sub -name '*.rs'",
             workspace.path(),
             state.path(),
         ))
         .await
         .unwrap();
-    let error = result.runtime_error.as_ref().expect("operational failure");
-    assert_eq!(error.code, ErrorCode::ExecutionFailed);
-    assert_eq!(error.io_failure, Some(IoFailure::NotFound));
-    assert_eq!(result.outcome, ExecutionOutcome::Failed);
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.shell_exit_code, Some(1));
+    assert_eq!(result.stdout.retained, b"sub/c.rs\n");
+    assert_eq!(
+        result.stderr.retained,
+        b"find: 'does-not-exist': No such file or directory\nfind: 'x.rs/child': Not a directory\n"
+    );
 }
 
 /// The C12-inherited traversal posture find must keep: a junction child that

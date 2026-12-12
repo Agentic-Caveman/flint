@@ -215,7 +215,7 @@ fn c04_field_splitting_preserves_mixed_quote_provenance() {
         )
         .unwrap()
         .fields;
-        assert_eq!(actual, vec!["a", "b"], "Unicode whitespace value: {value:?}");
+        assert_eq!(actual, vec![value], "Unicode whitespace value: {value:?}");
     }
 
     let mut variables = BTreeMap::new();
@@ -572,8 +572,7 @@ fn braced_parameter_defaults_and_length_follow_the_embedded_contract() {
         );
     }
 
-    // Replacement words are not recursively expanded; the outer quote
-    // controls splitting and glob eligibility.
+    // Selected replacement words expand in the enclosing quote context.
     assert_eq!(
         expand_word(
             &word("${MISSING:-$Y}"),
@@ -586,7 +585,7 @@ fn braced_parameter_defaults_and_length_follow_the_embedded_contract() {
         )
         .unwrap()
         .fields,
-        vec!["$Y"]
+        vec!["expanded"]
     );
     assert_eq!(
         expand_word(
@@ -675,7 +674,7 @@ fn braced_assignment_mutates_left_to_right_without_changing_status() {
         &mut status,
     )
     .unwrap();
-    assert_eq!(expanded.fields, vec!["one:one", "7"]);
+    assert_eq!(expanded.fields, vec!["one:one 7"]);
     assert_eq!(vars.get("X").map(String::as_str), Some("one"));
     assert_eq!(status.current, 7);
     assert_eq!(status.last_substitution, None);
@@ -700,7 +699,7 @@ fn braced_assignment_mutates_left_to_right_without_changing_status() {
 }
 
 #[test]
-fn braced_replacement_words_do_not_become_command_substitutions() {
+fn direct_substitution_scanner_leaves_parameter_alternatives_for_lazy_expansion() {
     use flint_core::command_substitutions;
 
     assert_eq!(
@@ -710,24 +709,20 @@ fn braced_replacement_words_do_not_become_command_substitutions() {
 }
 
 #[test]
-fn advanced_braced_affixes_are_explicitly_refused() {
-    let mut vars = BTreeMap::new();
-    let mut context = ExpansionContext {
-        variables: &mut vars,
-        home: None,
-    };
-    let error = expand_word(
-        &word("${X%.txt}"),
-        &mut context,
-        &[],
-        &mut ExpansionStatus {
-            current: 0,
-            last_substitution: None,
-        },
-    )
-    .unwrap_err();
-    assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
-    assert_eq!(error.construct.as_deref(), Some("braced-affix"));
+fn phase1_braced_affixes_match_the_pattern_with_quote_provenance() {
+    let mut vars = BTreeMap::from([("X".into(), "src/name.txt.txt".into())]);
+    let mut context = ExpansionContext { variables: &mut vars, home: None };
+    let mut status = ExpansionStatus { current: 0, last_substitution: None };
+    for (raw, expected) in [
+        (r#"${X%.txt}"#, "src/name.txt"),
+        (r#"${X%%.txt*}"#, "src/name"),
+        (r#"${X#*/}"#, "name.txt.txt"),
+        (r#"${X//txt/log}"#, "src/name.log.log"),
+        (r#"${X/.txt/[&]}"#, "src/name[.txt].txt"),
+        (r#"${X/.txt/'[&]'}"#, "src/name[&].txt"),
+    ] {
+        assert_eq!(expand_word(&word(raw), &mut context, &[], &mut status).unwrap().fields, [expected]);
+    }
 }
 
 #[test]
@@ -789,14 +784,11 @@ fn c06_braced_variable_names_are_ascii_identifiers() {
             "raw={raw}"
         );
     }
-    assert_eq!(
-        expand("${X/Y}", &mut vars).unwrap_err().code,
-        ErrorCode::UnsupportedConstruct
-    );
+    assert_eq!(expand("${X/Y}", &mut vars).unwrap().fields, ["upper"]);
+    assert_eq!(expand("${X-Y}", &mut vars).unwrap().fields, ["upper"]);
 
     for raw in [
         "${1X}",
-        "${X-Y}",
         "${X.Y}",
         "${X Y}",
         "${X:}",
@@ -817,7 +809,8 @@ fn c06_braced_variable_names_are_ascii_identifiers() {
         assert_eq!(vars, before, "invalid expansion mutated state: {raw}");
     }
 
-    for raw in ["${1X:=value}", "${X-Y:=value}", "${:=value}"] {
+    assert_eq!(expand("${MISSING-Y:=value}", &mut vars).unwrap().fields, ["Y:=value"]);
+    for raw in ["${1X:=value}", "${:=value}"] {
         let before = vars.clone();
         let error = expand(raw, &mut vars).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidExpansion, "raw={raw}");

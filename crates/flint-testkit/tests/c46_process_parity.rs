@@ -14,6 +14,7 @@ use flint_runtime::{
     LocalHostOptions,
 };
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 async fn run_script(script: &str) -> flint_runtime::ExecutionResult {
     let root = tempfile::tempdir().unwrap();
@@ -61,11 +62,10 @@ async fn c46_ps_and_kill_match_the_executed_reference() {
     assert_eq!(stdout, "  PID ELAPSED CMD\n");
     assert_eq!(stderr, "");
 
-    // t01-c46-ps-ignores-args: arguments are ignored, same header.
-    let (status, stdout, stderr) = completed(&run_script("ps zzz").await);
-    assert_eq!(status, 0);
-    assert_eq!(stdout, "  PID ELAPSED CMD\n");
-    assert_eq!(stderr, "");
+    let unsupported = run_script("ps zzz").await;
+    assert_eq!(unsupported.outcome, ExecutionOutcome::Failed);
+    let error = unsupported.runtime_error.expect("ps refused unrelated operands");
+    assert_eq!(error.code, flint_core::ErrorCode::UnsupportedConstruct);
 
     // kill with no operand: status 1 + the reference diagnostic.
     let (status, stdout, stderr) = completed(&run_script("kill").await);
@@ -122,14 +122,25 @@ async fn c46_ps_and_kill_match_the_executed_reference() {
     assert_eq!(status, 0);
     assert_eq!(stdout, "");
     assert_eq!(stderr, "");
-    let exited = child.try_wait().unwrap();
-    assert!(exited.is_some(), "the registered child must EXIT after the kill");
+    // TerminateProcess requests termination asynchronously. Observe actual
+    // exit on the fixture's handle within a bounded interval.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let exited = loop {
+        if child.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(exited, "the registered child must exit after the kill");
     assert!(
         !registry::is_registered(child_pid),
         "the terminated child leaves the registry"
     );
-    if exited.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
 }

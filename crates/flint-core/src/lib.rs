@@ -8,13 +8,14 @@ pub mod error;
 pub mod expand;
 pub mod lexer;
 pub mod parser;
+pub mod pattern;
 pub mod steer;
 
 pub use ast::*;
 pub use error::{ErrorCode, FlintError, IoFailure};
 pub use expand::{
-    command_substitutions, expand_word, ExpansionStatus, ExpandedWord, ExpansionContext,
-    SubstitutionResult,
+    assignment_name, command_substitutions, expand_word, expand_word_with, CommandSubstitution,
+    ExpansionStatus, ExpandedWord, ExpansionContext, SubstitutionResult,
 };
 pub use parser::{check, parse, validate_foundation};
 pub use steer::Steer;

@@ -87,7 +87,7 @@ fn normalize_origin(text: &str) -> Result<String, FlintError> {
     }
     Ok(url.origin().ascii_serialization())
 }
-use crate::policy::identity_starts_with as path_starts_with;
+use crate::filesystem::identity_starts_with as path_starts_with;
 fn within(roots: &[PathBuf], path: &Path) -> bool { roots.iter().any(|root| path_starts_with(path, root)) }
 fn root_subset(requested: &[PathBuf], ceiling: &[PathBuf]) -> bool {
     requested.iter().all(|path| within(ceiling, path))

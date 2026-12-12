@@ -245,25 +245,28 @@ async fn c40_diff_probe_matrix() {
     let cases = vec![
         case("c40_diff_identical", "diff a.txt same.txt", ok(0, "", ""))
             .files(&[("a.txt", three), ("same.txt", three)]),
-        case("c40_diff_unified_change", "diff a.txt b.txt", ok(
+        case("phase1_diff_normal", "diff a.txt b.txt", ok(1, "2c2\n< two\n---\n> 2\n", ""))
+            .files(&[("a.txt", three), ("b.txt", changed)]),
+        case("phase1_diff_brief", "diff -q a.txt b.txt", ok(1, "Files a.txt and b.txt differ\n", ""))
+            .files(&[("a.txt", three), ("b.txt", changed)]),
+        case("c40_diff_unified_change", "diff -u a.txt b.txt", ok(
             1,
             "--- a.txt\n+++ b.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n",
             "",
         ))
         .files(&[("a.txt", three), ("b.txt", changed)]),
-        case("c40_diff_add_at_top", "diff x.txt yx.txt", ok(
+        case("c40_diff_add_at_top", "diff -u x.txt yx.txt", ok(
             1,
             "--- x.txt\n+++ yx.txt\n@@ -1 +1,2 @@\n+y\n x\n",
             "",
         ))
         .files(&[("x.txt", "x\n"), ("yx.txt", "y\nx\n")]),
-        case("c40_diff_labels", "diff --label L --label R a.txt b.txt", ok(
+        case("c40_diff_labels", "diff -u --label L --label R a.txt b.txt", ok(
             1,
             "--- L\n+++ R\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n",
             "",
         ))
         .files(&[("a.txt", three), ("b.txt", changed)]),
-        // `-u` is accepted and changes nothing: unified is the only mode.
         case("c40_diff_u_flag", "diff -u a.txt b.txt", ok(
             1,
             "--- a.txt\n+++ b.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n",
@@ -272,20 +275,20 @@ async fn c40_diff_probe_matrix() {
         .files(&[("a.txt", three), ("b.txt", changed)]),
         case(
             "c40_diff_unknown_flag",
-            "diff -q a.txt b.txt",
-            plain("diff supports unified output only (-u, --label); got -q"),
+            "diff -Z a.txt b.txt",
+            plain("diff supports normal, unified, brief and recursive comparison; got -Z"),
         )
         .files(&[("a.txt", three), ("b.txt", changed)]),
         case(
             "c40_diff_one_file",
             "diff a.txt",
-            ok(1, "", "diff: expected exactly two files\n"),
+            ok(2, "", "diff: expected exactly two files\n"),
         )
         .files(&[("a.txt", three)]),
         case(
             "c40_diff_three_files",
-            "diff a.txt b.txt same.txt",
-            ok(1, "", "diff: expected exactly two files\n"),
+            "diff -u a.txt b.txt same.txt",
+            ok(2, "", "diff: expected exactly two files\n"),
         )
         .files(&[("a.txt", three), ("b.txt", changed), ("same.txt", three)]),
         case(
@@ -294,27 +297,26 @@ async fn c40_diff_probe_matrix() {
             runtime(ErrorCode::ExecutionFailed, &["diff: --label requires a value"]),
         )
         .files(&[("a.txt", three)]),
-        // Host-dependent: absolute path plus the OS's own wording.
         case(
             "c40_diff_missing_file",
             "diff nope.txt b.txt",
-            runtime(ErrorCode::ExecutionFailed, &["Flint could not open", "nope.txt"]),
+            ok(2, "", "diff: nope.txt: No such file or directory\n"),
         )
         .files(&[("b.txt", changed)]),
-        case("c40_diff_stdin_left", "printf 'a\\nb\\n' | diff - r.txt", ok(
+        case("c40_diff_stdin_left", "printf 'a\\nb\\n' | diff -u - r.txt", ok(
             1,
             "--- -\n+++ r.txt\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n",
             "",
         ))
         .files(&[("r.txt", "a\nB\n")]),
         case("c40_diff_both_stdin", "printf 'a\\n' | diff - -", ok(0, "", "")),
-        case("c40_diff_no_final_newline", "diff a_nonl.txt b_nonl.txt", ok(
+        case("c40_diff_no_final_newline", "diff -u a_nonl.txt b_nonl.txt", ok(
             1,
             "--- a_nonl.txt\n+++ b_nonl.txt\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file\n",
             "",
         ))
         .files(&[("a_nonl.txt", "a\nb"), ("b_nonl.txt", "a\nc")]),
-        case("c40_diff_empty_to_content", "diff emp.txt x.txt", ok(
+        case("c40_diff_empty_to_content", "diff -u emp.txt x.txt", ok(
             1,
             "--- emp.txt\n+++ x.txt\n@@ -0,0 +1 @@\n+x\n",
             "",
@@ -323,9 +325,20 @@ async fn c40_diff_probe_matrix() {
         case(
             "c40_diff_dir_operand",
             "mkdir sub; diff sub b.txt",
-            runtime(ErrorCode::ExecutionFailed, &["Flint could not open", "sub"]),
+            ok(2, "", "diff: sub/b.txt: No such file or directory\n"),
         )
         .files(&[("b.txt", changed)]),
+        case(
+            "phase1_diff_directory_basename",
+            "mkdir left; printf 'one\\ntwo\\nthree\\n' > left/b.txt; diff left b.txt",
+            ok(0, "", ""),
+        )
+        .files(&[("b.txt", three)]),
+        case(
+            "phase1_diff_recursive_directory",
+            "mkdir left; mkdir right; mkdir left/sub; mkdir right/sub; printf 'old\\n' > left/sub/a.txt; printf 'new\\n' > right/sub/a.txt; diff -r left right",
+            ok(1, "diff -r left/sub/a.txt right/sub/a.txt\n1c1\n< old\n---\n> new\n", ""),
+        ),
         case(
             "c40_diff_line_cap",
             "diff a.txt big.txt",
@@ -334,7 +347,7 @@ async fn c40_diff_probe_matrix() {
         .files(&[("a.txt", three)]),
         // Context-width ladder: two changes separated by 0 unchanged line(s).
         // Distinguishes DIFF_CONTEXT; the prior bank could not.
-        case("c40_ctx_gap0", "diff a.txt b.txt", ok(
+        case("c40_ctx_gap0", "diff -u a.txt b.txt", ok(
             1,
             "--- a.txt\n+++ b.txt\n@@ -1,7 +1,7 @@\n l01\n l02\n-l03\n-l04\n+r03\n+r04\n l05\n l06\n l07\n",
             "",
@@ -343,7 +356,7 @@ async fn c40_diff_probe_matrix() {
 
         // Context-width ladder: two changes separated by 4 unchanged line(s).
         // Distinguishes DIFF_CONTEXT; the prior bank could not.
-        case("c40_ctx_gap4", "diff a.txt b.txt", ok(
+        case("c40_ctx_gap4", "diff -u a.txt b.txt", ok(
             1,
             "--- a.txt\n+++ b.txt\n@@ -1,11 +1,11 @@\n l01\n l02\n-l03\n+r03\n l04\n l05\n l06\n l07\n-l08\n+r08\n l09\n l10\n l11\n",
             "",
@@ -352,7 +365,7 @@ async fn c40_diff_probe_matrix() {
 
         // Context-width ladder: two changes separated by 6 unchanged line(s).
         // Distinguishes DIFF_CONTEXT; the prior bank could not.
-        case("c40_ctx_gap6", "diff a.txt b.txt", ok(
+        case("c40_ctx_gap6", "diff -u a.txt b.txt", ok(
             1,
             "--- a.txt\n+++ b.txt\n@@ -1,13 +1,13 @@\n l01\n l02\n-l03\n+r03\n l04\n l05\n l06\n l07\n l08\n l09\n-l10\n+r10\n l11\n l12\n l13\n",
             "",
@@ -361,7 +374,7 @@ async fn c40_diff_probe_matrix() {
 
         // Context-width ladder: two changes separated by 7 unchanged line(s).
         // Distinguishes DIFF_CONTEXT; the prior bank could not.
-        case("c40_ctx_gap7", "diff a.txt b.txt", ok(
+        case("c40_ctx_gap7", "diff -u a.txt b.txt", ok(
             1,
             "--- a.txt\n+++ b.txt\n@@ -1,6 +1,6 @@\n l01\n l02\n-l03\n+r03\n l04\n l05\n l06\n@@ -8,7 +8,7 @@\n l08\n l09\n l10\n-l11\n+r11\n l12\n l13\n l14\n",
             "",
@@ -370,7 +383,7 @@ async fn c40_diff_probe_matrix() {
 
         // Context-width ladder: two changes separated by 9 unchanged line(s).
         // Distinguishes DIFF_CONTEXT; the prior bank could not.
-        case("c40_ctx_gap9", "diff a.txt b.txt", ok(
+        case("c40_ctx_gap9", "diff -u a.txt b.txt", ok(
             1,
             "--- a.txt\n+++ b.txt\n@@ -1,6 +1,6 @@\n l01\n l02\n-l03\n+r03\n l04\n l05\n l06\n@@ -10,6 +10,6 @@\n l10\n l11\n l12\n-l13\n+r13\n l14\n l15\n",
             "",
@@ -446,12 +459,12 @@ async fn c41_cut_probe_matrix() {
         case(
             "c41_cut_missing_file",
             "cut -f1 nope.txt",
-            runtime(ErrorCode::ExecutionFailed, &["Flint could not open", "nope.txt"]),
+            ok(1, "", "cut: nope.txt: No such file or directory\n"),
         ),
         case(
             "c41_cut_dir",
             "mkdir sub; cut -f1 sub",
-            runtime(ErrorCode::ExecutionFailed, &["Flint could not open", "sub"]),
+            ok(1, "", "cut: sub: Is a directory\n"),
         ),
         // A selected field past the end is empty, but the line is still emitted.
         case("c41_cut_field_out_of_range", "cut -f5 ob.txt", ok(0, "\n", ""))
@@ -460,8 +473,8 @@ async fn c41_cut_probe_matrix() {
         case("c41_cut_multichar_delimiter", "cut -dXY -f2 m.txt", ok(0, "b\n", ""))
             .files(&[("m.txt", "aXYb\n")]),
         case("c41_cut_stdin_dash", "printf 'p:q\\n' | cut -d: -f2 -", ok(0, "q\n", "")),
-        // `-c` positions are characters, not bytes.
-        case("c41_cut_utf8_chars", "cut -c2-3 u.txt", ok(0, "βγ\n", ""))
+        // Each Greek letter occupies two byte positions.
+        case("c41_cut_utf8_bytes", "cut -c3-6 u.txt", ok(0, "βγ\n", ""))
             .files(&[("u.txt", "αβγ\n")]),
     ];
     run("C41-cut", cases).await;
@@ -487,7 +500,7 @@ async fn c41_tr_probe_matrix() {
         case(
             "c41_tr_unknown_flag",
             "printf 'x\\n' | tr -s a b",
-            plain("tr supports SET1 SET2 and -d SET1; got -s"),
+            plain("tr supports SET1 SET2, -d and -c; got -s"),
         ),
         case(
             "c41_tr_bad_class",

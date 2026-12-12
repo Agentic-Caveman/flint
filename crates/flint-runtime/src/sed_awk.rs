@@ -58,6 +58,12 @@ fn sed_error(detail: &str) -> FlintError {
     unsupported(format!("Flint does not support sed {detail}; rewrite using the supported batch-shell subset"))
 }
 
+fn skip_sed_horizontal_space(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t') {
+        *pos += 1;
+    }
+}
+
 fn parse_sed_atom(text: &str, pos: &mut usize) -> Result<SedAtom, FlintError> {
     let bytes = text.as_bytes();
     match bytes[*pos] {
@@ -95,16 +101,20 @@ fn parse_sed_atom(text: &str, pos: &mut usize) -> Result<SedAtom, FlintError> {
 
 fn parse_sed_address(text: &str, pos: &mut usize) -> Result<Option<SedAddress>, FlintError> {
     let bytes = text.as_bytes();
+    skip_sed_horizontal_space(bytes, pos);
     if *pos >= bytes.len() || !matches!(bytes[*pos], b'0'..=b'9' | b'$' | b'/') {
         return Ok(None);
     }
     let first = parse_sed_atom(text, pos)?;
+    skip_sed_horizontal_space(bytes, pos);
     if *pos < bytes.len() && bytes[*pos] == b',' {
         *pos += 1;
+        skip_sed_horizontal_space(bytes, pos);
         if *pos >= bytes.len() {
             return Err(sed_error("range address"));
         }
         let second = parse_sed_atom(text, pos)?;
+        skip_sed_horizontal_space(bytes, pos);
         return Ok(Some(SedAddress::Range(first, second)));
     }
     Ok(Some(SedAddress::Atom(first)))
@@ -114,7 +124,8 @@ fn parse_sed_address(text: &str, pos: &mut usize) -> Result<Option<SedAddress>, 
 /// inside pattern and replacement.
 fn parse_sed_substitute(text: &str, pos: &mut usize) -> Result<SedCommand, FlintError> {
     let bytes = text.as_bytes();
-    let delim = bytes[*pos];
+    let delim = *bytes.get(*pos).filter(|byte| byte.is_ascii())
+        .ok_or_else(|| sed_error("missing or non-ASCII s/// delimiter"))?;
     *pos += 1;
     // Two delimiter-terminated parts (pattern, replacement); the flags then
     // run to `;` or end-of-program — the executed `s/one/1/;s/two/2/` row
@@ -124,14 +135,12 @@ fn parse_sed_substitute(text: &str, pos: &mut usize) -> Result<SedCommand, Flint
     while *pos < bytes.len() && parts.len() < 2 {
         let byte = bytes[*pos];
         if byte == b'\\' && *pos + 1 < bytes.len() {
-            let next = bytes[*pos + 1];
-            if next == delim {
-                current.push(delim as char);
-            } else {
-                current.push(byte as char);
-                current.push(next as char);
+            let next = text[*pos + 1..].chars().next().expect("non-empty remainder");
+            if next != char::from(delim) {
+                current.push('\\');
             }
-            *pos += 2;
+            current.push(next);
+            *pos += 1 + next.len_utf8();
             continue;
         }
         if byte == delim {
@@ -158,7 +167,7 @@ fn parse_sed_substitute(text: &str, pos: &mut usize) -> Result<SedCommand, Flint
     for flag in current.chars() {
         match flag {
             'g' => global = true,
-            'I' => ignore_case = true,
+            'i' | 'I' => ignore_case = true,
             other => {
                 return Err(unsupported(format!(
                     "Flint does not support sed s/// flag '{other}'; rewrite using the supported batch-shell subset"
@@ -166,32 +175,20 @@ fn parse_sed_substitute(text: &str, pos: &mut usize) -> Result<SedCommand, Flint
             }
         }
     }
-    // Backreferences are refused with the offending sequence embedded.
-    for part in [&parts[0], &parts[1]] {
-        let bytes = part.as_bytes();
-        for index in 0..bytes.len().saturating_sub(1) {
-            if bytes[index] == b'\\' && bytes[index + 1].is_ascii_digit() {
-                return Err(unsupported(format!(
-                    "Flint does not support sed backreference (no backreference support): \\{}; rewrite using the supported batch-shell subset",
-                    bytes[index + 1] as char
-                )));
-            }
-        }
-    }
     Ok(SedCommand::Substitute { pattern: parts[0].clone(), replacement: parts[1].clone(), global, ignore_case })
 }
 
 fn parse_sed_command(text: &str, pos: &mut usize) -> Result<SedCommand, FlintError> {
-    match text.as_bytes()[*pos] {
-        b's' => {
+    match text.as_bytes().get(*pos) {
+        Some(b's') => {
             *pos += 1;
             parse_sed_substitute(text, pos)
         }
-        b'p' => {
+        Some(b'p') => {
             *pos += 1;
             Ok(SedCommand::Print)
         }
-        b'd' => {
+        Some(b'd') => {
             *pos += 1;
             Ok(SedCommand::Delete)
         }
@@ -206,11 +203,12 @@ pub(crate) fn parse_sed_clauses(program: &str) -> Result<Vec<SedClause>, FlintEr
     let mut pos = 0usize;
     let bytes = program.as_bytes();
     while pos < bytes.len() {
-        if bytes[pos] == b';' || bytes[pos] == b' ' {
+        if matches!(bytes[pos], b';' | b' ' | b'\t') {
             pos += 1;
             continue;
         }
         let address = parse_sed_address(program, &mut pos)?;
+        skip_sed_horizontal_space(bytes, &mut pos);
         let command = parse_sed_command(program, &mut pos)?;
         clauses.push(SedClause { address, command });
     }
@@ -221,6 +219,19 @@ pub(crate) fn parse_sed_clauses(program: &str) -> Result<Vec<SedClause>, FlintEr
 /// would emit matched lines twice) and refuses a command list that mixes
 /// selection with substitution even under `-n`.
 pub(crate) fn validate_sed_clauses(clauses: &[SedClause], quiet: bool) -> Result<(), FlintError> {
+    let has_addressed_form = clauses.iter().any(|clause| match &clause.address {
+        Some(SedAddress::Atom(atom)) => !matches!(atom, SedAtom::Line(_)),
+        Some(SedAddress::Range(start, end)) => {
+            !matches!(start, SedAtom::Line(_)) || !matches!(end, SedAtom::Line(_))
+        }
+        None => false,
+    });
+    if !has_addressed_form && clauses.iter().any(|clause| {
+        clause.command == SedCommand::Delete
+            && matches!(&clause.address, Some(SedAddress::Range(SedAtom::Line(_), SedAtom::Line(_))))
+    }) {
+        return Err(sed_error("numeric range deletion"));
+    }
     let has_print = clauses.iter().any(|c| c.command == SedCommand::Print);
     let has_substitute = clauses.iter().any(|c| matches!(c.command, SedCommand::Substitute { .. }));
     if has_print && has_substitute {
@@ -241,103 +252,136 @@ pub(crate) fn validate_sed_clauses(clauses: &[SedClause], quiet: bool) -> Result
     Ok(())
 }
 
-/// awk patterns compile as written (standard regex semantics).
-fn regex_matches(pattern: &str, text: &str, ignore_case: bool) -> bool {
-    let mut builder = regex::RegexBuilder::new(pattern);
-    builder.case_insensitive(ignore_case);
-    match builder.build() {
-        Ok(re) => re.is_match(text),
-        Err(_) => false,
+type SedRegexes<'a> = std::collections::BTreeMap<(&'a str, bool), regex::bytes::Regex>;
+
+fn compile_sed_regex<'a>(regexes: &mut SedRegexes<'a>, pattern: &'a str, ignore_case: bool) -> Result<(), FlintError> {
+    if let std::collections::btree_map::Entry::Vacant(entry) = regexes.entry((pattern, ignore_case)) {
+        let translated = super::gnu_regex_to_rust("sed", pattern, false)?;
+        let compiled = regex::bytes::RegexBuilder::new(&translated)
+            .case_insensitive(ignore_case)
+            .build()
+            .map_err(|error| FlintError::new(ErrorCode::ExecutionFailed, format!("sed: invalid expression: {error}")))?;
+        entry.insert(compiled);
     }
+    Ok(())
 }
 
-/// sed patterns are LITERAL: the executed `s|a\\|b|X|` row replaced the whole
-/// `a|b` text and `/pub(crate)/` matched the literal parentheses, so the
-/// pattern is escaped before it compiles.
-fn sed_regex_matches(pattern: &str, text: &str, ignore_case: bool) -> bool {
-    regex_matches(&regex::escape(pattern), text, ignore_case)
+fn sed_replacement(raw: &str, capture_count: usize) -> Result<String, FlintError> {
+    let mut text = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '&' => text.push_str("\x24{0}"),
+            '$' => text.push_str("$$"),
+            '\\' => match chars.next() {
+                Some(digit @ '1'..='9') => {
+                    if digit.to_digit(10).unwrap() as usize >= capture_count {
+                        return Err(sed_error(&format!("backreference (no backreference support): \\{digit}")));
+                    }
+                    text.push('$');
+                    text.push('{');
+                    text.push(digit);
+                    text.push('}');
+                }
+                Some('$') => text.push_str("$$"),
+                Some('n') => text.push('\n'),
+                Some(escaped) => text.push(escaped),
+                None => text.push('\\'),
+            },
+            _ => text.push(ch),
+        }
+    }
+    Ok(text)
 }
 
-fn atom_matches(atom: &SedAtom, line_number: usize, total_lines: usize, line: &str) -> bool {
+fn atom_matches(regexes: &SedRegexes<'_>, atom: &SedAtom, line_number: usize, total_lines: usize, line: &[u8]) -> bool {
     match atom {
         SedAtom::Line(value) => *value == line_number,
         SedAtom::Last => line_number == total_lines,
-        SedAtom::Regex(pattern) => sed_regex_matches(pattern, line, false),
+        SedAtom::Regex(pattern) => regexes[&(pattern.as_str(), false)].is_match(line),
     }
 }
 
-/// Whether a range address includes this line, given and updating the
-/// clause's active state. GNU semantics: the range activates on the line
-/// where the start matches and stays active through the line where the end
-/// matches (inclusive). A numeric range whose end is smaller than its start
-/// matches only its start line.
 fn range_matches(
+    regexes: &SedRegexes<'_>,
     start: &SedAtom,
     end: &SedAtom,
-    state: &mut bool,
+    active: &mut bool,
     line_number: usize,
     total_lines: usize,
-    line: &str,
+    line: &[u8],
 ) -> bool {
-    if let (SedAtom::Line(s), SedAtom::Line(e)) = (start, end) {
-        if s > e {
-            return *s == line_number;
-        }
-        return (*s..=*e).contains(&line_number);
+    if let (SedAtom::Line(start), SedAtom::Line(end)) = (start, end) {
+        return (*start..=(*end).max(*start)).contains(&line_number);
     }
-    let start_now = atom_matches(start, line_number, total_lines, line);
-    let end_now = atom_matches(end, line_number, total_lines, line);
-    if *state {
-        if end_now {
-            *state = false;
-        }
+    if *active {
+        *active = !atom_matches(regexes, end, line_number, total_lines, line);
         return true;
     }
-    if start_now {
-        *state = !end_now;
+    if atom_matches(regexes, start, line_number, total_lines, line) {
+        *active = match end {
+            SedAtom::Line(end_line) => line_number < *end_line,
+            SedAtom::Regex(_) => true,
+            _ => !atom_matches(regexes, end, line_number, total_lines, line),
+        };
         return true;
     }
     false
 }
 
-/// Apply the substitution with the executed reference's flag semantics.
-/// The replacement is literal (no backreference support — that form refuses
-/// before execution).
-fn sed_substitute(pattern: &str, replacement: &str, global: bool, ignore_case: bool, line: &str) -> String {
-    let escaped = regex::escape(pattern);
-    let mut builder = regex::RegexBuilder::new(escaped.as_ref());
-    builder.case_insensitive(ignore_case);
-    let Ok(re) = builder.build() else {
-        return line.to_string();
-    };
-    if global {
-        re.replace_all(line, regex::NoExpand(replacement)).into_owned()
-    } else {
-        re.replace(line, regex::NoExpand(replacement)).into_owned()
+pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8]) -> Result<Vec<u8>, FlintError> {
+    let mut regexes = SedRegexes::new();
+    let mut replacements = Vec::with_capacity(plan.clauses.len());
+    for clause in &plan.clauses {
+        let mut compile_atom = |atom: &'a SedAtom| -> Result<(), FlintError> {
+            if let SedAtom::Regex(pattern) = atom {
+                compile_sed_regex(&mut regexes, pattern, false)?;
+            }
+            Ok(())
+        };
+        match &clause.address {
+            None => {}
+            Some(SedAddress::Atom(atom)) => compile_atom(atom)?,
+            Some(SedAddress::Range(start, end)) => {
+                compile_atom(start)?;
+                compile_atom(end)?;
+            }
+        }
+        let replacement = if let SedCommand::Substitute { pattern, replacement, ignore_case, .. } = &clause.command {
+            compile_sed_regex(&mut regexes, pattern, *ignore_case)?;
+            let captures = regexes[&(pattern.as_str(), *ignore_case)].captures_len();
+            sed_replacement(replacement, captures)?
+        } else {
+            String::new()
+        };
+        replacements.push(replacement);
     }
-}
 
-/// Run the sed clauses over `input` (split on \n; a trailing empty segment
-/// from a final newline is not a line).
-pub(crate) fn run_sed(plan: &SedPlan, input: &str) -> String {
-    let mut lines: Vec<&str> = input.split('\n').collect();
-    if lines.last().is_some_and(|last| last.is_empty()) {
-        lines.pop();
-    }
-    let total = lines.len();
-    let mut output = String::new();
-    let mut range_states: Vec<bool> = vec![false; plan.clauses.len()];
-    for (index, line) in lines.iter().enumerate() {
-        let line_number = index + 1;
-        let mut text = (*line).to_string();
+    let records = input.split_inclusive(|byte| *byte == b'\n');
+    let total = records.clone().count();
+    let mut out = Vec::new();
+    let mut range_states = vec![false; plan.clauses.len()];
+    let mut previous_unterminated = false;
+    for (index, record) in records.enumerate() {
+        let terminated = record.ends_with(b"\n");
+        let mut text = record.strip_suffix(b"\n").unwrap_or(record).to_vec();
+        let mut emit = |text: &[u8]| {
+            if previous_unterminated {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(text);
+            if terminated {
+                out.push(b'\n');
+            }
+            previous_unterminated = !terminated;
+        };
         let mut deleted = false;
-        let mut printed_here = false;
-        for (ci, clause) in plan.clauses.iter().enumerate() {
+        for (ci, (clause, replacement)) in plan.clauses.iter().zip(&replacements).enumerate() {
             let selected = match &clause.address {
                 None => true,
-                Some(SedAddress::Atom(atom)) => atom_matches(atom, line_number, total, &text),
+                Some(SedAddress::Atom(atom)) => atom_matches(&regexes, atom, index + 1, total, &text),
                 Some(SedAddress::Range(start, end)) => {
-                    range_matches(start, end, &mut range_states[ci], line_number, total, &text)
+                    range_matches(&regexes, start, end, &mut range_states[ci], index + 1, total, &text)
                 }
             };
             if !selected {
@@ -348,28 +392,24 @@ pub(crate) fn run_sed(plan: &SedPlan, input: &str) -> String {
                     deleted = true;
                     break;
                 }
-                SedCommand::Print => {
-                    // Only reachable under -n (validated); each matching p
-                    // clause prints the line separately.
-                    output.push_str(&text);
-                    output.push('\n');
-                    printed_here = true;
-                }
-                SedCommand::Substitute { pattern, replacement, global, ignore_case } => {
-                    text = sed_substitute(pattern, replacement, *global, *ignore_case, &text);
+                SedCommand::Print => emit(&text),
+                SedCommand::Substitute { pattern, global, ignore_case, .. } => {
+                    let regex = &regexes[&(pattern.as_str(), *ignore_case)];
+                    text = if *global {
+                        regex.replace_all(&text, replacement.as_bytes()).into_owned()
+                    } else {
+                        regex.replace(&text, replacement.as_bytes()).into_owned()
+                    };
                 }
             }
         }
-        if deleted {
-            continue;
-        }
-        if !plan.quiet && !printed_here {
-            output.push_str(&text);
-            output.push('\n');
+        if !plan.quiet && !deleted {
+            emit(&text);
         }
     }
-    output
+    Ok(out)
 }
+
 // ---------------------------------------------------------------------------
 // awk
 // ---------------------------------------------------------------------------
@@ -379,12 +419,13 @@ pub(crate) fn run_sed(plan: &SedPlan, input: &str) -> String {
 pub(crate) enum AwkValue {
     Num(f64),
     Str(String),
+    NumericText(String, f64),
 }
 
 impl AwkValue {
     fn numeric(&self) -> f64 {
         match self {
-            AwkValue::Num(value) => *value,
+            AwkValue::Num(value) | AwkValue::NumericText(_, value) => *value,
             AwkValue::Str(text) => text.trim().parse::<f64>().unwrap_or(0.0),
         }
     }
@@ -392,23 +433,40 @@ impl AwkValue {
     fn text(&self) -> String {
         match self {
             AwkValue::Num(value) => format_number(*value),
-            AwkValue::Str(text) => text.clone(),
+            AwkValue::Str(text) | AwkValue::NumericText(text, _) => text.clone(),
         }
     }
 
     fn truthy(&self) -> bool {
         match self {
-            AwkValue::Num(value) => *value != 0.0,
+            AwkValue::Num(value) | AwkValue::NumericText(_, value) => *value != 0.0,
             AwkValue::Str(text) => !text.is_empty(),
         }
     }
 }
 
 fn format_number(value: f64) -> String {
-    if value.fract() == 0.0 && value.is_finite() && value.abs() < 1e15 {
-        format!("{}", value as i64)
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        return format!("{}", value as i64);
+    }
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    // The default awk format is %.6g. Determine the exponent after rounding,
+    // since rounding across a power of ten can switch the notation.
+    let scientific = format!("{value:.5e}");
+    let (mantissa, exponent) = scientific.split_once('e').expect("scientific notation");
+    let exponent: i32 = exponent.parse().expect("numeric exponent");
+    if !(-4..6).contains(&exponent) {
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        format!("{mantissa}e{exponent:+03}")
     } else {
-        format!("{value}")
+        let rendered = format!("{value:.precision$}", precision = (5 - exponent) as usize);
+        if rendered.contains('.') {
+            rendered.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            rendered
+        }
     }
 }
 
@@ -424,23 +482,54 @@ pub(crate) enum AwkRule {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum AwkStmt {
     Print(Vec<AwkExpr>),
-    AssignAdd(String, AwkExpr),
+    Assign { name: String, op: Option<AwkArithmetic>, value: AwkExpr },
     Increment(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AwkArithmetic {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+}
+
+impl AwkArithmetic {
+    fn apply(self, left: f64, right: f64) -> f64 {
+        match self {
+            Self::Add => left + right,
+            Self::Subtract => left - right,
+            Self::Multiply => left * right,
+            Self::Divide if right != 0.0 => left / right,
+            Self::Remainder if right != 0.0 => left % right,
+            Self::Divide | Self::Remainder => 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AwkRegex(regex::Regex);
+
+impl PartialEq for AwkRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum AwkExpr {
     Field(usize),
+    LastField,
+    Length,
     Nr,
     Nf,
     Filename,
     Num(f64),
     Str(String),
     Var(String),
-    Add(Box<AwkExpr>, Box<AwkExpr>),
-    Sub(Box<AwkExpr>, Box<AwkExpr>),
-    Mul(Box<AwkExpr>, Box<AwkExpr>),
-    Div(Box<AwkExpr>, Box<AwkExpr>),
+    Arithmetic(AwkArithmetic, Box<AwkExpr>, Box<AwkExpr>),
+    Negative(Box<AwkExpr>),
     Concat(Box<AwkExpr>, Box<AwkExpr>),
     Equal(Box<AwkExpr>, Box<AwkExpr>),
     NotEqual(Box<AwkExpr>, Box<AwkExpr>),
@@ -450,7 +539,7 @@ pub(crate) enum AwkExpr {
     GreaterEqual(Box<AwkExpr>, Box<AwkExpr>),
     And(Box<AwkExpr>, Box<AwkExpr>),
     Or(Box<AwkExpr>, Box<AwkExpr>),
-    Match(String),
+    Match(AwkRegex),
     Negate(Box<AwkExpr>),
 }
 
@@ -468,142 +557,116 @@ fn awk_unsupported(program: &str) -> FlintError {
     ))
 }
 
-fn contains_word(text: &str, word: &str) -> bool {
-    let bytes = text.as_bytes();
-    let pattern = word.as_bytes();
-    if pattern.is_empty() {
-        return false;
-    }
-    let mut start = 0usize;
-    while let Some(found) = text[start..].find(word) {
-        let at = start + found;
-        let before_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
-        let after = at + pattern.len();
-        let after_ok = after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
-        if before_ok && after_ok {
-            return true;
-        }
-        start = at + 1;
-    }
-    false
+fn awk_identifier(token: &str) -> bool {
+    let mut bytes = token.bytes();
+    bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// Tokenizer for the supported awk subset. Function words outside the subset
-/// refuse outright; comparison operators tokenize and the parser decides
-/// their meaning by context (a `>` inside a print argument list is
-/// redirection and refuses there).
-fn awk_tokens(program: &str) -> Result<Vec<String>, FlintError> {
-    for word in [
-        "printf", "substr", "getline", "split", "length", "index", "sprintf", "system", "exit",
-        "next", "delete", "while", "for", "if", "else", "do", "match", "sub", "gsub", "tolower",
-        "toupper",
-    ] {
-        if contains_word(program, word) {
-            return Err(awk_unsupported(program));
+fn awk_literal_end(program: &str, start: usize, delimiter: u8) -> Result<usize, FlintError> {
+    let bytes = program.as_bytes();
+    let mut end = start + 1;
+    while end < bytes.len() {
+        match bytes[end] {
+            b'\\' if end + 1 < bytes.len() => end += 2,
+            value if value == delimiter => return Ok(end + 1),
+            _ => end += 1,
         }
     }
-    let mut tokens = Vec::new();
+    Err(awk_unsupported(program))
+}
+
+/// A slash starts an ERE where a value is expected, and divides otherwise.
+fn awk_tokens(program: &str) -> Result<Vec<String>, FlintError> {
+    let mut tokens: Vec<String> = Vec::new();
     let bytes = program.as_bytes();
-    let mut pos = 0usize;
+    let mut pos = 0;
     while pos < bytes.len() {
+        let start = pos;
         let byte = bytes[pos];
         match byte {
-            b' ' | b'\t' | b'\n' | b'\r' => pos += 1,
-            b'{' | b'}' | b'(' | b')' | b',' | b';' | b'+' | b'-' | b'*' | b'>' | b'<' => {
-                if byte == b'+' && pos + 1 < bytes.len() && bytes[pos + 1] == b'+' {
-                    tokens.push("++".into());
-                    pos += 2;
-                } else if byte == b'+' && pos + 1 < bytes.len() && bytes[pos + 1] == b'=' {
-                    tokens.push("+=".into());
-                    pos += 2;
-                } else if (byte == b'>' || byte == b'<' || byte == b'=' || byte == b'!')
-                    && pos + 1 < bytes.len()
-                    && bytes[pos + 1] == b'='
-                {
-                    tokens.push(format!("{}=", byte as char));
-                    pos += 2;
-                } else {
-                    tokens.push((byte as char).to_string());
+            b' ' | b'\t' | b'\n' | b'\r' => {
+                pos += 1;
+                continue;
+            }
+            b'"' => pos = awk_literal_end(program, pos, b'"')?,
+            b'/' if tokens.last().is_none_or(|previous| matches!(
+                previous.as_str(),
+                "(" | "{" | "}" | ";" | "," | "!" | "&&" | "||" | "="
+                    | "==" | "!=" | "<" | ">" | "<=" | ">="
+            )) => pos = awk_literal_end(program, pos, b'/')?,
+            b'{' | b'}' | b'(' | b')' | b',' | b';' | b'$' => pos += 1,
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'>' | b'<' | b'!' => {
+                pos += 1;
+                if bytes.get(pos) == Some(&b'=') || (byte == b'+' && bytes.get(pos) == Some(&b'+')) {
                     pos += 1;
                 }
             }
-            b'=' => {
-                if pos + 1 < bytes.len() && bytes[pos + 1] == b'=' {
-                    tokens.push("==".into());
-                    pos += 2;
-                } else {
-                    // A bare assignment is not in the supported subset (only
-                    // += and ++ are pinned).
-                    return Err(awk_unsupported(program));
-                }
-            }
-            b'!' => {
-                if pos + 1 < bytes.len() && bytes[pos + 1] == b'=' {
-                    tokens.push("!=".into());
-                    pos += 2;
-                } else {
-                    tokens.push("!".into());
+            b'&' | b'|' if bytes.get(pos + 1) == Some(&byte) => pos += 2,
+            b'0'..=b'9' | b'.' if byte.is_ascii_digit()
+                || bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) =>
+            {
+                pos += 1;
+                while bytes.get(pos).is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.') {
                     pos += 1;
                 }
-            }
-            b'&' => {
-                if pos + 1 < bytes.len() && bytes[pos + 1] == b'&' {
-                    tokens.push("&&".into());
-                    pos += 2;
-                } else {
-                    return Err(awk_unsupported(program));
-                }
-            }
-            b'|' => return Err(awk_unsupported(program)),
-            b'"' => {
-                pos += 1;
-                let start = pos;
-                while pos < bytes.len() && bytes[pos] != b'"' {
-                    pos += 1;
-                }
-                if pos >= bytes.len() {
-                    return Err(awk_unsupported(program));
-                }
-                tokens.push(format!("\"{}\"", &program[start..pos]));
-                pos += 1;
-            }
-            b'/' => {
-                pos += 1;
-                let start = pos;
-                while pos < bytes.len() && bytes[pos] != b'/' {
-                    pos += 1;
-                }
-                if pos >= bytes.len() {
-                    return Err(awk_unsupported(program));
-                }
-                tokens.push(format!("/{}/", &program[start..pos]));
-                pos += 1;
-            }
-            b'$' => {
-                tokens.push("$".into());
-                pos += 1;
-            }
-            b'0'..=b'9' => {
-                let start = pos;
-                while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'.') {
-                    pos += 1;
-                }
-                tokens.push(program[start..pos].to_string());
-            }
-            _ => {
-                if byte.is_ascii_alphabetic() || byte == b'_' {
-                    let start = pos;
-                    while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
-                        pos += 1;
+                // An exponent belongs to a number only when it has digits.
+                if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+                    let mut end = pos + 1;
+                    if matches!(bytes.get(end), Some(b'+' | b'-')) {
+                        end += 1;
                     }
-                    tokens.push(program[start..pos].to_string());
-                } else {
+                    let digits = end;
+                    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                        end += 1;
+                    }
+                    if end > digits {
+                        pos = end;
+                    }
+                }
+            }
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                pos += 1;
+                while bytes.get(pos).is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_') {
+                    pos += 1;
+                }
+                let token = &program[start..pos];
+                if matches!(token,
+                    "printf" | "substr" | "getline" | "split" | "index" | "sprintf" | "system"
+                    | "exit" | "next" | "nextfile" | "delete" | "while" | "for" | "if" | "else"
+                    | "do" | "match" | "sub" | "gsub" | "tolower" | "toupper" | "function"
+                    | "break" | "continue"
+                ) || (bytes.get(pos) == Some(&b'(') && token != "print") {
                     return Err(awk_unsupported(program));
                 }
             }
+            _ => return Err(awk_unsupported(program)),
         }
+        tokens.push(program[start..pos].to_owned());
     }
     Ok(tokens)
+}
+
+fn awk_string(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            output.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => output.push('\n'),
+            Some('r') => output.push('\r'),
+            Some('t') => output.push('\t'),
+            Some('b') => output.push('\x08'),
+            Some('f') => output.push('\x0c'),
+            Some('v') => output.push('\x0b'),
+            Some(ch) => output.push(ch),
+            None => output.push('\\'),
+        }
+    }
+    output
 }
 
 struct AwkParser {
@@ -717,19 +780,24 @@ impl AwkParser {
                 Ok(AwkStmt::Print(args))
             }
             _ => {
-                // Scalar assignment forms: `var += expr` and `var ++`.
                 let name = self.next().ok_or_else(|| awk_unsupported(&self.program))?;
-                if name.contains('"') || name.starts_with('/') || name == "$" {
+                if !awk_identifier(&name) || matches!(name.as_str(),
+                    "NR" | "FNR" | "NF" | "FILENAME" | "length" | "FS" | "OFS" | "RS" | "ORS" | "OFMT" | "CONVFMT"
+                ) {
                     return Err(awk_unsupported(&self.program));
                 }
-                match self.next().as_deref() {
-                    Some("+=") => {
-                        let value = self.parse_concat()?;
-                        Ok(AwkStmt::AssignAdd(name, value))
-                    }
-                    Some("++") => Ok(AwkStmt::Increment(name)),
-                    _ => Err(awk_unsupported(&self.program)),
-                }
+                let op = match self.next().as_deref() {
+                    Some("=") => None,
+                    Some("+=") => Some(AwkArithmetic::Add),
+                    Some("-=") => Some(AwkArithmetic::Subtract),
+                    Some("*=") => Some(AwkArithmetic::Multiply),
+                    Some("/=") => Some(AwkArithmetic::Divide),
+                    Some("%=") => Some(AwkArithmetic::Remainder),
+                    Some("++") => return Ok(AwkStmt::Increment(name)),
+                    _ => return Err(awk_unsupported(&self.program)),
+                };
+                let value = self.parse_concat()?;
+                Ok(AwkStmt::Assign { name, op, value })
             }
         }
     }
@@ -781,7 +849,7 @@ impl AwkParser {
         let mut left = self.parse_additive()?;
         loop {
             match self.peek().map(String::as_str) {
-                Some(";") | Some("}") | Some(",") | Some(")") | None => break,
+                Some(";") | Some("{") | Some("}") | Some(",") | Some(")") | None => break,
                 Some("==") | Some("!=") | Some("<") | Some(">") | Some("<=") | Some(">=") | Some("&&") | Some("||") => break,
                 _ => {
                     let right = self.parse_additive()?;
@@ -799,12 +867,12 @@ impl AwkParser {
                 Some("+") => {
                     self.pos += 1;
                     let right = self.parse_multiplicative()?;
-                    left = AwkExpr::Add(Box::new(left), Box::new(right));
+                    left = AwkExpr::Arithmetic(AwkArithmetic::Add, Box::new(left), Box::new(right));
                 }
                 Some("-") => {
                     self.pos += 1;
                     let right = self.parse_multiplicative()?;
-                    left = AwkExpr::Sub(Box::new(left), Box::new(right));
+                    left = AwkExpr::Arithmetic(AwkArithmetic::Subtract, Box::new(left), Box::new(right));
                 }
                 _ => return Ok(left),
             }
@@ -818,12 +886,17 @@ impl AwkParser {
                 Some("*") => {
                     self.pos += 1;
                     let right = self.parse_unary()?;
-                    left = AwkExpr::Mul(Box::new(left), Box::new(right));
+                    left = AwkExpr::Arithmetic(AwkArithmetic::Multiply, Box::new(left), Box::new(right));
                 }
                 Some("/") => {
                     self.pos += 1;
                     let right = self.parse_unary()?;
-                    left = AwkExpr::Div(Box::new(left), Box::new(right));
+                    left = AwkExpr::Arithmetic(AwkArithmetic::Divide, Box::new(left), Box::new(right));
+                }
+                Some("%") => {
+                    self.pos += 1;
+                    let right = self.parse_unary()?;
+                    left = AwkExpr::Arithmetic(AwkArithmetic::Remainder, Box::new(left), Box::new(right));
                 }
                 _ => return Ok(left),
             }
@@ -835,6 +908,10 @@ impl AwkParser {
         // without holding the borrow.
         let peeked = self.peek().cloned();
         match peeked.as_deref() {
+            Some("-") => {
+                self.pos += 1;
+                Ok(AwkExpr::Negative(Box::new(self.parse_unary()?)))
+            }
             Some("!") => {
                 self.pos += 1;
                 let inner = self.parse_unary()?;
@@ -842,12 +919,18 @@ impl AwkParser {
             }
             Some(token) if token.starts_with('/') && token.ends_with('/') && token.len() >= 2 => {
                 self.pos += 1;
-                let pattern = token[1..token.len() - 1].to_string();
-                Ok(AwkExpr::Match(pattern))
+                let pattern = token[1..token.len() - 1].replace(r"\/", "/");
+                let regex = regex::Regex::new(&pattern).map_err(|error| {
+                    FlintError::new(ErrorCode::ExecutionFailed, format!("awk: invalid regex: {error}"))
+                })?;
+                Ok(AwkExpr::Match(AwkRegex(regex)))
             }
             Some("$") => {
                 self.pos += 1;
                 let token = self.next().ok_or_else(|| awk_unsupported(&self.program))?;
+                if token == "NF" {
+                    return Ok(AwkExpr::LastField);
+                }
                 let field: usize = token.parse().map_err(|_| awk_unsupported(&self.program))?;
                 Ok(AwkExpr::Field(field))
             }
@@ -858,7 +941,9 @@ impl AwkParser {
     fn parse_primary(&mut self) -> Result<AwkExpr, FlintError> {
         let token = self.next().ok_or_else(|| awk_unsupported(&self.program))?;
         match token.as_str() {
-            "NR" => Ok(AwkExpr::Nr),
+            "NR" | "FNR" => Ok(AwkExpr::Nr),
+            "length" => Ok(AwkExpr::Length),
+            "BEGIN" | "END" | "print" => Err(awk_unsupported(&self.program)),
             "NF" => Ok(AwkExpr::Nf),
             "FILENAME" => Ok(AwkExpr::Filename),
             "(" => {
@@ -868,12 +953,12 @@ impl AwkParser {
             }
             _ => {
                 if token.starts_with('"') && token.ends_with('"') && token.len() >= 2 {
-                    return Ok(AwkExpr::Str(token[1..token.len() - 1].to_string()));
+                    return Ok(AwkExpr::Str(awk_string(&token[1..token.len() - 1])));
                 }
                 if let Ok(value) = token.parse::<f64>() {
                     return Ok(AwkExpr::Num(value));
                 }
-                if token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !token.is_empty() {
+                if awk_identifier(&token) {
                     return Ok(AwkExpr::Var(token));
                 }
                 Err(awk_unsupported(&self.program))
@@ -893,14 +978,15 @@ pub(crate) fn parse_awk_rules(program: &str) -> Result<Vec<AwkRule>, FlintError>
 }
 
 fn field_value(record: &AwkRecord, index: usize) -> AwkValue {
-    if index == 0 {
-        return AwkValue::Str(record.line.to_string());
+    let text = if index == 0 {
+        record.line
+    } else {
+        record.fields.get(index - 1).map(String::as_str).unwrap_or_default()
+    };
+    match text.trim().parse::<f64>() {
+        Ok(number) if number.is_finite() => AwkValue::NumericText(text.to_owned(), number),
+        _ => AwkValue::Str(text.to_owned()),
     }
-    record
-        .fields
-        .get(index - 1)
-        .map(|field| AwkValue::Str(field.clone()))
-        .unwrap_or(AwkValue::Str(String::new()))
 }
 
 fn eval_expr(expr: &AwkExpr, record: Option<&AwkRecord>, vars: &mut std::collections::BTreeMap<String, AwkValue>) -> AwkValue {
@@ -911,23 +997,21 @@ fn eval_expr(expr: &AwkExpr, record: Option<&AwkRecord>, vars: &mut std::collect
             };
             field_value(record, *index)
         }
+        AwkExpr::LastField => record
+            .map(|record| field_value(record, record.fields.len()))
+            .unwrap_or_else(|| AwkValue::Str(String::new())),
+        AwkExpr::Length => AwkValue::Num(record.map_or(0, |record| record.line.chars().count()) as f64),
         AwkExpr::Nr => AwkValue::Num(record.map(|r| r.nr).unwrap_or(0) as f64),
         AwkExpr::Nf => AwkValue::Num(record.map(|r| r.fields.len()).unwrap_or(0) as f64),
         AwkExpr::Filename => AwkValue::Str(record.map(|r| r.filename.to_string()).unwrap_or_default()),
         AwkExpr::Num(value) => AwkValue::Num(*value),
         AwkExpr::Str(text) => AwkValue::Str(text.clone()),
         AwkExpr::Var(name) => vars.get(name).cloned().unwrap_or(AwkValue::Str(String::new())),
-        AwkExpr::Add(left, right) => AwkValue::Num(eval_expr(left, record, vars).numeric() + eval_expr(right, record, vars).numeric()),
-        AwkExpr::Sub(left, right) => AwkValue::Num(eval_expr(left, record, vars).numeric() - eval_expr(right, record, vars).numeric()),
-        AwkExpr::Mul(left, right) => AwkValue::Num(eval_expr(left, record, vars).numeric() * eval_expr(right, record, vars).numeric()),
-        AwkExpr::Div(left, right) => {
-            let divisor = eval_expr(right, record, vars).numeric();
-            if divisor == 0.0 {
-                AwkValue::Num(0.0)
-            } else {
-                AwkValue::Num(eval_expr(left, record, vars).numeric() / divisor)
-            }
-        }
+        AwkExpr::Arithmetic(op, left, right) => AwkValue::Num(op.apply(
+            eval_expr(left, record, vars).numeric(),
+            eval_expr(right, record, vars).numeric(),
+        )),
+        AwkExpr::Negative(inner) => AwkValue::Num(-eval_expr(inner, record, vars).numeric()),
         AwkExpr::Concat(left, right) => {
             let text = format!("{}{}", eval_expr(left, record, vars).text(), eval_expr(right, record, vars).text());
             AwkValue::Str(text)
@@ -952,7 +1036,7 @@ fn eval_expr(expr: &AwkExpr, record: Option<&AwkRecord>, vars: &mut std::collect
             let Some(record) = record else {
                 return AwkValue::Num(0.0);
             };
-            AwkValue::Num(if regex_matches(pattern, record.line, false) { 1.0 } else { 0.0 })
+            AwkValue::Num(if pattern.0.is_match(record.line) { 1.0 } else { 0.0 })
         }
         AwkExpr::Negate(inner) => {
             AwkValue::Num(if eval_expr(inner, record, vars).truthy() { 0.0 } else { 1.0 })
@@ -969,8 +1053,7 @@ fn compare_values(
 ) -> AwkValue {
     let left_value = eval_expr(left, record, vars);
     let right_value = eval_expr(right, record, vars);
-    // Numeric comparison when both sides are numeric-looking; otherwise
-    // string comparison (the executed `$2 > 10` and `$1 == "alpha"` rows).
+    // Literal strings keep their text type even when they resemble numbers.
     let ordering = if is_numeric_value(&left_value) && is_numeric_value(&right_value) {
         left_value
             .numeric()
@@ -984,8 +1067,8 @@ fn compare_values(
 
 fn is_numeric_value(value: &AwkValue) -> bool {
     match value {
-        AwkValue::Num(_) => true,
-        AwkValue::Str(text) => !text.trim().is_empty() && text.trim().parse::<f64>().is_ok(),
+        AwkValue::Num(_) | AwkValue::NumericText(_, _) => true,
+        AwkValue::Str(_) => false,
     }
 }
 
@@ -1081,9 +1164,15 @@ fn run_stmts(
                 }
                 output.push('\n');
             }
-            AwkStmt::AssignAdd(name, value) => {
-                let current = vars.get(name).cloned().unwrap_or(AwkValue::Str(String::new()));
-                let updated = AwkValue::Num(current.numeric() + eval_expr(value, record, vars).numeric());
+            AwkStmt::Assign { name, op, value } => {
+                let value = eval_expr(value, record, vars);
+                let updated = match op {
+                    Some(op) => {
+                        let current = vars.get(name).map_or(0.0, AwkValue::numeric);
+                        AwkValue::Num(op.apply(current, value.numeric()))
+                    }
+                    None => value,
+                };
                 vars.insert(name.clone(), updated);
             }
             AwkStmt::Increment(name) => {

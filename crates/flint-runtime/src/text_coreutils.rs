@@ -14,31 +14,60 @@ fn bad_flag(name: &str, flag: &str, supported: &str) -> FlintError {
 pub(super) fn real_path(path: &str) -> bool { !matches!(path, "-" | "/dev/stdin" | "/dev/null") }
 
 pub(super) fn parse_head_tail(name: &str, args: &[String]) -> Result<HeadTailPlan, FlintError> {
-    let mut count = 10;
-    let mut bytes_mode = false;
-    let mut paths = Vec::new();
+    let mut plan = HeadTailPlan {
+        count: SliceCount::Take(10),
+        bytes_mode: false,
+        paths: Vec::new(),
+        refusal: None,
+    };
+    let mut iter = args.iter().map(String::as_str);
     let mut options = true;
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if options && a == "--" { options = false; }
-        else if options && matches!(a, "-n" | "--lines" | "-c" | "--bytes") {
-            let v = args.get(i+1).ok_or_else(|| FlintError::new(ErrorCode::ParseError, "missing count"))?;
-            let n = v.parse::<usize>().map_err(|_| FlintError::new(ErrorCode::ParseError, "invalid count"))?;
-            // CD's observed --lines spelling consumes its operand but leaves the
-            // line count at the default; this oddity is explicit, not a fallback.
-            if a != "--lines" { count = n; }
-            bytes_mode = matches!(a, "-c" | "--bytes");
-            i += 1;
-        } else if options && a.starts_with('-') && a.len()>1 && a[1..].bytes().all(|b| b.is_ascii_digit()) {
-            count = a[1..].parse().map_err(|_| FlintError::new(ErrorCode::ParseError,"invalid count"))?;
-        } else if options && a.starts_with('-') && a != "-" {
-            return Err(bad_flag(name,a,"-n --lines -c --bytes"));
-        } else { paths.push(a.to_string()); }
-        i += 1;
+    while let Some(arg) = iter.next() {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if !options || !arg.starts_with('-') || arg == "-" {
+            plan.paths.push(arg.to_owned());
+            continue;
+        }
+        let (bytes, raw, legacy) = if matches!(arg, "-n" | "-c" | "--lines" | "--bytes") {
+            let raw = iter
+                .next()
+                .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "missing count"))?;
+            (matches!(arg, "-c" | "--bytes"), raw, false)
+        } else if let Some(raw) = arg
+            .strip_prefix("--lines=")
+            .or_else(|| arg.strip_prefix("-n"))
+        {
+            (false, raw, false)
+        } else if let Some(raw) = arg
+            .strip_prefix("--bytes=")
+            .or_else(|| arg.strip_prefix("-c"))
+        {
+            (true, raw, false)
+        } else if arg[1..].bytes().all(|byte| byte.is_ascii_digit()) {
+            (false, &arg[1..], true)
+        } else {
+            return Err(bad_flag(name, arg, "-n --lines -c --bytes"));
+        };
+        let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(FlintError::new(ErrorCode::ParseError, "invalid count"));
+        }
+        let count = digits
+            .parse::<usize>()
+            .map_err(|_| FlintError::new(ErrorCode::ParseError, "invalid count"))?;
+        plan.bytes_mode = bytes;
+        plan.count = match (name, raw.as_bytes()[0], legacy) {
+            ("head", b'-', false) => SliceCount::ExceptLast(count),
+            ("tail", b'+', false) => SliceCount::From(count.saturating_sub(1)),
+            _ => SliceCount::Take(count),
+        };
     }
-    Ok(HeadTailPlan { count, bytes_mode, paths, refusal: None })
+    Ok(plan)
 }
+
 pub(super) fn parse_wc(args: &[String]) -> Result<WcPlan, FlintError> {
     let (mut line,mut word,mut byte)=(false,false,false);
     let mut paths = Vec::new();
@@ -89,7 +118,7 @@ pub(super) fn parse_uniq(args: &[String]) -> Result<UniqPlan, FlintError> {
 }
 // Outer Err is a refusal (including confinement/authorization). Only an
 // explicitly classified operational error can become a command diagnostic.
-fn read_input(fs: &FileSystem, cwd: &Path, path: Option<&str>, input: &[u8]) -> Result<Result<Vec<u8>, OperandFailure>, FlintError> {
+pub(super) fn read_input(fs: &FileSystem, cwd: &Path, path: Option<&str>, input: &[u8]) -> Result<Result<Vec<u8>, OperandFailure>, FlintError> {
     match path {
         None | Some("-" | "/dev/stdin") => return Ok(Ok(input.to_vec())),
         Some("/dev/null") => return Ok(Ok(Vec::new())),
@@ -116,28 +145,54 @@ pub(super) fn head_tail(name: &str, plan: &HeadTailPlan, fs: &FileSystem, cwd: &
     let bytes=match read_input(fs,cwd,Some(operand),input)? {
         Ok(b)=>b, Err(f)=>return Ok(operand_failure(name,operand,f,cwd)),
     };
-    let out=if plan.bytes_mode {
-        if name=="head" {bytes[..bytes.len().min(plan.count)].to_vec()} else {bytes[bytes.len().saturating_sub(plan.count)..].to_vec()}
+    let slice = |len: usize| match plan.count {
+        SliceCount::Take(count) if name == "head" => 0..len.min(count),
+        SliceCount::Take(count) => len.saturating_sub(count)..len,
+        SliceCount::ExceptLast(count) => 0..len.saturating_sub(count),
+        SliceCount::From(start) => len.min(start)..len,
+    };
+    let out = if plan.bytes_mode {
+        bytes[slice(bytes.len())].to_vec()
     } else {
-        let text=String::from_utf8_lossy(&bytes);
-        let lines:Vec<_>=text.lines().collect();
-        let selected=if name=="head" {&lines[..lines.len().min(plan.count)]} else {&lines[lines.len().saturating_sub(plan.count)..]};
-        selected.iter().flat_map(|l| l.as_bytes().iter().copied().chain(std::iter::once(b'\n'))).collect()
+        let mut offsets = vec![0];
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                offsets.push(index + 1);
+            }
+        }
+        if offsets.last().copied() != Some(bytes.len()) {
+            offsets.push(bytes.len());
+        }
+        let range = slice(offsets.len() - 1);
+        bytes[offsets[range.start]..offsets[range.end]].to_vec()
     };
     Ok(output(out,0,cwd))
 }
-pub(super) fn wc(plan: &WcPlan, fs: &FileSystem, cwd: &Path, input: &[u8]) -> Result<BuiltinOutput, FlintError> {
+pub(super) fn wc(
+    plan: &WcPlan, fs: &FileSystem, cwd: &Path, input: &[u8], stdin_is_file: bool,
+) -> Result<BuiltinOutput, FlintError> {
     let defaults=!plan.line && !plan.word && !plan.byte;
     let flags=[plan.line||defaults,plan.word||defaults,plan.byte||defaults];
     let selected=flags.iter().filter(|f| **f).count();
     let paths:Vec<Option<&str>>=if plan.paths.is_empty(){vec![None]}else{plan.paths.iter().map(|p|Some(p.as_str())).collect()};
     let mut rows=Vec::new(); let mut totals=[0u64;3]; let mut stderr=Vec::new(); let mut status=0;
     let mut size=0u64; let mut fallback=false;
+    let mut unread_stdin = input;
     for path in &paths {
-        match read_input(fs,cwd,*path,input)? {
+        let stdin = if matches!(path, None | Some("-" | "/dev/stdin")) {
+            std::mem::take(&mut unread_stdin)
+        } else {
+            &[]
+        };
+        match read_input(fs,cwd,*path,stdin)? {
             Ok(b)=> {
                 let counts=[b.iter().filter(|b| **b==b'\n').count() as u64,String::from_utf8_lossy(&b).split_whitespace().count() as u64,b.len() as u64];
-                if path.is_none() || path.is_some_and(|p| !real_path(p)) {fallback=true;} else {size=size.saturating_add(b.len() as u64);}
+                let is_stdin = matches!(path, None | Some("-" | "/dev/stdin"));
+                if (is_stdin && !stdin_is_file) || matches!(path, Some("/dev/null")) {
+                    fallback = true;
+                } else {
+                    size = size.saturating_add(b.len() as u64);
+                }
                 for i in 0..3 {totals[i]=totals[i].saturating_add(counts[i]);}
                 rows.push((counts,*path));
             }
@@ -149,7 +204,13 @@ pub(super) fn wc(plan: &WcPlan, fs: &FileSystem, cwd: &Path, input: &[u8]) -> Re
             }
         }
     }
-    let width=if fallback {if paths.len()==1 && selected==1 && rows.first().is_some_and(|r|r.1.is_none() || r.1==Some("-")){1}else{7}} else if paths.len()==1 && selected==1 {1} else {size.to_string().len()};
+    let width = if paths.len() == 1 && selected == 1 {
+        1
+    } else if fallback {
+        7
+    } else {
+        size.to_string().len()
+    };
     if paths.len()>1 { rows.push((totals,Some("total"))); }
     let mut out=String::new();
     for (counts,path) in rows {
@@ -158,30 +219,153 @@ pub(super) fn wc(plan: &WcPlan, fs: &FileSystem, cwd: &Path, input: &[u8]) -> Re
     }
     let mut result=output(out.into_bytes(),status,cwd); result.stderr=stderr; Ok(result)
 }
-pub(super) fn sort(plan: &SortPlan, fs: &FileSystem, cwd: &Path, input: &[u8]) -> Result<BuiltinOutput, FlintError> {
-    if let Some(construct) = &plan.refusal { return Err(unsupported(construct.clone())); }
-    let operand=plan.paths.first().map(|p| p.as_str()).unwrap_or("-");
-    let b=match read_input(fs,cwd,Some(operand),input)? {Ok(b)=>b,Err(f)=>return Ok(operand_failure("sort",operand,f,cwd))};
-    let text=String::from_utf8_lossy(&b); let mut lines:Vec<_>=text.lines().collect();
-    if plan.numeric {lines.sort_by(|a,b|a.trim().parse::<f64>().ok().partial_cmp(&b.trim().parse::<f64>().ok()).unwrap_or(std::cmp::Ordering::Equal));} else {lines.sort();}
-    if plan.reverse {lines.reverse();}
-    if plan.unique {lines.dedup();}
-    Ok(output(lines.iter().flat_map(|l|l.as_bytes().iter().copied().chain(std::iter::once(b'\n'))).collect(),0,cwd))
+pub(super) fn byte_records(input: &[u8]) -> impl Iterator<Item = &[u8]> {
+    input
+        .split_inclusive(|byte| *byte == b'\n')
+        .map(|record| record.strip_suffix(b"\n").unwrap_or(record))
 }
-pub(super) fn uniq(plan: &UniqPlan, fs: &FileSystem, cwd: &Path, input: &[u8]) -> Result<BuiltinOutput, FlintError> {
-    if let Some(construct) = &plan.refusal { return Err(unsupported(construct.clone())); }
-    let operand=plan.paths.first().map(|p| p.as_str()).unwrap_or("-");
-    let b=match read_input(fs,cwd,Some(operand),input)? {
-        Ok(b)=>b,Err(OperandFailure::IsDirectory)=>return Ok(output_with_stderr(format!("uniq: error reading '{}'\n",operand).into_bytes(),1,cwd)),
-        Err(f)=>return Ok(operand_failure("uniq",operand,f,cwd)),
+
+// GNU numeric sort compares the leading decimal number, not an i64
+// parsed from the entire record. Keep borrowed digit slices so the order
+// is exact even for values beyond machine integer or floating precision.
+#[derive(Clone, Copy)]
+struct DecimalKey<'a> {
+    negative: bool,
+    integer: &'a [u8],
+    fraction: &'a [u8],
+}
+impl<'a> DecimalKey<'a> {
+    fn new(mut raw: &'a [u8]) -> Self {
+        while raw.first().is_some_and(|b| matches!(b, b' ' | b'\t')) {
+            raw = &raw[1..];
+        }
+        let negative = raw.first() == Some(&b'-');
+        if negative {
+            raw = &raw[1..];
+        }
+        let digits = raw.iter().take_while(|b| b.is_ascii_digit()).count();
+        let mut integer = &raw[..digits];
+        while integer.first() == Some(&b'0') {
+            integer = &integer[1..];
+        }
+        let mut fraction = if raw.get(digits) == Some(&b'.') {
+            let rest = &raw[digits + 1..];
+            &rest[..rest.iter().take_while(|b| b.is_ascii_digit()).count()]
+        } else {
+            &raw[..0]
+        };
+        while fraction.last() == Some(&b'0') {
+            fraction = &fraction[..fraction.len() - 1];
+        }
+        Self {
+            negative: negative && (!integer.is_empty() || !fraction.is_empty()),
+            integer,
+            fraction,
+        }
+    }
+    fn cmp(self, other: Self) -> std::cmp::Ordering {
+        if self.negative != other.negative {
+            return other.negative.cmp(&self.negative);
+        }
+        let magnitude = self
+            .integer
+            .len()
+            .cmp(&other.integer.len())
+            .then_with(|| self.integer.cmp(other.integer))
+            .then_with(|| self.fraction.cmp(other.fraction));
+        if self.negative {
+            magnitude.reverse()
+        } else {
+            magnitude
+        }
+    }
+}
+
+pub(super) fn sort(
+    plan: &SortPlan,
+    fs: &FileSystem,
+    cwd: &Path,
+    input: &[u8],
+) -> Result<BuiltinOutput, FlintError> {
+    if let Some(construct) = &plan.refusal {
+        return Err(unsupported(construct.clone()));
+    }
+    let operand = plan.paths.first().map(String::as_str).unwrap_or("-");
+    let bytes = match read_input(fs, cwd, Some(operand), input)? {
+        Ok(bytes) => bytes,
+        Err(failure) => return Ok(operand_failure("sort", operand, failure, cwd)),
     };
-    let text=String::from_utf8_lossy(&b); let lines:Vec<_>=text.lines().collect(); let mut out=String::new(); let mut i=0;
-    while i<lines.len() {let mut j=i+1;while j<lines.len() && lines[j]==lines[i]{j+=1;} if plan.count{out.push_str(&format!("{:>7} ",j-i));} out.push_str(lines[i]);out.push('\n');i=j;}
-    Ok(output(out.into_bytes(),0,cwd))
+    let mut lines: Vec<_> = byte_records(&bytes)
+        .map(|line| (line, plan.numeric.then(|| DecimalKey::new(line))))
+        .collect();
+    let compare = |left: &(&[u8], Option<DecimalKey<'_>>),
+                   right: &(&[u8], Option<DecimalKey<'_>>)| {
+        match (left.1, right.1) {
+            (Some(left), Some(right)) => left.cmp(right),
+            _ => left.0.cmp(right.0),
+        }
+    };
+    lines.sort_by(|left, right| {
+        let mut order = compare(left, right);
+        if plan.numeric && !plan.unique {
+            order = order.then_with(|| left.0.cmp(right.0));
+        }
+        if plan.reverse {
+            order.reverse()
+        } else {
+            order
+        }
+    });
+    if plan.unique {
+        lines.dedup_by(|left, right| compare(left, right).is_eq());
+    }
+    let mut out = Vec::new();
+    for (line, _) in lines {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    Ok(output(out, 0, cwd))
+}
+
+pub(super) fn uniq(
+    plan: &UniqPlan,
+    fs: &FileSystem,
+    cwd: &Path,
+    input: &[u8],
+) -> Result<BuiltinOutput, FlintError> {
+    if let Some(construct) = &plan.refusal {
+        return Err(unsupported(construct.clone()));
+    }
+    let operand = plan.paths.first().map(String::as_str).unwrap_or("-");
+    let bytes = match read_input(fs, cwd, Some(operand), input)? {
+        Ok(bytes) => bytes,
+        Err(OperandFailure::IsDirectory) => {
+            return Ok(output_with_stderr(
+                format!("uniq: error reading '{operand}'\n").into_bytes(),
+                1,
+                cwd,
+            ));
+        }
+        Err(failure) => return Ok(operand_failure("uniq", operand, failure, cwd)),
+    };
+    let mut out = Vec::new();
+    let mut lines = byte_records(&bytes).peekable();
+    while let Some(line) = lines.next() {
+        let mut count = 1;
+        while lines.next_if(|next| *next == line).is_some() {
+            count += 1;
+        }
+        if plan.count {
+            out.extend_from_slice(format!("{count:>7} ").as_bytes());
+        }
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    Ok(output(out, 0, cwd))
 }
 
 // ---------------------------------------------------------------------------
-// C40 — diff (unified output only)
+// C40 — diff
 // ---------------------------------------------------------------------------
 
 /// A refusal whose `construct` field stays `None`.
@@ -198,17 +382,17 @@ fn runtime_error(message: &str) -> FlintError {
     FlintError::new(ErrorCode::ExecutionFailed, message.to_string())
 }
 
-/// CD's `diff` open failure. The absolute path and the host's own wording are
-/// embedded, so parity tests pin the code and the IoFailure kind rather than
-/// the literal text (FLINT-CD-003).
 pub(super) fn open_failure(resolved: &Path, io_message: &str) -> FlintError {
     FlintError::new(
         ErrorCode::ExecutionFailed,
         format!("Flint could not open {}: {io_message}", resolved.display()),
     )
 }
+
 pub(super) fn diff_unknown_flag(flag: &str) -> FlintError {
-    unsupported_plain(format!("diff supports unified output only (-u, --label); got {flag}"))
+    unsupported_plain(format!(
+        "diff supports normal, unified, brief and recursive comparison; got {flag}"
+    ))
 }
 pub(super) fn diff_label_missing() -> FlintError {
     runtime_error("diff: --label requires a value")
@@ -223,18 +407,66 @@ const DIFF_LINE_CAP: usize = 20_000;
 /// here. This is the one diff parameter the executed evidence does not pin.
 const DIFF_CONTEXT: usize = 3;
 
-pub(super) struct DiffSide { pub label: String, pub lines: Vec<String>, pub trailing_newline: bool }
-
-pub(super) fn diff_side(label: String, bytes: &[u8]) -> Result<DiffSide, FlintError> {
-    let text = String::from_utf8_lossy(bytes);
-    let lines: Vec<String> = text.lines().map(|line| line.to_string()).collect();
-    if lines.len() > DIFF_LINE_CAP {
-        return Err(runtime_error("diff inputs exceed the 20000-line builtin cap"));
+pub(crate) fn diff_files(
+    plan: &DiffPlan,
+    filesystem: &FileSystem,
+    cwd: &Path,
+    input: &[u8],
+) -> Result<BuiltinOutput, FlintError> {
+    let [left, right] = plan.operands.as_slice() else {
+        return Ok(output_with_stderr(
+            b"diff: expected exactly two files\n".to_vec(),
+            2,
+            cwd,
+        ));
+    };
+    let left_label = plan.labels.first().unwrap_or(left);
+    let right_label = plan.labels.get(1).unwrap_or(right);
+    let mut values = Vec::with_capacity(2);
+    for operand in [left, right] {
+        match read_input(filesystem, cwd, Some(operand), input)? {
+            Ok(bytes) => values.push(bytes),
+            Err(failure) => {
+                let diagnostic = format!("diff: {operand}: {}\n", failure.reason());
+                return Ok(output_with_stderr(diagnostic.into_bytes(), 2, cwd));
+            }
+        }
     }
-    Ok(DiffSide { label, lines, trailing_newline: text.ends_with('\n') })
+    let left = &values[0];
+    let right = &values[1];
+    let stdout = if plan.mode == DiffMode::Brief {
+        if left == right {
+            Vec::new()
+        } else {
+            format!("Files {left_label} and {right_label} differ\n").into_bytes()
+        }
+    } else if left.contains(&0) || right.contains(&0) {
+        if left == right {
+            Vec::new()
+        } else {
+            format!("Binary files {left_label} and {right_label} differ\n").into_bytes()
+        }
+    } else {
+        render_diff(left, right, left_label, right_label, plan.mode)?
+    };
+    Ok(output(stdout, i32::from(left != right), cwd))
 }
 
-enum Edit { Equal(usize, usize), Delete(usize), Insert(usize) }
+fn diff_lines(bytes: &[u8]) -> Result<Vec<&[u8]>, FlintError> {
+    let lines: Vec<_> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
+    if lines.len() > DIFF_LINE_CAP {
+        return Err(runtime_error(
+            "diff inputs exceed the 20000-line builtin cap",
+        ));
+    }
+    Ok(lines)
+}
+
+enum Edit {
+    Equal(usize),
+    Delete(usize),
+    Insert(usize),
+}
 
 /// Longest-common-subsequence edit script over line slices.
 ///
@@ -243,7 +475,7 @@ enum Edit { Equal(usize, usize), Delete(usize), Insert(usize) }
 /// middle is emitted as one delete-all/insert-all block: correct output, but
 /// not minimal. That degradation is deliberate and bounded rather than an
 /// unbounded table or a silently wrong script.
-fn lcs_edits(a: &[String], b: &[String], offset: usize) -> Vec<Edit> {
+fn lcs_edits(a: &[&[u8]], b: &[&[u8]], offset: usize) -> Vec<Edit> {
     const CELL_BUDGET: usize = 4_000_000;
     let (n, m) = (a.len(), b.len());
     if n == 0 || m == 0 || n.saturating_mul(m) > CELL_BUDGET {
@@ -266,7 +498,7 @@ fn lcs_edits(a: &[String], b: &[String], offset: usize) -> Vec<Edit> {
     let (mut i, mut j) = (0usize, 0usize);
     while i < n && j < m {
         if a[i] == b[j] {
-            out.push(Edit::Equal(offset + i, offset + j));
+            out.push(Edit::Equal(offset + i));
             i += 1;
             j += 1;
         } else if table[i + 1][j] >= table[i][j + 1] {
@@ -282,7 +514,7 @@ fn lcs_edits(a: &[String], b: &[String], offset: usize) -> Vec<Edit> {
     out
 }
 
-fn line_edits(a: &[String], b: &[String]) -> Vec<Edit> {
+fn line_edits(a: &[&[u8]], b: &[&[u8]]) -> Vec<Edit> {
     let mut prefix = 0;
     while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
         prefix += 1;
@@ -294,20 +526,31 @@ fn line_edits(a: &[String], b: &[String]) -> Vec<Edit> {
     {
         suffix += 1;
     }
-    let mut edits: Vec<Edit> = (0..prefix).map(|i| Edit::Equal(i, i)).collect();
-    edits.extend(lcs_edits(&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix], prefix));
-    edits.extend((0..suffix).map(|k| {
-        Edit::Equal(a.len() - suffix + k, b.len() - suffix + k)
-    }));
+    let mut edits: Vec<Edit> = (0..prefix).map(|i| Edit::Equal(i)).collect();
+    edits.extend(lcs_edits(
+        &a[prefix..a.len() - suffix],
+        &b[prefix..b.len() - suffix],
+        prefix,
+    ));
+    edits.extend((0..suffix).map(|k| Edit::Equal(a.len() - suffix + k)));
     edits
 }
 
-/// Renders CD's unified diff. Returns an empty string when the sides are equal,
-/// which is how `diff` reports "no differences" (status 0, no output).
-pub(super) fn unified_diff(left: &DiffSide, right: &DiffSide) -> String {
-    let edits = line_edits(&left.lines, &right.lines);
+fn render_diff(
+    left: &[u8],
+    right: &[u8],
+    left_label: &str,
+    right_label: &str,
+    mode: DiffMode,
+) -> Result<Vec<u8>, FlintError> {
+    let left = diff_lines(left)?;
+    let right = diff_lines(right)?;
+    let edits = line_edits(&left, &right);
     if edits.iter().all(|edit| matches!(edit, Edit::Equal(..))) {
-        return String::new();
+        return Ok(Vec::new());
+    }
+    if mode == DiffMode::Normal {
+        return Ok(normal_diff(&left, &right, &edits));
     }
     // Group change runs, merging runs separated by no more than 2*CONTEXT
     // equal lines so their expanded context windows stay disjoint.
@@ -337,9 +580,7 @@ pub(super) fn unified_diff(left: &DiffSide, right: &DiffSide) -> String {
         groups.push((i, end));
         i = end;
     }
-    let mut out = String::new();
-    // The file header is emitted once; each hunk follows with a bare `@@` line.
-    out.push_str(&format!("--- {}\n+++ {}\n", left.label, right.label));
+    let mut out = format!("--- {left_label}\n+++ {right_label}\n").into_bytes();
     for (start, end) in groups {
         let from = start.saturating_sub(DIFF_CONTEXT);
         let to = (end + DIFF_CONTEXT).min(total);
@@ -378,42 +619,83 @@ pub(super) fn unified_diff(left: &DiffSide, right: &DiffSide) -> String {
                 format!("{},{}", before + 1, count)
             }
         };
-        out.push_str(&format!(
-            "@@ -{} +{} @@\n",
-            header(left_before, left_count),
-            header(right_before, right_count)
-        ));
+        out.extend_from_slice(
+            format!(
+                "@@ -{} +{} @@\n",
+                header(left_before, left_count),
+                header(right_before, right_count)
+            )
+            .as_bytes(),
+        );
         for edit in &edits[from..to] {
             match edit {
-                Edit::Equal(l, r) => {
-                    out.push(' ');
-                    out.push_str(&left.lines[*l]);
-                    out.push('\n');
-                    if *l + 1 == left.lines.len() && !left.trailing_newline {
-                        out.push_str("\\ No newline at end of file\n");
-                    }
-                    let _ = r;
-                }
-                Edit::Delete(l) => {
-                    out.push('-');
-                    out.push_str(&left.lines[*l]);
-                    out.push('\n');
-                    if *l + 1 == left.lines.len() && !left.trailing_newline {
-                        out.push_str("\\ No newline at end of file\n");
-                    }
-                }
-                Edit::Insert(r) => {
-                    out.push('+');
-                    out.push_str(&right.lines[*r]);
-                    out.push('\n');
-                    if *r + 1 == right.lines.len() && !right.trailing_newline {
-                        out.push_str("\\ No newline at end of file\n");
-                    }
-                }
+                Edit::Equal(l) => emit_diff_line(&mut out, b" ", left[*l]),
+                Edit::Delete(l) => emit_diff_line(&mut out, b"-", left[*l]),
+                Edit::Insert(r) => emit_diff_line(&mut out, b"+", right[*r]),
             }
         }
     }
-    out
+    Ok(out)
+}
+
+fn emit_diff_line(out: &mut Vec<u8>, prefix: &[u8], line: &[u8]) {
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(line);
+    if !line.ends_with(b"\n") {
+        out.extend_from_slice(b"\n\\ No newline at end of file\n");
+    }
+}
+
+fn normal_diff(left: &[&[u8]], right: &[&[u8]], edits: &[Edit]) -> Vec<u8> {
+    let range = |start: usize, end: usize| match end - start {
+        0 => start.to_string(),
+        1 => (start + 1).to_string(),
+        _ => format!("{},{}", start + 1, end),
+    };
+    let mut output = Vec::new();
+    let (mut l, mut r, mut index) = (0, 0, 0);
+    while index < edits.len() {
+        if matches!(edits[index], Edit::Equal(..)) {
+            l += 1;
+            r += 1;
+            index += 1;
+            continue;
+        }
+        let (left_start, right_start) = (l, r);
+        while let Some(edit) = edits.get(index) {
+            match edit {
+                Edit::Equal(..) => break,
+                Edit::Delete(_) => l += 1,
+                Edit::Insert(_) => r += 1,
+            }
+            index += 1;
+        }
+        let opcode = if left_start == l {
+            'a'
+        } else if right_start == r {
+            'd'
+        } else {
+            'c'
+        };
+        output.extend_from_slice(
+            format!(
+                "{}{opcode}{}\n",
+                range(left_start, l),
+                range(right_start, r)
+            )
+            .as_bytes(),
+        );
+        for line in &left[left_start..l] {
+            emit_diff_line(&mut output, b"< ", line);
+        }
+        if opcode == 'c' {
+            output.extend_from_slice(b"---\n");
+        }
+        for line in &right[right_start..r] {
+            emit_diff_line(&mut output, b"> ", line);
+        }
+    }
+    output
 }
 
 // ---------------------------------------------------------------------------
@@ -442,9 +724,11 @@ fn parse_field_list(spec: &str) -> Result<Vec<FieldRange>, FlintError> {
             Some((head, tail)) => (head, Some(tail)),
             None => (part, None),
         };
-        let start: usize = head
-            .parse()
-            .map_err(|_| runtime_error("cut: invalid field value"))?;
+        let start: usize = if head.is_empty() && tail.is_some() {
+            1
+        } else {
+            head.parse().map_err(|_| runtime_error("cut: invalid field value"))?
+        };
         if start == 0 {
             return Err(runtime_error("cut: invalid field value: 0"));
         }
@@ -483,15 +767,15 @@ pub(super) fn parse_cut(args: &[String]) -> Result<CutPlan, FlintError> {
         // both accepted, matching the observed CD grammar.
         let (flag, attached) = if arg.starts_with("--") {
             (arg, None)
-        } else if arg.starts_with('-') && arg.len() > 2 {
+        } else if matches!(arg.as_bytes().get(1), Some(b'd' | b'f' | b'c')) && arg.starts_with('-') && arg.len() > 2 {
             (&arg[..2], Some(&arg[2..]))
         } else {
             (arg, None)
         };
         match flag {
             "--" => operands_only = true,
-            "-s" => suppress = true,
-            "-d" => {
+            "-s" | "--only-delimited" => suppress = true,
+            "-d" | "--delimiter" => {
                 let value = match attached {
                     Some(value) => value.to_string(),
                     None => {
@@ -503,7 +787,7 @@ pub(super) fn parse_cut(args: &[String]) -> Result<CutPlan, FlintError> {
                 };
                 delimiter = Some(value);
             }
-            "-f" => {
+            "-f" | "--fields" => {
                 let value = match attached {
                     Some(value) => value.to_string(),
                     None => {
@@ -515,7 +799,7 @@ pub(super) fn parse_cut(args: &[String]) -> Result<CutPlan, FlintError> {
                 };
                 fields = Some(parse_field_list(&value)?);
             }
-            "-c" => {
+            "-c" | "--characters" => {
                 let value = match attached {
                     Some(value) => value.to_string(),
                     None => {
@@ -542,223 +826,294 @@ pub(super) fn parse_cut(args: &[String]) -> Result<CutPlan, FlintError> {
     Ok(CutPlan { delimiter, fields, chars, suppress, paths })
 }
 
-/// Rejoin the selected positions with `separator`.
-///
-/// CD rejoins fields with the delimiter it split on, so `-d: -f1,3` on
-/// `a:b:c` yields `a:c`, while character mode concatenates with nothing.
-fn select_ranges(parts: &[&str], ranges: &[FieldRange], separator: &str) -> String {
-    let mut picked: Vec<&str> = Vec::new();
-    for range in ranges {
-        let last = range.end.unwrap_or(parts.len()).min(parts.len());
-        for index in range.start..=last.max(range.start) {
-            if index == 0 || index > parts.len() {
-                continue;
-            }
-            picked.push(parts[index - 1]);
-        }
-    }
-    picked.join(separator)
+fn in_ranges(ranges: &[FieldRange], position: usize) -> bool {
+    ranges
+        .iter()
+        .any(|range| position >= range.start && range.end.is_none_or(|end| position <= end))
 }
 
-pub(super) fn cut(plan: &CutPlan, fs: &FileSystem, cwd: &Path, input: &[u8]) -> Result<BuiltinOutput, FlintError> {
-    let operand = plan.paths.first().map(|path| path.as_str()).unwrap_or("-");
-    // An unreadable operand is operational, matching `diff`: Flint's own open
-    // error carrying the absolute path and the host's wording.
-    let bytes = if real_path(operand) {
-        match read_path(fs, operand, cwd) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let resolved = fs
-                    .resolve_existing(cwd, Path::new(operand), crate::filesystem::EffectKind::Read)
-                    .unwrap_or_else(|_| Path::new(operand).to_path_buf());
-                return Err(open_failure(&resolved, &error.message));
-            }
+/// Convert only typed operand failures into the command diagnostic channel.
+fn operand_io_diagnostic(error: &FlintError) -> Option<&'static str> {
+    if error.code != ErrorCode::ExecutionFailed || !error.partial_mutations.is_empty() {
+        return None;
+    }
+    match error.io_failure? {
+        flint_core::IoFailure::NotFound => Some("No such file or directory"),
+        flint_core::IoFailure::NotADirectory => Some("Not a directory"),
+        flint_core::IoFailure::IsDirectory => Some("Is a directory"),
+        _ => None,
+    }
+}
+
+pub(super) fn cut(
+    plan: &CutPlan,
+    fs: &FileSystem,
+    cwd: &Path,
+    input: &[u8],
+) -> Result<BuiltinOutput, FlintError> {
+    let operand = plan.paths.first().map(String::as_str).unwrap_or("-");
+    let input = match read_input(fs, cwd, Some(operand), input)? {
+        Ok(bytes) => bytes,
+        Err(failure) => {
+            return Ok(output_with_stderr(
+                format!("cut: {operand}: {}\n", failure.reason()).into_bytes(),
+                1,
+                cwd,
+            ));
         }
-    } else {
-        input.to_vec()
     };
-    let text = String::from_utf8_lossy(&bytes);
-    let mut out = String::new();
-    let mut stderr = Vec::new();
-    let mut status = 0;
-    // The selector check lives inside the line loop, so empty input never
-    // reaches it: `printf '' | cut` succeeds silently while `printf 'a\n' | cut`
-    // refuses. That asymmetry is CD's observed behavior, reproduced exactly.
-    for line in text.lines() {
-        if plan.chars.is_none() && plan.fields.is_none() {
-            stderr.extend_from_slice(
-                b"cut: you must specify a list of fields (-f) or characters (-c)\n",
-            );
-            status = 1;
-            break;
-        }
-        // `-c` is checked before `-f`, so characters win when both are given.
+    let delimiter = plan.delimiter.as_deref().unwrap_or("\t").as_bytes();
+    let mut out = Vec::new();
+    for line in byte_records(&input) {
         if let Some(ranges) = &plan.chars {
-            // `-c` positions are CHARACTERS, not bytes, so UTF-8 input is
-            // indexed by char. Each char is owned first because `chars()`
-            // yields `char` while the selector works over `&str`.
-            let owned: Vec<String> = line.chars().map(|character| character.to_string()).collect();
-            let characters: Vec<&str> = owned.iter().map(String::as_str).collect();
-            out.push_str(&select_ranges(&characters, ranges, ""));
-            out.push('\n');
-            continue;
-        }
-        let ranges = plan.fields.as_ref().expect("fields present when chars are not");
-        let delimiter = plan.delimiter.clone().unwrap_or_else(|| "\t".to_string());
-        match line.find(&delimiter) {
-            Some(_) => {
-                let parts: Vec<&str> = line.split(&delimiter).collect();
-                out.push_str(&select_ranges(&parts, ranges, &delimiter));
-                out.push('\n');
+            out.extend(
+                line.iter()
+                    .enumerate()
+                    .filter_map(|(index, &byte)| in_ranges(ranges, index + 1).then_some(byte)),
+            );
+        } else if let Some(ranges) = &plan.fields {
+            if delimiter.is_empty() {
+                return Ok(output_with_stderr(
+                    b"cut: delimiter must not be empty\n".to_vec(),
+                    1,
+                    cwd,
+                ));
             }
-            // `-s` drops lines with no delimiter; without it the line passes
-            // through unchanged.
-            None => {
+            let mut fields = Vec::new();
+            let mut cursor = 0;
+            while let Some(relative) = line[cursor..]
+                .windows(delimiter.len())
+                .position(|bytes| bytes == delimiter)
+            {
+                let end = cursor + relative;
+                fields.push(&line[cursor..end]);
+                cursor = end + delimiter.len();
+            }
+            if fields.is_empty() {
                 if !plan.suppress {
-                    out.push_str(line);
-                    out.push('\n');
+                    out.extend_from_slice(line);
+                    out.push(b'\n');
+                }
+                continue;
+            }
+            fields.push(&line[cursor..]);
+            let mut first = true;
+            for (index, field) in fields.into_iter().enumerate() {
+                if in_ranges(ranges, index + 1) {
+                    if !first {
+                        out.extend_from_slice(delimiter);
+                    }
+                    out.extend_from_slice(field);
+                    first = false;
                 }
             }
+        } else {
+            return Ok(output_with_stderr(
+                b"cut: you must specify a list of fields (-f) or characters (-c)\n".to_vec(),
+                1,
+                cwd,
+            ));
         }
+        out.push(b'\n');
     }
-    let mut result = output(out.into_bytes(), status, cwd);
-    result.stderr = stderr;
-    Ok(result)
+    Ok(output(out, 0, cwd))
 }
 
 // ---------------------------------------------------------------------------
 // C41 — tr
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TrPlan { pub delete: bool, pub sets: Vec<String> }
-
-/// Character classes CD's `tr` accepts. Only the four the executed reference
-/// proves are supported; anything else is refused with the observed message
-/// rather than guessed at.
-fn character_class(name: &str) -> Option<Vec<char>> {
-    let class: Vec<char> = match name {
-        "digit" => ('0'..='9').collect(),
-        "lower" => ('a'..='z').collect(),
-        "upper" => ('A'..='Z').collect(),
-        // `[:space:]` includes the newline, which is why translating it to `-`
-        // consumes the input's trailing newline.
-        "space" => vec![' ', '\t', '\n', '\r', '\u{000b}', '\u{000c}'],
-        _ => return None,
-    };
-    Some(class)
-}
-
-fn expand_set(spec: &str) -> Result<Vec<char>, FlintError> {
+/// A parsed character set is byte-oriented, like GNU tr in the C locale.
+/// In particular a complement is over 0..=255, not over Unicode scalar values.
+fn expand_tr_set(raw: &str) -> Result<Vec<u8>, FlintError> {
+    fn atom(bytes: &[u8], i: &mut usize) -> u8 {
+        let ch = bytes[*i];
+        *i += 1;
+        if ch != b'\\' || *i == bytes.len() {
+            return ch;
+        }
+        let ch = bytes[*i];
+        *i += 1;
+        if (b'0'..=b'7').contains(&ch) {
+            let mut value = u16::from(ch - b'0');
+            for _ in 0..2 {
+                if *i == bytes.len() || !(b'0'..=b'7').contains(&bytes[*i]) {
+                    break;
+                }
+                let next = value * 8 + u16::from(bytes[*i] - b'0');
+                if next > 255 {
+                    break;
+                }
+                value = next;
+                *i += 1;
+            }
+            return value as u8;
+        }
+        match ch {
+            b'a' => 7,
+            b'b' => 8,
+            b'f' => 12,
+            b'n' => 10,
+            b'r' => 13,
+            b't' => 9,
+            b'v' => 11,
+            other => other,
+        }
+    }
+    let bytes = raw.as_bytes();
     let mut out = Vec::new();
-    let characters: Vec<char> = spec.chars().collect();
     let mut i = 0;
-    while i < characters.len() {
-        let current = characters[i];
-        if current == '\\' && i + 1 < characters.len() {
-            let escaped = characters[i + 1];
-            out.push(match escaped {
-                't' => '\t',
-                'n' => '\n',
-                'r' => '\r',
-                '\\' => '\\',
-                other => other,
-            });
-            i += 2;
-            continue;
-        }
-        if spec[..].starts_with("[:") {
-            if let Some(close) = spec[i..].find(":]") {
-                let name = &spec[i + 2..i + close];
-                let class = character_class(name).ok_or_else(|| {
-                    unsupported_plain(format!("tr does not support the [:{name}:] class"))
-                })?;
-                out.extend(class);
-                i += close + 2;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"[:") {
+            if let Some(close) = bytes[i + 2..].windows(2).position(|w| w == b":]") {
+                let end = i + 2 + close;
+                let name = &raw[i + 2..end];
+                let members: Vec<u8> = match name {
+                    "upper" => (b'A'..=b'Z').collect(),
+                    "lower" => (b'a'..=b'z').collect(),
+                    "digit" => (b'0'..=b'9').collect(),
+                    "alpha" => (b'A'..=b'Z').chain(b'a'..=b'z').collect(),
+                    "alnum" => (b'0'..=b'9')
+                        .chain(b'A'..=b'Z')
+                        .chain(b'a'..=b'z')
+                        .collect(),
+                    "space" => vec![9, 10, 11, 12, 13, 32],
+                    "print" => (32..=126).collect(),
+                    other => {
+                        return Err(unsupported_plain(format!(
+                            "tr does not support the [:{other}:] class"
+                        )))
+                    }
+                };
+                out.extend(members);
+                i = end + 2;
                 continue;
             }
         }
-        // A range is `x-y` between two single characters.
-        if i + 2 < characters.len() && characters[i + 1] == '-' {
-            let start = current;
-            let end = characters[i + 2];
-            if (start as u32) <= (end as u32) {
-                out.extend((start as u32..=end as u32).filter_map(char::from_u32));
-                i += 3;
+        let first = atom(bytes, &mut i);
+        if i + 1 < bytes.len() && bytes[i] == b'-' {
+            let mut end = i + 1;
+            let last = atom(bytes, &mut end);
+            if first <= last {
+                out.extend(first..=last);
+                i = end;
                 continue;
             }
         }
-        out.push(current);
-        i += 1;
+        out.push(first);
     }
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrPlan {
+    delete: bool,
+    from: Option<Vec<u8>>,
+    to: Option<Vec<u8>>,
+}
+
+/// The same interpretation is used by the non-executing census and dispatch.
+/// Unknown flags and character classes are refused here, not later at runtime.
 pub(super) fn parse_tr(args: &[String]) -> Result<TrPlan, FlintError> {
     let mut delete = false;
-    let mut sets = Vec::new();
+    let mut complement = false;
     let mut operands_only = false;
+    let mut sets = Vec::new();
     for arg in args {
         if operands_only {
-            sets.push(arg.clone());
+            sets.push(arg.as_str());
             continue;
         }
         match arg.as_str() {
             "--" => operands_only = true,
-            "-d" => delete = true,
-            other if other.starts_with('-') && other != "-" => {
-                return Err(unsupported_plain(format!(
-                    "tr supports SET1 SET2 and -d SET1; got {other}"
-                )));
+            "--delete" => delete = true,
+            "--complement" => complement = true,
+            a if a.starts_with('-') && a.len() > 1 => {
+                if !a[1..].chars().all(|c| matches!(c, 'c' | 'C' | 'd')) {
+                    return Err(unsupported_plain(format!(
+                        "tr supports SET1 SET2, -d and -c; got {arg}"
+                    )));
+                }
+                delete |= a.contains('d');
+                complement |= a.contains('c') || a.contains('C');
             }
-            _ => sets.push(arg.clone()),
+            _ => sets.push(arg.as_str()),
         }
     }
-    Ok(TrPlan { delete, sets })
+    // Missing operands retain their existing command-level failure. Interpret
+    // every supplied, used set here so a runtime parser cannot disagree.
+    let mut from = sets.first().map(|s| expand_tr_set(s)).transpose()?;
+    if complement {
+        if let Some(set) = &mut from {
+            let mut present = [false; 256];
+            for &b in set.iter() {
+                present[b as usize] = true;
+            }
+            *set = (0..=255u8).filter(|&b| !present[b as usize]).collect();
+        }
+    }
+    let to = if delete {
+        None
+    } else {
+        sets.get(1).map(|s| expand_tr_set(s)).transpose()?
+    };
+    Ok(TrPlan { delete, from, to })
 }
 
-pub(super) fn tr(plan: &TrPlan, _fs: &FileSystem, cwd: &Path, input: &[u8]) -> Result<BuiltinOutput, FlintError> {
-    // `tr` operands are character sets, never paths, so it declares no reads.
-    if plan.sets.is_empty() {
-        return Ok(output_with_stderr(b"tr: missing operand\n".to_vec(), 1, cwd));
-    }
-    let set1 = expand_set(&plan.sets[0])?;
+pub(super) fn tr(
+    plan: &TrPlan,
+    _fs: &FileSystem,
+    cwd: &Path,
+    input: &[u8],
+) -> Result<BuiltinOutput, FlintError> {
+    let Some(from) = &plan.from else {
+        return Ok(output_with_stderr(
+            b"tr: missing operand\n".to_vec(),
+            1,
+            cwd,
+        ));
+    };
     if plan.delete {
-        let mut out = Vec::new();
-        for byte in input {
-            let character = *byte as char;
-            if !set1.contains(&character) {
-                out.push(*byte);
-            }
+        let mut present = [false; 256];
+        for &byte in from {
+            present[byte as usize] = true;
         }
-        return Ok(output(out, 0, cwd));
+        return Ok(output(
+            input
+                .iter()
+                .copied()
+                .filter(|&byte| !present[byte as usize])
+                .collect(),
+            0,
+            cwd,
+        ));
     }
-    if plan.sets.len() < 2 {
-        return Ok(output_with_stderr(b"tr: missing operand\n".to_vec(), 1, cwd));
-    }
-    let mut set2 = expand_set(&plan.sets[1])?;
-    if set2.is_empty() {
+    let Some(to) = &plan.to else {
+        return Ok(output_with_stderr(
+            b"tr: missing operand\n".to_vec(),
+            1,
+            cwd,
+        ));
+    };
+    let Some(&padding) = to.last() else {
         return Ok(output_with_stderr(
             b"tr: when not truncating set1, string2 must be non-empty\n".to_vec(),
             1,
             cwd,
         ));
+    };
+    let mut translation = std::array::from_fn::<_, 256, _>(|byte| byte as u8);
+    for (index, &byte) in from.iter().enumerate() {
+        translation[byte as usize] = to.get(index).copied().unwrap_or(padding);
     }
-    // A shorter SET2 is padded with its final character; a longer SET2 simply
-    // leaves its tail unused.
-    if set2.len() < set1.len() {
-        let last = *set2.last().expect("set2 is non-empty");
-        set2.resize(set1.len(), last);
-    }
-    let mut out = Vec::new();
-    for byte in input {
-        let character = *byte as char;
-        match set1.iter().position(|candidate| *candidate == character) {
-            Some(index) => out.extend(set2[index].to_string().as_bytes()),
-            None => out.push(*byte),
-        }
-    }
-    Ok(output(out, 0, cwd))
+    Ok(output(
+        input
+            .iter()
+            .map(|&byte| translation[byte as usize])
+            .collect(),
+        0,
+        cwd,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -791,13 +1146,34 @@ pub(super) fn parse_tee(args: &[String]) -> Result<TeePlan, FlintError> {
     Ok(TeePlan { append, paths })
 }
 
-pub(super) fn tee(plan: &TeePlan, fs: &FileSystem, cwd: &Path, input: &[u8]) -> Result<BuiltinOutput, FlintError> {
-    let mut mutations = Vec::new();
-    for path in &plan.paths {
-        let written = fs.write(cwd, Path::new(path), input, plan.append)?;
-        mutations.push(written);
-    }
+pub(super) fn tee(
+    plan: &TeePlan,
+    fs: &FileSystem,
+    cwd: &Path,
+    input: &[u8],
+) -> Result<BuiltinOutput, FlintError> {
     let mut result = output(input.to_vec(), 0, cwd);
-    result.mutations = mutations;
+    for path in &plan.paths {
+        match fs.write(cwd, Path::new(path), input, plan.append) {
+            Ok(written) => result.mutations.push(written),
+            Err(error) => match operand_io_diagnostic(&error) {
+                Some(message) => {
+                    result.code = 1;
+                    result
+                        .stderr
+                        .extend_from_slice(format!("tee: {path}: {message}\n").as_bytes());
+                }
+                None => {
+                    result
+                        .mutations
+                        .extend(error.partial_mutations.iter().cloned());
+                    let cleanup_complete = result.mutations.is_empty();
+                    return Err(error
+                        .partial_mutations(result.mutations)
+                        .cleanup(cleanup_complete));
+                }
+            },
+        }
+    }
     Ok(result)
 }

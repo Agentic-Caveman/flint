@@ -108,12 +108,153 @@ async fn digest_drift_fails_before_spawn() {
 
     let result = host
         .runtime()
-        .execute(request("fixture echo no", workspace.path(), state.path()))
+        .execute(request("fixture echo no > never-opened", workspace.path(), state.path()))
         .await
         .unwrap();
 
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
     assert_eq!(result.runtime_error.unwrap().code, ErrorCode::CapabilityDrift);
+    assert!(!workspace.path().join("never-opened").exists());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn native_redirects_expose_missing_targets_through_wrappers() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = flint_testkit::fixture_child!();
+    install_capability(state.path(), &executable, &digest(&executable));
+    let host = host(workspace.path(), state.path()).await;
+    let cwd = workspace.path();
+
+    for (script, path) in [
+        ("fixture read-file direct '' > direct", "direct"),
+        ("fixture read-file alias '' > alias > ALIAS", "alias"),
+        ("env fixture read-file wrapped '' >> wrapped", "wrapped"),
+        ("timeout 5 fixture read-file timed '' > timed", "timed"),
+        (
+            "printf \"xargs ''\" | xargs fixture read-file > xargs",
+            "xargs",
+        ),
+    ] {
+        let result = host
+            .runtime()
+            .execute(request(script, cwd, state.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.outcome,
+            ExecutionOutcome::Completed,
+            "{script}: {result:?}"
+        );
+        assert_eq!(result.shell_exit_code, Some(0), "{script}: {result:?}");
+        assert_eq!(std::fs::read(cwd.join(path)).unwrap(), b"captured\n");
+    }
+
+    std::fs::write(cwd.join("existing"), b"prior").unwrap();
+    let result = host
+        .runtime()
+        .execute(request(
+            "fixture read-file existing prior > existing",
+            cwd,
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.shell_exit_code, Some(0), "{result:?}");
+    assert_eq!(std::fs::read(cwd.join("existing")).unwrap(), b"captured\n");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn native_redirect_preserves_child_updates_to_a_placeholder() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = flint_testkit::fixture_child!();
+    install_capability(state.path(), &executable, &digest(&executable));
+    let host = host(workspace.path(), state.path()).await;
+    let result = host
+        .runtime()
+        .execute(request(
+            "fixture write-file changed > changed",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result.runtime_error.as_ref().map(|error| &error.code),
+        Some(&ErrorCode::IoDenied),
+        "{result:?}"
+    );
+    assert_eq!(
+        std::fs::read(workspace.path().join("changed")).unwrap(),
+        b"child update"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn native_redirect_recovers_after_launcher_termination() {
+    const CHILD_WORKSPACE: &str = "FLINT_NATIVE_REDIRECT_TEST_CHILD";
+    if let Some(path) = std::env::var_os(CHILD_WORKSPACE) {
+        let workspace = PathBuf::from(path);
+        let state = workspace.parent().unwrap().join("state");
+        let host = host(&workspace, &state).await;
+        host.runtime()
+            .execute(request(
+                "fixture hold-visible-output pending ready > pending",
+                &workspace,
+                &state,
+            ))
+            .await
+            .unwrap();
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let state = temp.path().join("state");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    let executable = flint_testkit::fixture_child!();
+    install_capability(&state, &executable, &digest(&executable));
+    let mut launcher = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "native_redirect_recovers_after_launcher_termination",
+        ])
+        .env(CHILD_WORKSPACE, &workspace)
+        .spawn()
+        .unwrap();
+    let ready = tokio::time::timeout(Duration::from_secs(5), async {
+        while !workspace.join("ready").is_file() {
+            assert!(
+                launcher.try_wait().unwrap().is_none(),
+                "launcher exited before its fixture opened"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let pending = workspace.join("pending");
+    let observed_before_exit = pending.is_file();
+    launcher.kill().unwrap();
+    launcher.wait().unwrap();
+
+    ready.expect("native fixture never signalled readiness");
+    assert!(observed_before_exit);
+    // The Job Object can still be closing the child handles when the launcher
+    // exits. Startup may retry a live file guard, but must retire it promptly.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pending.exists() {
+            drop(host(&workspace, &state).await);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("host startup did not retire the orphan placeholder");
 }
 
 #[tokio::test]

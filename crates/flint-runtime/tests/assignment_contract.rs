@@ -2,12 +2,9 @@
 //! commands, transferred from the proven embedded-Flint contract (the
 //! `shell-assignment-derived` certificate matrix plus the status matrix).
 //!
-//! The embedded model: words expand FIRST with the pre-assignment
-//! environment; leading `NAME=value` words are then stripped and applied
-//! PERSISTENTLY (embedded: "mutates the environment exactly as `export`
-//! does" — `X=1 cmd` and a bare `X=1` land on the same path, there is no
-//! temporary command-prefix scope). An assignment-only command reports the
-//! status of the last substitution that produced its value.
+//! Phase 1 applies assignment-only words from left to right, and scopes
+//! prefixes on commands to dispatch. The arguments still expand in the
+//! enclosing shell before the temporary values are installed.
 
 use flint_core::ErrorCode;
 use flint_runtime::{
@@ -123,20 +120,31 @@ async fn assignments_persist_across_commands_and_pipelines() {
 }
 
 #[tokio::test]
-async fn words_expand_before_assignments_apply() {
-    // `Y=$X` expands with the PRE-assignment environment, exactly as
-    // embedded expands all words before stripping assignment prefixes.
+async fn assignment_only_words_apply_left_to_right() {
     let result = run("X=1 Y=$X; echo \"[$Y]\"").await;
-    assert_eq!(stdout(&result), "[]\n");
+    assert_eq!(stdout(&result), "[1]\n");
 }
 
 #[tokio::test]
-async fn no_temporary_command_prefix_scope() {
-    // Embedded has no bash-style temporary prefix scope: `X=inner echo "$X"`
-    // expands "$X" BEFORE the assignment applies (outer value), and the
-    // assignment still persists afterwards (inner value).
+async fn command_prefixes_are_temporary() {
     let result = run("X=outer; X=inner echo \"$X\"; echo \"$X\"").await;
-    assert_eq!(stdout(&result), "outer\ninner\n");
+    assert_eq!(stdout(&result), "outer\nouter\n");
+}
+
+#[tokio::test]
+async fn phase1_env_crosses_only_exported_and_temporary_assignments() {
+    let result = run(concat!(
+        "LOCAL_ONLY=one; SHARED='two words'; export SHARED; ",
+        "TEMP_ONLY=three env; printf 'outside:<%s>\\n' \"$TEMP_ONLY\"; ",
+        "env OVERLAY=$SHARED env"
+    )).await;
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    let output = stdout(&result);
+    assert!(!output.contains("LOCAL_ONLY="), "{output}");
+    assert_eq!(output.matches("SHARED=two words\n").count(), 2);
+    assert_eq!(output.matches("TEMP_ONLY=three\n").count(), 1);
+    assert!(output.contains("OVERLAY=two words\n"), "{output}");
+    assert!(output.contains("outside:<>\n"), "{output}");
 }
 
 #[tokio::test]

@@ -33,6 +33,50 @@ async fn host() -> (tempfile::TempDir, tempfile::TempDir, LocalHost) {
 }
 
 #[tokio::test]
+async fn phase1_redirects_share_open_streams_and_publish_in_source_order() {
+    let (workspace, state, host) = host().await;
+    let result = host.runtime().execute(request(
+        "printf original > first; printf replacement > first > second; cat missing &> both; printf kept > same; cat < same > same",
+        workspace.path(), state.path(),
+    )).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    for (name, expected) in [
+        ("first", b"".as_slice()),
+        ("second", b"replacement".as_slice()),
+        ("both", b"cat: missing: No such file or directory\n".as_slice()),
+        ("same", b"".as_slice()),
+    ] {
+        assert_eq!(std::fs::read(workspace.path().join(name)).unwrap(), expected, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn phase1_invalid_output_target_does_not_dispatch_or_publish_other_outputs() {
+    let (workspace, state, host) = host().await;
+    let result = host.runtime().execute(request(
+        "printf original > first; touch marker > first > missing/second; printf 'status:%s' $?",
+        workspace.path(), state.path(),
+    )).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.stdout.retained, b"status:1");
+    assert_eq!(std::fs::read(workspace.path().join("first")).unwrap(), b"original");
+    assert!(!workspace.path().join("marker").exists());
+}
+
+#[tokio::test]
+async fn phase1_builtins_read_the_prepared_truncation_view() {
+    let (workspace, state, host) = host().await;
+    let result = host.runtime().execute(request(
+        "printf original > existing; cat existing > existing; cat > created < created; cat created",
+        workspace.path(), state.path(),
+    )).await.unwrap();
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert!(result.stdout.retained.is_empty());
+    assert!(std::fs::read(workspace.path().join("existing")).unwrap().is_empty());
+    assert!(std::fs::read(workspace.path().join("created")).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn pipeline_negation_preserves_output_status_and_status_expansion() {
     let (workspace, state, host) = host().await;
 

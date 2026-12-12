@@ -17,7 +17,7 @@
 //! structurally here; byte-equality against CD's temp paths would pin one
 //! machine's paths, not the contract.
 //!
-//! Harness note: the default unit suite verifies the 300-second clamp and
+//! Harness note: the default unit suite verifies the sleep limit and
 //! timeout boundary with a controllable clock. The real-time ref-c43-06 check
 //! is ignored by default; run it explicitly with `--ignored --exact`.
 //! The default 30-second request timeout is kept for every other row.
@@ -177,6 +177,14 @@ async fn c38_ls_rows_match_the_observed_reference() {
     let (_, run) = run_row("ls -l --time-style=+%Y alpha.txt", &[], &[("alpha.txt", b"A")], 30).await;
     expect_pattern("ref-c38-04", &run, r"^-rw-\?{6} \? \? \? 1 [0-9]{4} alpha\.txt\n$");
 
+    let (root, run) = run_row(
+        "ls -l --time-style=+%s alpha.txt", &[], &[("alpha.txt", b"A")], 30,
+    ).await;
+    let seconds = std::fs::metadata(root.path().join("alpha.txt")).unwrap()
+        .modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(run.stdout.ends_with(&format!(" {seconds} alpha.txt\n")), "{run:?}");
+
     // ref-c38-05: locale keyword refused with the observed message.
     let (_, run) = run_row("ls --time-style=locale", &[], &[], 30).await;
     expect_error(
@@ -263,13 +271,19 @@ async fn c42_which_type_env_rows_match_the_observed_reference() {
     let (_, run) = run_row("which", &[], &[], 30).await;
     expect_ok("ref-c42-02", &run, 1, "", "");
     let (_, run) = run_row("which frobnicate", &[], &[], 30).await;
-    expect_ok("ref-c42-03", &run, 1, "", "");
+    expect_ok("ref-c42-03", &run, 1, "", "which: frobnicate: not found in Flint manifest\n");
     let (_, run) = run_row("which echo frobnicate", &[], &[], 30).await;
-    expect_ok("ref-c42-04", &run, 0, "", "which: echo is a Flint builtin, not a file\n");
+    expect_ok(
+        "ref-c42-04",
+        &run,
+        1,
+        "",
+        "which: echo is a Flint builtin, not a file\nwhich: frobnicate: not found in Flint manifest\n",
+    );
     let (_, run) = run_row("which -a echo", &[], &[], 30).await;
     expect_ok("ref-c42-05", &run, 0, "", "which: echo is a Flint builtin, not a file\n");
     let (_, run) = run_row("which git", &[], &[], 30).await;
-    expect_ok("ref-c42-06", &run, 1, "", "");
+    expect_ok("ref-c42-06", &run, 1, "", "which: git: not found in Flint manifest\n");
 
     // ref-c42-07..09: type reports on stdout.
     let (_, run) = run_row("type echo", &[], &[], 30).await;
@@ -391,6 +405,79 @@ FLINT_ENV_FILTERED=1 marks any environment Flint has filtered.
 "#;
 
 #[tokio::test]
+async fn c42_which_type_look_up_only_approved_manifest_paths() {
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let executable = state.path().join("approved tool.exe");
+    std::fs::write(&executable, b"manifest fixture").unwrap();
+    let manifest = serde_json::json!({
+        "schemaVersion": 1,
+        "commands": {
+            "phase1-manifest-tool": {
+                "executable": executable.to_string_lossy(),
+                "sha256": format!("{:x}", Sha256::digest(b"manifest fixture")),
+                "environment": {}
+            }
+        }
+    });
+    std::fs::write(
+        state.path().join("capabilities-v1.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let decoy_dir = root.path().join("ambient-path");
+    std::fs::create_dir_all(&decoy_dir).unwrap();
+    std::fs::write(decoy_dir.join("phase1-path-only-tool"), b"not approved").unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: root.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+    let result = host
+        .runtime()
+        .execute(ExecutionRequest {
+            script: "which phase1-manifest-tool && type phase1-manifest-tool; which phase1-path-only-tool".into(),
+            cwd: root.path().into(),
+            state_root: state.path().into(),
+            environment: BTreeMap::from([(
+                "PATH".to_string(),
+                decoy_dir.to_string_lossy().into_owned(),
+            )]),
+            limits: ExecutionLimits::default(),
+            correlation: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.shell_exit_code, Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout.retained),
+        format!(
+            "{}\nphase1-manifest-tool is {}\n",
+            executable.display(), executable.display()
+        )
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr.retained),
+        "which: phase1-path-only-tool: not found in Flint manifest\n"
+    );
+
+    assert!(
+        !result.evidence.iter().any(|event| {
+            event.kind == "capability_resolution"
+                && event.fields.get("command").and_then(serde_json::Value::as_str) == Some("phase1-manifest-tool")
+        }),
+        "lookup must not request the approved command capability"
+    );
+}
+
+#[tokio::test]
 async fn c43_sleep_date_seq_rows_match_the_observed_reference() {
     // ref-c43-01/02: bounded sleeps, plain and s-suffixed.
     let (_, run) = run_row("sleep 0.05", &[], &[], 30).await;
@@ -400,15 +487,15 @@ async fn c43_sleep_date_seq_rows_match_the_observed_reference() {
 
     // ref-c43-03: missing operand is a status-1 result.
     let (_, run) = run_row("sleep", &[], &[], 30).await;
-    expect_ok("ref-c43-03", &run, 1, "", "sleep: missing operand\n");
+    expect_ok("ref-c43-03", &run, 1, "", "sleep: missing operand\nTry 'sleep --help' for more information.\n");
 
-    // ref-c43-04: invalid interval refuses as ExecutionFailed.
+    // Invalid intervals report a command failure.
     let (_, run) = run_row("sleep abc", &[], &[], 30).await;
-    expect_error("ref-c43-04", &run, ErrorCode::ExecutionFailed, "sleep: invalid time interval: abc");
+    expect_ok("ref-c43-04", &run, 1, "", "sleep: invalid time interval 'abc'\nTry 'sleep --help' for more information.\n");
 
-    // ref-c43-05: negative clamps to zero.
+    // Negative operands are rejected as options.
     let (_, run) = run_row("sleep -5", &[], &[], 30).await;
-    expect_ok("ref-c43-05", &run, 0, "", "");
+    expect_ok("ref-c43-05", &run, 1, "", "sleep: unknown option -- 5\nTry 'sleep --help' for more information.\n");
 
     // ref-c43-07: timeout cancels sleep with status 124 — and quickly.
     let start = Instant::now();
@@ -499,24 +586,11 @@ async fn c43_sleep_date_seq_rows_match_the_observed_reference() {
     );
 }
 
-/// ref-c43-06, executed for real: the 300-second upper bound clamps a
-/// 3600-second request and the sleep actually runs. CD observed 305.89s
-/// wall for this row; the request timeout here is raised past the clamp for
-/// the same reason CD's harness raised it. This is the one deliberately
-/// slow test in the suite.
 #[tokio::test]
-#[ignore = "manual real-time timing check (~300 seconds); default tests use a controllable clock"]
-async fn ref_c43_06_sleep_clamp_300_executed_for_real() {
-    let start = Instant::now();
-    let (_, run) = run_row("sleep 3600", &[], &[], 400).await;
-    let elapsed = start.elapsed();
-    expect_ok("ref-c43-06", &run, 0, "", "");
-    assert!(
-        elapsed >= Duration::from_secs(295),
-        "ref-c43-06: the clamp did not bound the sleep ({elapsed:?}) — a 3600s request must run ~300s"
-    );
-    assert!(
-        elapsed < Duration::from_secs(330),
-        "ref-c43-06: the clamp did not engage ({elapsed:?}) — a 3600s request must not run 3600s"
-    );
+async fn overlong_sleep_reports_the_limit_without_waiting() {
+    let (_, run) = run_row("sleep 1h", &[], &[], 30).await;
+    expect_ok("ref-c43-06", &run, 1, "", "sleep: requested duration exceeds Flint's 300-second maximum\n");
+
+    let (_, run) = run_row("timeout 0.02s sleep 0.001m 0.02s", &[], &[], 30).await;
+    expect_ok("sleep-summed-units", &run, 124, "", "");
 }

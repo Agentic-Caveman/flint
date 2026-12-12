@@ -1,5 +1,6 @@
 use crate::ast::Span;
 use crate::error::{ErrorCode, FlintError};
+use crate::expand::{ansi_c_quote_error, dollar_expansion_end_bytes};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
@@ -79,6 +80,9 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FlintError> {
             }
             b'&' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                    if bytes.get(i + 2) == Some(&b'(') {
+                        return Err(process_substitution(i, i + 3));
+                    }
                     tokens.push(Token {
                         kind: TokenKind::Redirect {
                             fd: None,
@@ -146,12 +150,7 @@ fn redirect_at(source: &str, start: usize) -> Result<Option<Token>, FlintError> 
         return Ok(None);
     }
     if b.get(i + 1) == Some(&b'(') {
-        return Err(FlintError::new(
-            ErrorCode::UnsupportedConstruct,
-            "process substitution is not supported",
-        )
-        .at(Span { start: i, end: i + 2 })
-        .construct("process_substitution"));
+        return Err(process_substitution(i, i + 2));
     }
     let fd = if i > fd_start {
         Some(
@@ -191,6 +190,12 @@ fn redirect_at(source: &str, start: usize) -> Result<Option<Token>, FlintError> 
     }))
 }
 
+fn process_substitution(start: usize, end: usize) -> FlintError {
+    FlintError::new(ErrorCode::UnsupportedConstruct, "process substitution is not supported")
+        .at(Span { start, end })
+        .construct("process_substitution")
+}
+
 fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), FlintError> {
     let b = source.as_bytes();
     let start = *i;
@@ -204,8 +209,6 @@ fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), 
     // spaces, pipes, `&&`, `;`. Otherwise `echo $(printf x | tr x y)` would
     // lex as a pipeline of the outer command and the substitution could never
     // carry an inner one. `(` depth is counted from the opening `$(`.
-    let mut command_sub_depth = 0usize;
-    let mut arithmetic_depth = 0usize;
     let mut has = false;
     while *i < b.len() {
         let c = b[*i];
@@ -216,6 +219,16 @@ fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), 
             *i += 1;
             has = true;
             continue;
+        }
+        if c == b'$' {
+            if !double && b.get(*i + 1) == Some(&b'\'') {
+                return Err(ansi_c_quote_error(*i));
+            }
+            if matches!(b.get(*i + 1), Some(b'{' | b'(')) {
+                *i = dollar_expansion_end_bytes(source, *i)?;
+                has = true;
+                continue;
+            }
         }
         if double {
             if c == b'"' {
@@ -258,30 +271,6 @@ fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), 
                 }
                 has = true;
             }
-            b'$' if b.get(*i + 1) == Some(&b'(') => {
-                if b.get(*i + 2) == Some(&b'(') {
-                    arithmetic_depth += 1;
-                    *i += 3;
-                } else {
-                    command_sub_depth += 1;
-                    *i += 2;
-                }
-                has = true;
-            }
-            b')' if arithmetic_depth > 0 && b.get(*i + 1) == Some(&b')') => {
-                arithmetic_depth -= 1;
-                *i += 2;
-                has = true;
-            }
-            b')' if command_sub_depth > 0 => {
-                command_sub_depth -= 1;
-                *i += 1;
-                has = true;
-            }
-            _ if command_sub_depth > 0 || arithmetic_depth > 0 => {
-                *i += 1;
-                has = true;
-            }
             b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' => break,
             _ => {
                 *i += 1;
@@ -292,13 +281,6 @@ fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), 
     if single || double {
         return Err(FlintError::new(ErrorCode::ParseError, "unterminated quote")
             .at(Span { start, end: *i }));
-    }
-    if command_sub_depth > 0 || arithmetic_depth > 0 {
-        return Err(FlintError::new(
-            ErrorCode::ParseError,
-            "unterminated command or arithmetic substitution",
-        )
-        .at(Span { start, end: *i }));
     }
     if !has {
         return Err(
@@ -316,9 +298,5 @@ fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), 
 }
 
 pub(crate) fn double_quoted_backslash_consumes(next: u8) -> bool {
-    matches!(next, b'"' | b'\\' | b'$' | b'`')
-}
-
-pub(crate) fn unquoted_backslash_consumes(_next: u8) -> bool {
-    true
+    matches!(next, b'"' | b'\\' | b'$' | b'`' | b'\n')
 }

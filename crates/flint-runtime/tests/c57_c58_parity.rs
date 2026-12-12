@@ -200,6 +200,144 @@ async fn c57_sed_rows_match_the_executed_reference() {
 }
 
 #[tokio::test]
+async fn c57_sed_gnu_bre_alternation_matches_each_branch() {
+    check(
+        "c57-gnu-bre-alternation",
+        "sed 's/a\\|b/X/g' pipe.txt",
+        &[("pipe.txt", PIPE)],
+        Expect::Ok { status: 0, stdout: "X|X\nc\n", stderr: "" },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn c57_sed_v78_accepts_address_whitespace_and_lowercase_i_flags() {
+    let range = b"l1\nl2\nl3\nl4\nl5\n";
+    for (id, program) in [
+        ("c57-v78-space-after-comma", "1, 3p"),
+        ("c57-v78-space-before-comma", "1 ,3p"),
+        ("c57-v78-space-before-command", "1,3 p"),
+    ] {
+        check(
+            id,
+            &format!("sed -n '{program}' f"),
+            &[("f", range)],
+            Expect::Ok { status: 0, stdout: "l1\nl2\nl3\n", stderr: "" },
+        )
+        .await;
+    }
+    check(
+        "c57-v78-whitespace-between-clauses",
+        "sed -n '2, 3p ; 5p' f",
+        &[("f", b"L1\nL2\nL3\nL4\nL5\nL6\n")],
+        Expect::Ok { status: 0, stdout: "L2\nL3\nL5\n", stderr: "" },
+    )
+    .await;
+    check(
+        "c57-v78-lowercase-i-per-command",
+        "sed 's/a/1/g;s/L/x/i' f",
+        &[("f", b"alpha beta\ngamma alpha\ndelta\n")],
+        Expect::Ok { status: 0, stdout: "1xph1 bet1\ng1mm1 1xph1\ndext1\n", stderr: "" },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn c57_sed_v78_numeric_range_end_before_regex_start_closes_at_start() {
+    let two_blocks = b"a1\nSTART\nb2\nc3\nEND\nd4\nSTART\ne5\nEND\nf6\n";
+    check(
+        "c57-v78-regex-start-numeric-end-5",
+        "sed -n '/START/,5p' f",
+        &[("f", two_blocks)],
+        Expect::Ok { status: 0, stdout: "START\nb2\nc3\nEND\nSTART\n", stderr: "" },
+    )
+    .await;
+    check(
+        "c57-v78-regex-start-numeric-end-1",
+        "sed -n '/START/,1p' f",
+        &[("f", two_blocks)],
+        Expect::Ok { status: 0, stdout: "START\nSTART\n", stderr: "" },
+    )
+    .await;
+    check(
+        "c57-v78-regex-start-numeric-end-delete",
+        "sed '/START/,4d' f",
+        &[("f", b"head\nSTART\nm00\nEND\nSTART\nm10\ntail\n")],
+        Expect::Ok { status: 0, stdout: "head\nm10\ntail\n", stderr: "" },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn c57_sed_v75_in_place_numeric_range_delete_refuses_before_writing() {
+    let (root, result) = check(
+        "c57-v75-in-place-range-delete",
+        "sed -i '1,2d' a",
+        &[("a", b"one\ntwo\nthree\n")],
+        Expect::Refusal {
+            message: "Flint does not support sed numeric range deletion; rewrite using the supported batch-shell subset",
+        },
+    )
+    .await;
+    assert!(result.stdout.retained.is_empty());
+    assert_eq!(std::fs::read(root.path().join("a")).unwrap(), b"one\ntwo\nthree\n");
+}
+
+#[tokio::test]
+async fn c57_sed_keeps_relative_range_addresses_unsupported() {
+    check(
+        "c57-v75-relative-sed-print-stays-unsupported",
+        "sed -n '2,+3p' f",
+        &[("f", b"1\n2\n3\n4\n5\n6\n")],
+        Expect::Refusal {
+            message: "Flint does not support sed address; rewrite using the supported batch-shell subset",
+        },
+    )
+    .await;
+    check(
+        "c57-v75-relative-sed-delete-stays-unsupported",
+        "sed '2,+3d' f",
+        &[("f", b"1\n2\n3\n4\n5\n6\n")],
+        Expect::Refusal {
+            message: "Flint does not support sed address; rewrite using the supported batch-shell subset",
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn c57_sed_gnu_capture_and_whole_match_replacement_expand() {
+    check(
+        "c57-gnu-capture-replacement",
+        "sed 's/\\(a\\)b/\\1-&/' pair.txt",
+        &[("pair.txt", b"ab\n")],
+        Expect::Ok { status: 0, stdout: "a-ab\n", stderr: "" },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn c57_sed_preserves_invalid_utf8_crlf_and_unterminated_records() {
+    let (root, result) = check(
+        "c57-byte-records",
+        "sed 's/a/@/g' bytes.txt",
+        &[("bytes.txt", b"a\xff a\r\nz\xfe")],
+        Expect::Ok {
+            status: 0,
+            stdout: "@\u{fffd} @\r\nz\u{fffd}",
+            stderr: "",
+        },
+    )
+    .await;
+    assert_eq!(
+        result.stdout.retained,
+        b"@\xff @\r\nz\xfe",
+        "sed must preserve non-UTF-8 bytes, CRLF data, and a missing final LF"
+    );
+    assert_eq!(std::fs::read(root.path().join("bytes.txt")).unwrap(), b"a\xff a\r\nz\xfe");
+}
+
+#[tokio::test]
 async fn c58_awk_rows_match_the_executed_reference() {
     check("c58-01", "awk '{print $2}' records.txt", &[("records.txt", RECORDS)], Expect::Ok { status: 0, stdout: "12\n7\n25\n", stderr: "" }).await;
     check("c58-02", "awk '{print}' records.txt", &[("records.txt", RECORDS)], Expect::Ok { status: 0, stdout: "alpha 12\nbeta 7\ngamma 25\n", stderr: "" }).await;

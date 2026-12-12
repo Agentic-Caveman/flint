@@ -12,7 +12,7 @@ async fn operator_and_restricted_share_runtime_but_not_network_authority() {
         let host=ProductionHost::open(LocalHostOptions { workspace_root:project.path().into(), state_root:state.path().into(),noninteractive:true },config).await.unwrap();
         let result=host.runtime().execute(ExecutionRequest { script:"printf ready | grep ready".into(),cwd:project.path().into(),state_root:state.path().into(),environment:BTreeMap::new(),limits:ExecutionLimits::default(),correlation:BTreeMap::new() }).await.unwrap();
         assert_eq!(result.outcome,ExecutionOutcome::Completed,"{result:?}");
-        assert_eq!(result.stdout.retained,b"ready");
+        assert_eq!(result.stdout.retained,b"ready\n");
         assert!(result.evidence.iter().any(|e|e.kind=="effective_policy"));
     }
 }

@@ -78,20 +78,17 @@ async fn pwd_reads_no_operands_and_no_options() {
     assert_eq!(stderr(&result), "");
 }
 
-// --- D-14: first operand only; no option scan; no multi-operand refusal. ---
+// --- Phase 1 directory operand selection. ---
 
 #[tokio::test]
-async fn cd_takes_the_first_operand_and_ignores_the_rest() {
-    // `cd a b` enters `a`; `cd -x sub2` and `cd --` try to enter `-x` and
-    // `--` as written. None of these are option or arity refusals.
-    for (script, named) in [
-        ("cd a b", "a"),
-        ("cd -x sub2", "-x"),
-        ("cd -L sub2", "-L"),
-        ("cd --", "--"),
-        ("cd nope", "nope"),
-        ("cd ./sub2", "./sub2"),
-    ] {
+async fn cd_refuses_excess_operands_and_keeps_literal_single_operands() {
+    for script in ["cd a b", "cd -x sub2", "cd -L sub2"] {
+        let result = run(script).await;
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{script}");
+        assert_eq!(result.shell_exit_code, Some(2), "{script}");
+        assert_eq!(stderr(&result), "cd: too many arguments\n", "{script}");
+    }
+    for (script, named) in [("cd --", "--"), ("cd nope", "nope"), ("cd ./sub2", "./sub2")] {
         let result = run(script).await;
         assert_eq!(result.outcome, ExecutionOutcome::Completed, "{script}");
         assert_eq!(
@@ -106,39 +103,17 @@ async fn cd_takes_the_first_operand_and_ignores_the_rest() {
         );
     }
 
-    // The first operand still wins when it exists.
-    let ok = run("mkdir a; cd a b; pwd").await;
-    assert_eq!(result_status(&ok), Some(0));
-    assert!(
-        stdout(&ok).trim_end().ends_with('a'),
-        "stdout: {:?}",
-        stdout(&ok)
-    );
-    assert_eq!(stderr(&ok), "");
 }
 
-
-// --- D-14: the default target is HOME, then `.`. ---
-
 #[tokio::test]
-async fn cd_defaults_to_home_then_the_current_directory() {
-    // No HOME: bare `cd` stays put (resolution of `.`).
-    let stays = run("unset HOME; mkdir sub; cd sub; cd; pwd").await;
-    assert!(
-        stdout(&stays).trim_end().ends_with("sub"),
-        "stdout: {:?}",
-        stdout(&stays)
-    );
-    assert_eq!(stderr(&stays), "");
+async fn cd_requires_home_for_no_operands() {
+    let unset = run("unset HOME; mkdir sub; cd sub; cd").await;
+    assert_eq!(unset.outcome, ExecutionOutcome::Completed);
+    assert_eq!(unset.shell_exit_code, Some(1));
+    assert_eq!(stderr(&unset), "cd: HOME not set\n");
 
-    // HOME set: bare `cd` follows it -- HOME is consulted as the shell sees
-    // it, before the `.` fallback, exactly as embedded reads `env.get(HOME)`.
     let followed = run("export HOME=\"$(pwd)\"; mkdir sub; cd sub; cd; pwd").await;
-    assert!(
-        !stdout(&followed).trim_end().ends_with("sub"),
-        "bare cd must follow HOME, got {:?}",
-        stdout(&followed)
-    );
+    assert!(!stdout(&followed).trim_end().ends_with("sub"));
     assert_eq!(stderr(&followed), "");
 
     // HOME pointing at nothing: the failure names HOME's VALUE as written and
@@ -165,26 +140,29 @@ async fn empty_operand_is_a_null_directory() {
     assert_eq!(stderr(&result), "cd: null directory\n");
 }
 
-// --- Sentinel and /dev/ targets are denials, not missing directories. ---
+#[tokio::test]
+async fn cd_dash_reuses_the_previous_directory() {
+    let dash = run("cd -").await;
+    assert_eq!(dash.outcome, ExecutionOutcome::Completed);
+    assert_eq!(dash.shell_exit_code, Some(1));
+    assert_eq!(stderr(&dash), "cd: OLDPWD not set\n");
+
+    let changed = run("cd .; pwd; mkdir sub; cd sub; cd -; pwd; cd -; pwd").await;
+    let output = stdout(&changed);
+    let rows: Vec<_> = output.lines().collect();
+    assert_eq!(rows.len(), 5, "{output:?}");
+    let normalize_path = |path: &str| {
+        path.strip_prefix(r"\\?\").unwrap_or(path).trim_end_matches('\\').to_owned()
+    };
+    assert_eq!(normalize_path(rows[0]), normalize_path(rows[1]));
+    assert_eq!(normalize_path(rows[1]), normalize_path(rows[2]));
+    assert_eq!(normalize_path(rows[3]), normalize_path(rows[4]));
+    assert!(rows[4].ends_with("sub"));
+    assert_eq!(stderr(&changed), "");
+}
 
 #[tokio::test]
-async fn sentinel_and_dev_targets_are_undeclared_read_denials() {
-    // The reference never authorizes a literal `-` or a /dev/ spelling as a
-    // path (its authorization closure skips exactly those), so execution finds
-    // no grant and the refusal is a denial carrying the undeclared-Read
-    // message -- never "No such file or directory".
-    let dash = run("cd -").await;
-    assert_eq!(dash.outcome, ExecutionOutcome::Denied, "stderr: {:?}", stderr(&dash));
-    let error = dash.runtime_error.as_ref().expect("structured refusal");
-    assert_eq!(error.code, flint_core::ErrorCode::IoDenied);
-    assert!(
-        error.message.contains("FlintIo rejected an undeclared Read effect on"),
-        "message: {:?}",
-        error.message
-    );
-    assert!(error.message.ends_with('-'), "message: {:?}", error.message);
-    assert_eq!(stderr(&dash), "");
-
+async fn dev_targets_are_undeclared_read_denials() {
     let dev = run("cd /dev/null").await;
     assert_eq!(dev.outcome, ExecutionOutcome::Denied);
     let error = dev.runtime_error.as_ref().expect("structured refusal");
@@ -253,8 +231,4 @@ async fn tilde_expansion_follows_the_shell_home() {
     let literal = run("unset HOME; cd ~").await;
     assert_eq!(literal.shell_exit_code, Some(1));
     assert_eq!(stderr(&literal), "cd: ~: No such file or directory\n");
-}
-
-fn result_status(result: &flint_runtime::ExecutionResult) -> Option<i32> {
-    result.shell_exit_code
 }

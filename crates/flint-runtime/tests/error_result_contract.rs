@@ -140,52 +140,33 @@ async fn c09_operational_failure_is_not_a_refusal_or_command_status() {
     assert!(stderr(&result).is_empty());
     assert!(!workspace.path().join("SHOULD_NOT_RUN").exists());
 
-    let (workspace, _state, result) =
-        run("rm missing-path; echo SHOULD_NOT_RUN > marker.txt").await;
-    let result = result.expect("failed mutation resolves the runtime result envelope");
-    assert_eq!(result.outcome, ExecutionOutcome::Failed);
-    assert_eq!(result.shell_exit_code, None);
-    assert_eq!(
-        result.runtime_error.as_ref().map(|error| &error.code),
-        Some(&ErrorCode::ExecutionFailed)
-    );
-    assert_eq!(
-        result.runtime_error.as_ref().and_then(|error| error.io_failure),
-        Some(flint_core::IoFailure::NotFound)
-    );
-    assert!(stdout(&result).is_empty());
-    assert!(stderr(&result).is_empty());
-    assert!(!workspace.path().join("marker.txt").exists());
+}
 
-    let (_workspace, _state, result) = run("rm -f missing-path; printf after").await;
-    let result = result.expect("-f suppresses a missing target only");
+#[tokio::test]
+async fn phase1_rm_operand_statuses_preserve_continuation_and_force_scope() {
+    let (workspace, _state, result) =
+        run("rm missing-path; printf '%s' $? > marker.txt").await;
+    let result = result.expect("ordinary mutation operand failure returns a shell result");
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(std::fs::read(workspace.path().join("marker.txt")).unwrap(), b"1");
+    assert_eq!(stderr(&result), "rm: cannot remove 'missing-path': No such file or directory\n");
+
+    let (workspace, _state, result) =
+        run("printf data > parent-file; rm -f missing-path parent-file/child; printf after").await;
+    let result = result.expect("-f suppresses proven absence");
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(result.shell_exit_code, Some(0));
     assert_eq!(stdout(&result), "after");
-    assert!(result.runtime_error.is_none());
+    assert!(stderr(&result).is_empty());
+    assert_eq!(std::fs::read(workspace.path().join("parent-file")).unwrap(), b"data");
 
     let (workspace, _state, result) =
-        run("printf data > parent-file; rm -f parent-file/child; echo SHOULD_NOT_RUN > marker.txt")
-            .await;
-    let result = result.expect("forced non-directory traversal is still an operational failure");
-    assert_eq!(result.outcome, ExecutionOutcome::Failed);
-    assert_eq!(result.shell_exit_code, None);
-    let error = result.runtime_error.as_ref().expect("typed operational failure");
-    assert_eq!(error.code, ErrorCode::ExecutionFailed);
-    assert_eq!(error.io_failure, Some(flint_core::IoFailure::NotADirectory));
-    assert!(!workspace.path().join("marker.txt").exists());
-
-    let (workspace, _state, result) = run(
-        "mkdir nonempty; touch nonempty/child; rm -f nonempty; echo SHOULD_NOT_RUN > marker.txt",
-    )
-    .await;
-    let result = result.expect("forced directory removal failure is not suppressed");
-    assert_eq!(result.outcome, ExecutionOutcome::Failed);
-    assert_eq!(result.shell_exit_code, None);
-    let error = result.runtime_error.as_ref().expect("typed operational failure");
-    assert_eq!(error.code, ErrorCode::ExecutionFailed);
-    assert_eq!(error.io_failure, Some(flint_core::IoFailure::Other));
-    assert!(!workspace.path().join("marker.txt").exists());
+        run("mkdir nonempty; touch nonempty/child; rm -f nonempty").await;
+    let result = result.expect("directory operand failures remain visible under -f");
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.shell_exit_code, Some(1));
+    assert_eq!(stderr(&result), "rm: cannot remove 'nonempty': Is a directory\n");
+    assert!(workspace.path().join("nonempty/child").is_file());
 }
 
 #[tokio::test]
@@ -310,16 +291,9 @@ async fn c29_rm_continues_after_an_operationally_failed_operand() {
         .await
         .unwrap();
 
-    assert_eq!(result.outcome, ExecutionOutcome::Failed);
-    assert_eq!(result.shell_exit_code, None);
-    assert_eq!(
-        result.runtime_error.as_ref().map(|error| &error.code),
-        Some(&ErrorCode::ExecutionFailed)
-    );
-    assert_eq!(
-        result.runtime_error.as_ref().and_then(|error| error.io_failure),
-        Some(flint_core::IoFailure::NotFound)
-    );
+    assert_eq!(result.outcome, ExecutionOutcome::Completed);
+    assert_eq!(result.shell_exit_code, Some(1));
+    assert_eq!(stderr(&result), "rm: cannot remove 'missing.txt': No such file or directory\n");
     assert!(!workspace.path().join("later.txt").exists());
 }
 

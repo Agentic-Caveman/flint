@@ -5,8 +5,8 @@
 //! c7669e03793ddf88…), `the_cave/convergence_resume/CD_C54_BATCH2_RECEIPT.md`
 //! (P07–P12 + T01–T09 + non-mutation proof, source sha256
 //! 1c43fc09f8469755…). Every expected value below is copied from those
-//! observed CD records — public `grep` builtin through the broker — not
-//! reconstructed from inventory keys or source inference.
+//! observed CD records through the broker, except P04, which follows the
+//! v69 read-window contract for a NUL arriving after an emitted match.
 //!
 //! Vector constructions are the peer-agreed B4 fixtures, independently
 //! re-derived and sha256-verified on 2026-10-10:
@@ -180,7 +180,7 @@ async fn c54_probe_matrix() {
         ("P01", "grep needle a/vec.bin", "a/vec.bin", vec_a(), 0, "Binary file a/vec.bin matches\n"),
         ("P02", "grep -c needle a/vec.bin", "a/vec.bin", vec_a(), 0, "1\n"),
         ("P03", "grep -a needle a/vec.bin", "a/vec.bin", vec_a(), 0, "needle\n"),
-        ("P04", "grep needle b/vec.bin", "b/vec.bin", vec_b(), 0, "Binary file b/vec.bin matches\n"),
+        ("P04", "grep needle b/vec.bin", "b/vec.bin", vec_b(), 0, "needle\n"),
         ("P05", "grep -c needle b/vec.bin", "b/vec.bin", vec_b(), 0, "1\n"),
         ("P06", "grep -a needle b/vec.bin", "b/vec.bin", vec_b(), 0, "needle\n"),
     ] {

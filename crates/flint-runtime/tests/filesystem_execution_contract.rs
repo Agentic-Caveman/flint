@@ -51,6 +51,36 @@ fn request(script: &str, cwd: &Path, state: &Path) -> ExecutionRequest {
     ExecutionRequest { script: script.into(), cwd: cwd.into(), state_root: state.into(), environment: BTreeMap::new(), limits: ExecutionLimits::default(), correlation: BTreeMap::new() }
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn mixed_separators_in_verbatim_disk_paths_share_the_filesystem_identity() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let nested = workspace.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("input.txt"), b"fixture\n").unwrap();
+    let verbatim = nested.canonicalize().unwrap();
+    let mixed_input = format!("{}/input.txt", verbatim.display());
+    let mixed_output = format!("{}/output.txt", verbatim.display());
+    let host = LocalHost::open_contained(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    }).await.unwrap();
+
+    let read = host.runtime().execute(request(
+        &format!("cat '{mixed_input}'"), workspace.path(), state.path(),
+    )).await.unwrap();
+    assert_eq!(read.shell_exit_code, Some(0), "{read:?}");
+    assert_eq!(read.stdout.retained, b"fixture\n");
+
+    let write = host.runtime().execute(request(
+        &format!("cat '{mixed_input}' > '{mixed_output}'"), workspace.path(), state.path(),
+    )).await.unwrap();
+    assert_eq!(write.shell_exit_code, Some(0), "{write:?}");
+    assert_eq!(std::fs::read(nested.join("output.txt")).unwrap(), b"fixture\n");
+}
+
 #[tokio::test]
 async fn filesystem_builtins_redirections_globs_and_search_are_governed() {
     let workspace = tempfile::tempdir().unwrap(); let state = tempfile::tempdir().unwrap();
@@ -101,7 +131,7 @@ async fn diff_two_files_emit_unified_output_and_exit_convention() {
 
     let different = host
         .runtime()
-        .execute(request("diff before.txt after.txt", workspace.path(), state.path()))
+        .execute(request("diff -u before.txt after.txt", workspace.path(), state.path()))
         .await
         .unwrap();
     assert_eq!(different.outcome, ExecutionOutcome::Completed, "{different:?}");
@@ -135,7 +165,7 @@ async fn diff_two_files_merge_nearby_changes_into_one_unified_hunk() {
 
     let result = host
         .runtime()
-        .execute(request("diff before.txt after.txt", workspace.path(), state.path()))
+        .execute(request("diff -u before.txt after.txt", workspace.path(), state.path()))
         .await
         .unwrap();
 
@@ -148,12 +178,8 @@ async fn diff_two_files_merge_nearby_changes_into_one_unified_hunk() {
     assert!(result.stderr.retained.is_empty());
 }
 
-/// CD observed a missing operand as an operational Flint error carrying the
-/// absolute path and the host's own wording, not a status-2 shell diagnostic
-/// (receipt case c40_diff_missing_file). The literal text is host-dependent, so
-/// this pins the code and the operand name (FLINT-CD-003).
 #[tokio::test]
-async fn diff_unreadable_operand_is_an_operational_open_failure() {
+async fn diff_missing_operand_reports_command_status_two() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("present.txt"), "present\n").unwrap();
@@ -171,15 +197,10 @@ async fn diff_unreadable_operand_is_an_operational_open_failure() {
         .await
         .unwrap();
 
-    let error = result
-        .runtime_error
-        .as_ref()
-        .unwrap_or_else(|| panic!("expected an operational open failure, got {result:?}"));
-    assert_eq!(error.code, ErrorCode::ExecutionFailed, "{result:?}");
-    assert!(error.message.starts_with("Flint could not open"), "{result:?}");
-    assert!(error.message.contains("missing.txt"), "{result:?}");
-    assert!(result.shell_exit_code.is_none(), "{result:?}");
-    assert!(result.stdout.retained.is_empty(), "{result:?}");
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(result.shell_exit_code, Some(2));
+    assert_eq!(result.stderr.retained, b"diff: missing.txt: No such file or directory\n");
+    assert!(result.stdout.retained.is_empty());
 }
 
 #[tokio::test]
@@ -979,8 +1000,107 @@ async fn c29_touch_timestamp_is_not_a_write_target() {
     );
 }
 
+#[cfg(windows)]
 #[tokio::test]
-async fn c29_touch_timestamp_failure_and_missing_parent_keep_runtime_errors() {
+async fn c29_touch_updates_read_only_files_and_directories() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::create_dir(workspace.path().join("d")).unwrap();
+    std::fs::create_dir(workspace.path().join("d/sub")).unwrap();
+    let readonly = workspace.path().join("d/readonly");
+    let directory = workspace.path().join("d/sub");
+    std::fs::write(&readonly, b"preserve").unwrap();
+    let old = UNIX_EPOCH + Duration::from_secs(1_577_952_240);
+    let set_stamp = |path: &Path| {
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old).set_accessed(old))
+            .unwrap();
+    };
+    set_stamp(&readonly);
+    set_stamp(&directory);
+    let mut permissions = std::fs::metadata(&readonly).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&readonly, permissions).unwrap();
+
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+    let result = host
+        .runtime()
+        .execute(request("touch d/readonly d/sub", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    let readonly_metadata = std::fs::metadata(&readonly).unwrap();
+    let directory_metadata = std::fs::metadata(&directory).unwrap();
+    let readonly_after = readonly_metadata.modified().unwrap();
+    let readonly_accessed = readonly_metadata.accessed().unwrap();
+    let directory_after = directory_metadata.modified().unwrap();
+    let directory_accessed = directory_metadata.accessed().unwrap();
+    let contents = std::fs::read(&readonly).unwrap();
+    let mut permissions = std::fs::metadata(&readonly).unwrap().permissions();
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&readonly, permissions).unwrap();
+
+    assert_eq!(result.shell_exit_code, Some(0), "{result:?}");
+    assert!(readonly_after > old, "read-only file was not touched: {readonly_after:?}");
+    assert!(readonly_accessed > old, "read-only file access time was not touched: {readonly_accessed:?}");
+    assert!(directory_after > old, "directory was not touched: {directory_after:?}");
+    assert!(directory_accessed > old, "directory access time was not touched: {directory_accessed:?}");
+    assert_eq!(contents, b"preserve");
+
+    let result = host
+        .runtime()
+        .execute(
+            request("touch -t 202001020304.05 d/sub", workspace.path(), state.path()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.shell_exit_code, Some(0), "{result:?}");
+    assert!(
+        std::fs::metadata(&directory).unwrap().modified().unwrap()
+            < SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60),
+        "an explicit touch stamp must update a directory"
+    );
+}
+
+#[tokio::test]
+async fn c29_touch_preserves_not_a_directory_diagnostic() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("file"), b"x").unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+    let result = host
+        .runtime()
+        .execute(request("touch file/child", workspace.path(), state.path()))
+        .await
+        .unwrap();
+    assert_eq!(result.shell_exit_code, Some(1), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr.retained).contains("Not a directory"),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn c29_touch_timestamp_failure_and_missing_parent_report_shell_errors() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let host = LocalHost::open(LocalHostOptions {
@@ -991,29 +1111,18 @@ async fn c29_touch_timestamp_failure_and_missing_parent_keep_runtime_errors() {
     .await
     .unwrap();
 
-    for (command, target, io_failure) in [
-        ("touch -t invalid bad-stamp.txt", "bad-stamp.txt", None),
-        (
-            "touch missing-parent/file.txt",
-            "missing-parent/file.txt",
-            Some(flint_core::IoFailure::NotFound),
-        ),
+    for (command, target, diagnostic) in [
+        ("touch -t invalid bad-stamp.txt", "bad-stamp.txt", "touch: invalid date format"),
+        ("touch missing-parent/file.txt", "missing-parent/file.txt", "No such file or directory"),
     ] {
         let result = host
             .runtime()
             .execute(request(command, workspace.path(), state.path()))
             .await
             .unwrap();
-        assert_eq!(result.outcome, ExecutionOutcome::Failed, "{command}: {result:?}");
-        assert_eq!(result.shell_exit_code, None);
-        assert_eq!(
-            result.runtime_error.as_ref().map(|error| &error.code),
-            Some(&ErrorCode::ExecutionFailed)
-        );
-        assert_eq!(
-            result.runtime_error.as_ref().and_then(|error| error.io_failure),
-            io_failure
-        );
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{command}: {result:?}");
+        assert_eq!(result.shell_exit_code, Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr.retained).contains(diagnostic), "{result:?}");
         assert!(!workspace.path().join(target).exists());
     }
 }
@@ -1042,8 +1151,8 @@ async fn c29_mutation_matrix_preserves_owned_operand_behavior() {
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert!(workspace.path().join("one").is_dir());
     assert!(workspace.path().join("two").is_dir());
-    assert_eq!(run!("mkdir one").outcome, ExecutionOutcome::Failed);
-    assert_eq!(run!("mkdir no-parent/child").outcome, ExecutionOutcome::Failed);
+    assert_eq!(run!("mkdir one").shell_exit_code, Some(1));
+    assert_eq!(run!("mkdir no-parent/child").shell_exit_code, Some(1));
     assert!(!workspace.path().join("no-parent").exists());
     assert_eq!(run!("mkdir -p nested/path").outcome, ExecutionOutcome::Completed);
     assert_eq!(run!("mkdir -p nested/path").outcome, ExecutionOutcome::Completed);
@@ -1060,7 +1169,7 @@ async fn c29_mutation_matrix_preserves_owned_operand_behavior() {
     assert_eq!(run!("rm -f absent.txt").outcome, ExecutionOutcome::Completed);
     assert_eq!(run!("rm --force absent-long.txt").outcome, ExecutionOutcome::Completed);
     assert_eq!(run!("mkdir directory; touch directory/child").outcome, ExecutionOutcome::Completed);
-    assert_eq!(run!("rm directory").outcome, ExecutionOutcome::Failed);
+    assert_eq!(run!("rm directory").shell_exit_code, Some(1));
     assert!(workspace.path().join("directory/child").is_file());
     assert_eq!(run!("rm -r directory").outcome, ExecutionOutcome::Completed);
     assert!(!workspace.path().join("directory").exists());

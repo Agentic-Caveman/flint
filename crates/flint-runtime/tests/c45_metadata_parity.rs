@@ -354,6 +354,8 @@ async fn c45_metadata_rows_match_the_executed_reference() {
     )
     .await;
 
-    // t01-c45-stat-no-operand: ok, EMPTY stdout.
-    check("stat_no_operand", "stat", None, Expect::Ok { status: 0, stdout: Vec::new(), stderr: "" }).await;
+    check("stat_no_operand", "stat", None, Expect::Ok {
+        status: 1, stdout: Vec::new(),
+        stderr: "stat: missing operand\nTry 'stat --help' for more information.\n",
+    }).await;
 }

@@ -1,7 +1,12 @@
 pub mod registry;
 
 #[cfg(windows)]
-pub(crate) use windows::disk_space_kib;
+pub(crate) use windows::{
+    canonical_file_path, delete_on_close, disk_space_kib, file_identity, file_link_count,
+    publish_file, retain_on_close, windows_ordinal_equal,
+};
+#[cfg(unix)]
+pub(crate) use unix::try_lock_file;
 #[cfg(not(windows))]
 pub(crate) use unix::disk_space_kib;
 

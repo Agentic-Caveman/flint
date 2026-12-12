@@ -81,6 +81,7 @@ impl LocalHost {
         crate::filesystem::create_host_directory(&state.join("evidence"))
             .map_err(|e| FlintError::new(flint_core::ErrorCode::IoDenied, e.to_string()))?;
         let capabilities = load_capabilities(&state.join("capabilities-v1.json"))?;
+        crate::filesystem::FileSystem::for_execution(&workspace, &state)?;
         let evidence = Arc::new(LocalEvidenceSink {
             path: state.join("evidence/events.jsonl"),
             lock: Mutex::new(()),
@@ -338,6 +339,13 @@ impl CapabilityResolver for LocalCapabilities {
         } else {
             CapabilityProbe::Unknown
         }
+    }
+
+    fn approved_executable_path(&self, command: &str) -> Option<std::path::PathBuf> {
+        self.capabilities
+            .get(&command.to_ascii_lowercase())
+            .filter(|grant| crate::api::verify_capability_digest(grant).is_ok())
+            .map(|grant| grant.executable.clone())
     }
 
     /// C56: the real PATH search. A bare command name (never a path) is

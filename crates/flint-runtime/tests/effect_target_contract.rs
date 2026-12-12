@@ -149,6 +149,68 @@ fn runtime_with_policy(policy: Arc<dyn PolicyEngine>) -> FlintRuntime {
         .unwrap()
 }
 
+#[tokio::test]
+async fn multi_source_transfer_checks_each_destination_before_mutating() {
+    struct DenySecondDestination;
+
+    #[async_trait]
+    impl PolicyEngine for DenySecondDestination {
+        async fn evaluate(&self, request: AuthorizationRequest) -> Result<PolicyDecision, HostError> {
+            if matches!(request, AuthorizationRequest::FileWrite { path, .. } if path.ends_with(Path::new("destination/second"))) {
+                return Ok(PolicyDecision::Deny {
+                    code: ErrorCode::PolicyDenied,
+                    reason: "second destination denied".into(),
+                    steer: None,
+                });
+            }
+            Ok(PolicyDecision::Allow)
+        }
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cwd = workspace.path();
+    std::fs::create_dir(cwd.join("destination")).unwrap();
+    std::fs::write(cwd.join("first"), b"one").unwrap();
+    std::fs::write(cwd.join("second"), b"two").unwrap();
+    let runtime = runtime_with_policy(Arc::new(DenySecondDestination));
+
+    for script in [
+        "cp first second destination",
+        "mv first second destination",
+        "env cp first second destination",
+        "printf 'first second destination' | xargs mv",
+    ] {
+        let result = runtime.execute(request(script, cwd, state.path())).await.unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Denied, "{script}: {result:?}");
+        assert!(!cwd.join("destination/first").exists(), "{script}");
+        assert!(cwd.join("first").is_file(), "{script}");
+        assert!(cwd.join("second").is_file(), "{script}");
+    }
+}
+
+#[tokio::test]
+async fn recursive_diff_authorizes_matching_files_inside_both_directories() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cwd = workspace.path();
+    for directory in ["left", "right"] {
+        let relative = Path::new(directory).join("subdirectory");
+        std::fs::create_dir_all(cwd.join(&relative)).unwrap();
+        std::fs::write(cwd.join(relative).join("secret"), directory).unwrap();
+    }
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let runtime = runtime("secret", requests.clone());
+
+    let result = runtime.execute(request("diff -r left right", cwd, state.path())).await.unwrap();
+
+    assert_eq!(result.outcome, ExecutionOutcome::Denied, "{result:?}");
+    assert!(result.stdout.retained.is_empty());
+    assert!(requests.lock().unwrap().iter().any(|request| {
+        matches!(request, AuthorizationRequest::FileRead { path, .. } if path.ends_with(Path::new("left/subdirectory/secret")))
+    }));
+}
+
 struct MutateOnReadPolicy {
     trigger: String,
     target: PathBuf,

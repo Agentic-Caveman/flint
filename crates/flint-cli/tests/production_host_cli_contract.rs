@@ -79,7 +79,7 @@ fn operator_network_allowed_and_file_narrowed_network_denied_keep_local_pipeline
     assert_eq!(output.status.code(), Some(77), "{}", value(&output));
     let result = value(&output);
     assert_eq!(result["result"]["runtimeError"]["code"], "network_denied", "{result}");
-    assert_eq!(result["result"]["stdout"]["retained"], serde_json::json!(b"ready"));
+    assert_eq!(result["result"]["stdout"]["retained"], serde_json::json!(b"ready\n"));
 }
 
 #[test]

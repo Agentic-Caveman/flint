@@ -94,14 +94,11 @@ async fn no_matching_file_returns_status_one_without_diagnostics() {
 
 #[tokio::test]
 async fn missing_then_matching_file_keeps_the_match_and_returns_status_two() {
-    // Embedded Flint bases automatic prefixes on successfully searchable
-    // targets. With one valid target left after the missing operand, its
-    // output is unprefixed; Git grep's original-operand rule is recorded as a
-    // deliberate reference difference rather than broadened in this slice.
+    // v68 counts original operands when deciding whether to show filenames.
     let result = run(&format!("{SETUP}; grep needle missing.txt b.txt")).await;
 
     assert_eq!(result.shell_exit_code, Some(2));
-    assert_eq!(stdout(&result), "needle-b\n");
+    assert_eq!(stdout(&result), "b.txt:needle-b\n");
     assert_eq!(stderr(&result), "grep: missing.txt: No such file or directory\n");
 }
 
@@ -110,7 +107,7 @@ async fn matching_then_missing_file_keeps_ordered_output_and_status_two() {
     let result = run(&format!("{SETUP}; grep needle a.txt missing.txt")).await;
 
     assert_eq!(result.shell_exit_code, Some(2));
-    assert_eq!(stdout(&result), "needle-a\n");
+    assert_eq!(stdout(&result), "a.txt:needle-a\n");
     assert_eq!(stderr(&result), "grep: missing.txt: No such file or directory\n");
 }
 
@@ -131,7 +128,7 @@ async fn multiple_failures_keep_operand_order_in_stderr() {
     .await;
 
     assert_eq!(result.shell_exit_code, Some(2));
-    assert_eq!(stdout(&result), "needle-a\n");
+    assert_eq!(stdout(&result), "a.txt:needle-a\n");
     assert_eq!(
         stderr(&result),
         "grep: missing-a.txt: No such file or directory\ngrep: missing-b.txt: No such file or directory\n"

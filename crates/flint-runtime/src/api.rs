@@ -1,6 +1,7 @@
 use crate::builtins::{
-    interpret_builtin_effects_with_home, parse_timeout_plan, plan_exit, plan_xargs,
-    run_builtin_with_effects, run_sleep, BuiltinEffects, BuiltinOutput, DuEntrySnapshot, DuPlan,
+    interpret_builtin_effects_with_home, interpret_builtin_effects_with_shell, parse_timeout_plan, plan_exit, plan_xargs,
+    run_builtin_interruptible, run_builtin_with_effects, run_sleep, BuiltinEffects, BuiltinOutput,
+    DuEntrySnapshot, DuPlan,
     DuTargetSnapshot, DuTraversalSnapshot, ExitPlan, FOUNDATION_BUILTINS,
     XARGS_CHILD_FAILURE_STATUS,
 };
@@ -12,12 +13,13 @@ use crate::host::{
 };
 use async_trait::async_trait;
 use flint_core::{
-    check, command_substitutions, expand_word, parse, ErrorCode, ExpansionContext,
-    ExpansionStatus, FlintError, RedirectionKind, Steer, SubstitutionResult,
+    assignment_name, check, expand_word_with, parse,
+    CommandSubstitution, ErrorCode, ExpansionContext, ExpansionStatus, FlintError, RedirectionKind,
+    Steer, SubstitutionResult,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -300,6 +302,8 @@ impl FlintRuntime {
                     None,
                     true,
                     0,
+                    None,
+                    None,
                 )
                 .await;
                 coordinator.abort();
@@ -318,10 +322,16 @@ impl FlintRuntime {
                             _ => ExecutionOutcome::Failed,
                         };
                         let (stdout, stderr) = budget.output_snapshot();
+                        let error = if error.cleanup_complete.is_none() {
+                            let cleanup_complete = error.partial_mutations.is_empty();
+                            error.cleanup(cleanup_complete)
+                        } else {
+                            error
+                        };
                         failed_result_with_output_evidence(
                             task_id.clone(),
                             execution_outcome,
-                            error.cleanup(true),
+                            error,
                             &limits,
                             stdout,
                             stderr,
@@ -355,7 +365,8 @@ impl FlintRuntime {
                     result.runtime_error = Some(if error.cleanup_complete.is_some() {
                         error
                     } else {
-                        error.cleanup(true)
+                        let cleanup_complete = error.partial_mutations.is_empty();
+                        error.cleanup(cleanup_complete)
                     });
                 }
                 let terminal = EvidenceEvent {
@@ -372,7 +383,9 @@ impl FlintRuntime {
                     fields: BTreeMap::from([
                         ("outcome".into(), serde_json::to_value(&result.outcome).unwrap_or_default()),
                         ("errorCode".into(), serde_json::to_value(result.runtime_error.as_ref().map(|error| &error.code)).unwrap_or_default()),
-                        ("cleanupComplete".into(), serde_json::Value::Bool(true)),
+                        ("cleanupComplete".into(), serde_json::json!(result.runtime_error.as_ref().and_then(|error| error.cleanup_complete).unwrap_or(true))),
+                        ("shellExitCode".into(), serde_json::json!(result.shell_exit_code)),
+                        ("partialMutations".into(), serde_json::json!(result.runtime_error.as_ref().map(|error| error.partial_mutations.as_slice()).unwrap_or_default())),
                         ("stdout".into(), serde_json::to_value(&result.stdout).unwrap_or_default()),
                         ("stderr".into(), serde_json::to_value(&result.stderr).unwrap_or_default()),
                     ]),
@@ -542,26 +555,14 @@ impl ExecutionBudget {
 #[allow(clippy::too_many_arguments)]
 struct InternalExecutionOutcome {
     result: ExecutionResult,
-    environment: BTreeMap<String, String>,
-    cwd: std::path::PathBuf,
-    status: i32,
 }
 
 impl From<ExecutionResult> for InternalExecutionOutcome {
     fn from(result: ExecutionResult) -> Self {
         Self {
             result,
-            environment: BTreeMap::new(),
-            cwd: std::path::PathBuf::new(),
-            status: 1,
         }
     }
-}
-
-struct NestedShellState {
-    variables: BTreeMap<String, String>,
-    cwd: std::path::PathBuf,
-    status: i32,
 }
 
 /// FLINT-ENV-001: which `$NAME` / `${NAME}` tokens the raw script references
@@ -625,6 +626,8 @@ async fn execute_request(
     // nested command substitution inherits the enclosing shell's last
     // completed pipeline status, exactly as embedded's sub_state clone does.
     initial_status: i32,
+    inherited_exports: Option<BTreeSet<String>>,
+    inherited_logical_cwd: Option<PathBuf>,
 ) -> Result<InternalExecutionOutcome, FlintError> {
     let ast = parse(&request.script)?;
     let filesystem = crate::filesystem::FileSystem::for_execution(&request.cwd, &request.state_root)?;
@@ -645,7 +648,9 @@ async fn execute_request(
             .iter()
             .map(|(key, value)| (key.clone(), value.clone())),
     );
+    let mut exports = inherited_exports.unwrap_or_else(|| variables.keys().cloned().collect());
     let mut cwd = request.cwd.clone();
+    let mut logical_cwd = inherited_logical_cwd.unwrap_or_else(|| request.cwd.clone());
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut last_code = initial_status;
@@ -684,21 +689,20 @@ async fn execute_request(
             if cancel.try_recv().is_ok() {
                 return Ok(InternalExecutionOutcome {
                     result: cancellation_result(id, &request.limits, &cancel_reason, Vec::new(), Vec::new(), evidence),
-                    environment: variables,
-                    cwd,
-                    status: last_code,
                 });
             }
             let mut pipeline_input = Vec::new();
             let pipeline_cwd = cwd.clone();
+            let pipeline_logical_cwd = logical_cwd.clone();
             let mut pipeline_code = 0;
-            for (command_index, command) in pipeline.commands.iter().enumerate() {
+            'stages: for (command_index, command) in pipeline.commands.iter().enumerate() {
                 let operation = OperationIdentity::new(
                     format!("{operation_prefix}/list:{list_position}/pipeline:{index}/stage:{command_index}"),
                     parent_operation_id.clone(),
                 );
                 budget.set_active_operation(operation.clone());
                 let mut command_variables = variables.clone();
+                let mut command_exports = exports.clone();
                 // One status per COMMAND, shared by every word it expands: a
                 // substitution in word one is visible to `$?` in word two
                 let mut expansion_status = ExpansionStatus {
@@ -709,100 +713,77 @@ async fn execute_request(
                 let mut substitution_operation_ids = Vec::new();
                 let mut forwarded_stderr_operation_ids = Vec::new();
                 let mut words: Vec<String> = Vec::new();
+                let assignment_count = command.words.iter()
+                    .take_while(|word| assignment_name(&word.raw).is_some())
+                    .count();
+                let assignment_only = assignment_count == command.words.len();
+                let mut prefix_variables = BTreeMap::new();
                 for (word_index, word) in command.words.iter().enumerate() {
-                    let mut nested_state = NestedShellState {
-                        variables: command_variables.clone(),
-                        cwd: pipeline_cwd.clone(),
-                        status: last_code,
-                    };
-                    // `$(...)` bodies execute through the SAME authorization,
-                    // policy, and effect path as the outer command: each body
-                    // is parsed, gated, and run as a nested execution before
-                    // its captured stdout is spliced into the word.
-                    let substitution_outputs = match run_command_substitutions(
-                        &word.raw,
-                        &id,
-                        &request,
-                        &services,
-                        &events,
-                        &cancel_reason,
-                        &mut evidence,
+                    let assignment_prefix = word_index < assignment_count;
+                    let declaration = assignment_name(&word.raw).is_some()
+                        && words.first().is_some_and(|head| {
+                            head.eq_ignore_ascii_case("export")
+                                || (head.eq_ignore_ascii_case("env")
+                                    && words.iter().skip(1).all(|word| assignment_name(word).is_some()))
+                        });
+                    let mut substitution = RuntimeSubstitution {
+                        id: &id,
+                        request: &request,
+                        services: &services,
+                        events: &events,
+                        cancel_reason: &cancel_reason,
+                        evidence: &mut evidence,
                         budget,
-                        &operation,
+                        operation: &operation,
                         word_index,
-                        &mut nested_state,
-                    )
-                    .await
-                    {
-                        Ok(outputs) => {
-                            // A substitution's stderr belongs to the outer
-                            // command's stderr, exactly as bash forwards it.
-                            for output in &outputs {
-                                substitution_stderr.extend_from_slice(&output.stderr);
-                                substitution_operation_ids.push(output.operation_id.clone());
-                                if !output.stderr.is_empty() {
-                                    forwarded_stderr_operation_ids.push(output.operation_id.clone());
-                                }
-                            }
-                            outputs
-                        }
-                        Err(SubstitutionFailure::Execution { error, outcome, stderr: nested_stderr }) => {
-                            stderr.extend(nested_stderr);
-                            return Ok(InternalExecutionOutcome {
-                                result: failed_result_with_output_evidence(
-                                    id,
-                                    outcome,
-                                    error.cleanup(true),
-                                    &request.limits,
-                                    stdout,
-                                    stderr,
-                                    evidence,
-                                ),
-                                environment: variables,
-                                cwd,
-                                status: last_code,
-                            });
-                        }
-                        Err(SubstitutionFailure::Cancelled { stderr: nested_stderr }) => {
-                            stderr.extend(nested_stderr);
-                            return Ok(InternalExecutionOutcome {
-                                result: cancellation_result(
-                                    id,
-                                    &request.limits,
-                                    &cancel_reason,
-                                    stdout,
-                                    stderr,
-                                    evidence,
-                                ),
-                                environment: variables,
-                                cwd,
-                                status: last_code,
-                            });
-                        }
+                        body_index: 0,
+                        cwd: &pipeline_cwd,
+                        logical_cwd: &pipeline_logical_cwd,
+                        exports: &command_exports,
+                        stderr: &mut substitution_stderr,
+                        operation_ids: &mut substitution_operation_ids,
+                        stderr_operation_ids: &mut forwarded_stderr_operation_ids,
+                        failure: None,
                     };
-                    let substitution_results: Vec<SubstitutionResult> = substitution_outputs
-                        .iter()
-                        .map(|output| output.result.clone())
-                        .collect();
-                    // Word expansion sees the PRE-assignment environment at
-                    // the start of this word, while braced `:=` mutations
-                    // update this command's state clone at their scan position.
-                    // The home value is copied so the mutable variable map
-                    // can be held by the expansion context without aliasing.
-                    let home = command_variables
-                        .get("HOME")
-                        .or_else(|| command_variables.get("USERPROFILE"))
-                        .cloned();
                     let mut context = ExpansionContext {
                         variables: &mut command_variables,
-                        home: home.as_deref(),
+                        home: None,
                     };
-                    let expanded = expand_word(
-                        word,
-                        &mut context,
-                        &substitution_results,
-                        &mut expansion_status,
-                    )?;
+                    let expansion = expand_word_with(
+                        word, &mut context, assignment_prefix || declaration, &mut expansion_status,
+                        &mut substitution,
+                    ).await;
+                    let failure = substitution.failure;
+                    let expanded = match expansion {
+                        Ok(expanded) => expanded,
+                        Err(error) => {
+                            stderr.extend(substitution_stderr);
+                            if matches!(failure, Some(ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut)) {
+                                return Ok(cancellation_result(id, &request.limits, &cancel_reason, stdout, stderr, evidence).into());
+                            }
+                            if is_required_parameter_error(&error) {
+                                stderr.extend_from_slice(format!("flint: {}\n", error.message).as_bytes());
+                                if pipeline.commands.len() > 1 {
+                                    pipeline_input.clear();
+                                    pipeline_code = 1;
+                                    continue 'stages;
+                                }
+                                return Ok(required_parameter_result(
+                                    id, error, &request.limits, stdout, stderr, evidence, budget,
+                                ).into());
+                            }
+                            return Ok(failed_result_with_output_evidence(
+                                id, failure.unwrap_or(ExecutionOutcome::Failed), error.cleanup(true),
+                                &request.limits, stdout, stderr, evidence,
+                            ).into());
+                        }
+                    };
+                    if assignment_prefix {
+                        let (key, value) = expanded.fields[0].split_once('=').expect("expanded assignment");
+                        let target = if assignment_only { &mut command_variables } else { &mut prefix_variables };
+                        target.insert(key.to_owned(), value.to_owned());
+                        continue;
+                    }
                     for ((field, glob_mask), backslash_separator_mask) in expanded
                         .fields
                         .into_iter()
@@ -857,15 +838,6 @@ async fn execute_request(
                             words.push(field);
                         }
                     }
-                }
-                // Assignment prefixes apply to this command's state clone.
-                // A one-command pipeline commits it below; a multi-stage
-                // pipeline discards it with the rest of that member's state.
-                // The command actually authorized is the post-assignment argv.
-                while words.first().is_some_and(|word| is_assignment(word)) {
-                    let assignment = words.remove(0);
-                    let (key, value) = assignment.split_once('=').unwrap();
-                    command_variables.insert(key.to_string(), value.to_string());
                 }
                 // C56 supplement (receipt a9eaff0b): CD's executor lowercases
                 // the head before registry lookup (executor.rs:2702), so the
@@ -1055,24 +1027,47 @@ async fn execute_request(
                 } else {
                     None
                 };
-                // Redirection targets expand with the POST-assignment
-                // environment, exactly as embedded expands them after the
-                // assignment loop.
-                let home = variables
-                    .get("HOME")
-                    .or_else(|| variables.get("USERPROFILE"))
-                    .cloned();
                 let mut redirect_context = ExpansionContext {
-                    variables: &mut variables,
-                    home: home.as_deref(),
+                    variables: &mut command_variables,
+                    home: None,
                 };
-                let redirections = prepare_redirections(
+                let redirections = match prepare_redirections(
                     command,
                     &mut redirect_context,
                     &pipeline_cwd,
                     &filesystem,
                     &expansion_status,
-                )?;
+                ).await {
+                    Ok(redirections) => redirections,
+                    Err(error) if is_required_parameter_error(&error) => {
+                        stderr.extend(substitution_stderr);
+                        stderr.extend_from_slice(format!("flint: {}\n", error.message).as_bytes());
+                        if pipeline.commands.len() > 1 {
+                            pipeline_input.clear();
+                            pipeline_code = 1;
+                            continue 'stages;
+                        }
+                        return Ok(required_parameter_result(
+                            id, error, &request.limits, stdout, stderr, evidence, budget,
+                        ).into());
+                    }
+                    Err(error) if error.shell_exit_code == Some(1) => {
+                        stderr.extend(substitution_stderr);
+                        stderr.extend_from_slice(format!("flint: {}\n", error.message).as_bytes());
+                        pipeline_input.clear();
+                        pipeline_code = 1;
+                        continue 'stages;
+                    }
+                    Err(error) => return Err(error),
+                };
+                // Prefix assignments are visible to dispatch only. Keep the
+                // previous values so unrelated edits by shell builtins persist.
+                let mut temporary_previous = BTreeMap::new();
+                for (key, value) in prefix_variables {
+                    let previous = command_variables.insert(key.clone(), value);
+                    let was_exported = !command_exports.insert(key.clone());
+                    temporary_previous.insert(key, (previous, was_exported));
+                }
                 for authorization in redirection_authorizations(&id, &redirections) {
                     let permitted = permitted_effect(&authorization);
                     let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
@@ -1092,7 +1087,22 @@ async fn execute_request(
                         filesystem.permit_effect(kind, &path);
                     }
                 }
-                let (command_input, routes) = apply_input_redirections(&pipeline_input, &redirections, &filesystem, &pipeline_cwd)?;
+                let (command_input, mut routes) = match apply_input_redirections(&pipeline_input, &redirections, &filesystem, &pipeline_cwd) {
+                    Ok(prepared) => prepared,
+                    Err(error) if error.shell_exit_code == Some(1) => {
+                        stderr.extend(substitution_stderr);
+                        stderr.extend_from_slice(format!("flint: {}\n", error.message).as_bytes());
+                        pipeline_input.clear();
+                        pipeline_code = 1;
+                        continue 'stages;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let exported_environment: BTreeMap<String, String> = command_variables.iter()
+                    .filter(|(key, _)| command_exports.contains(*key))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                let mut command_cd_logical = None;
                 let (result, command_kind) = if name.is_empty() {
                     // An assignment-only command has no command of its own, so
                     // it reports the status of the last substitution that
@@ -1199,7 +1209,7 @@ async fn execute_request(
                             evidence,
                         ).into());
                     }
-                    let environment = external_process_environment(&command_variables, &grant.environment);
+                    let environment = external_process_environment(&exported_environment, &grant.environment);
                     // Debit the REQUEST-wide budget: nested substitutions
                     // draw on the same allowance as flat commands.
                     if budget.processes.load(Ordering::Relaxed) >= request.limits.process_count {
@@ -1216,6 +1226,7 @@ async fn execute_request(
                         ).into());
                     }
                     budget.processes.fetch_add(1, Ordering::Relaxed);
+                    routes.open_native_redirects(&filesystem, &pipeline_cwd)?;
                     let process = match crate::process::run(
                         crate::process::ProcessSpec {
                             executable: grant.executable,
@@ -1279,6 +1290,10 @@ async fn execute_request(
                         "external",
                     )
                 } else {
+                    let filesystem = filesystem.with_redirected_reads(
+                        routes.files.iter().filter(|file| file.truncate)
+                            .map(|file| file.target.path.clone()),
+                    );
                     let fetch_plan = if is_fetch_command(&name) {
                         match parse_fetch_args(&name, &args) {
                             Ok(plan) => Some(plan),
@@ -1312,10 +1327,11 @@ async fn execute_request(
                             ).into());
                         }
                     };
-                    let mut effects = match interpret_builtin_effects_with_home(
+                    let mut effects = match interpret_builtin_effects_with_shell(
                         &name,
                         &args,
                         command_variables.get("HOME").map(String::as_str),
+                        command_variables.get("OLDPWD").map(String::as_str),
                     ) {
                         Ok(effects) => effects,
                         Err(error) => {
@@ -1328,13 +1344,33 @@ async fn execute_request(
                             ).into());
                         }
                     };
+                    if name == "cd" {
+                        if let Some(target) = effects.cd_target.as_deref() {
+                            let mut plan = crate::builtins::plan_cd_path(
+                                &pipeline_cwd,
+                                &pipeline_logical_cwd,
+                                target,
+                            );
+                            plan.logical = crate::filesystem::lexically_normalize(
+                                &filesystem.lexical(&pipeline_cwd, &plan.logical),
+                            );
+                            command_cd_logical = Some(plan.logical.clone());
+                            let virtual_path = target.replace('\\', "/").to_ascii_lowercase();
+                            if !virtual_path.starts_with("/dev/") {
+                                effects.reads = vec![plan.path.to_string_lossy().into_owned()];
+                            }
+                            effects.cd_path = Some(plan);
+                        }
+                    } else if name == "pwd" {
+                        effects.pwd_logical_cwd = Some(pipeline_logical_cwd.clone());
+                    }
                     if let Some(plan) = &archive_plan {
                         plan.add_effects(&mut effects);
                     }
+                    effects.stdin_is_file = routes.stdin_is_file;
                     if let Some(plan) = &fetch_plan {
-                        if let Some(path) = &plan.output_path {
-                            effects.writes.push(path.clone());
-                        }
+                        effects.writes.extend(plan.output_path.iter().cloned());
+                        effects.writes.extend(plan.dump_header.iter().filter(|path| path.as_str() != "-").cloned());
                     }
                     if let Err(error) = prepare_recursive_remove_effects(
                         &mut effects,
@@ -1368,6 +1404,15 @@ async fn execute_request(
                         if let Some((kind, path)) = permitted {
                             filesystem.permit_effect(kind, &path);
                         }
+                    }
+                    if let Err(refusal) = prepare_transfer_paths(
+                        &name, &mut effects, &pipeline_cwd, &filesystem,
+                        ChildContext { id: &id, request: &request, services: &services,
+                            events: &events, evidence: &mut evidence, budget, operation: &operation },
+                    ).await {
+                        return Ok(failed_result_with_evidence(
+                            id, refusal.outcome, refusal.error, &request.limits, evidence,
+                        ).into());
                     }
                     let archive_sources = match archive_plan.as_ref() {
                         Some(ArchivePlan::ZipCreate { sources, .. })
@@ -1442,7 +1487,27 @@ async fn execute_request(
                             }
                         }
                     }
-                    let result = if is_fetch_command(&name) && fetch_plan.as_ref().is_some_and(|plan| plan.url.is_none()) {
+                    let directory_diff = if let Some(plan) = &effects.diff_plan {
+                        match compare_directories(
+                            plan, &pipeline_cwd, &filesystem, &command_input,
+                            ChildContext { id: &id, request: &request, services: &services,
+                                events: &events, evidence: &mut evidence, budget, operation: &operation },
+                        ).await {
+                            Ok(result) => result,
+                            Err(refusal) => return Ok(failed_result_with_evidence(
+                                id, refusal.outcome, refusal.error, &request.limits, evidence,
+                            ).into()),
+                        }
+                    } else {
+                        None
+                    };
+                    let result = if let Some(result) = directory_diff {
+                        result
+                    } else if matches!(name.as_str(), "which" | "type") {
+                        crate::builtins::lookup_command(&name, &args, &pipeline_cwd, |command| {
+                            services.capabilities.approved_executable_path(command)
+                        })
+                    } else if is_fetch_command(&name) && fetch_plan.as_ref().is_some_and(|plan| plan.url.is_none()) {
                         BuiltinOutput {
                             stdout: Vec::new(),
                             stderr: format!("{name}: missing URL\n").into_bytes(),
@@ -1474,7 +1539,7 @@ async fn execute_request(
                             }
                         };
                         match fetched {
-                            Ok((result, response)) => {
+                            Ok((result, Some(response))) => {
                                 for url in &response.authorized_urls {
                                     record_evidence(
                                         &services,
@@ -1521,7 +1586,8 @@ async fn execute_request(
                                 .await?;
                                 result
                             }
-                            Err(error) if error.code == ErrorCode::ExecutionFailed => BuiltinOutput {
+                            Ok((result, None)) => result,
+                            Err(error) if error.code == ErrorCode::ExecutionFailed && error.construct.as_deref() == Some("fetch") => BuiltinOutput {
                                 stdout: Vec::new(),
                                 stderr: format!("{}\n", error.message).into_bytes(),
                                 code: 7,
@@ -1555,89 +1621,42 @@ async fn execute_request(
                             let mut any_child_failed = false;
                             for (batch_index, invocation) in plan.invocations.into_iter().enumerate() {
                                 let invocation_operation = operation.child(format!("xargs:{batch_index}"));
-                                let mut invocation_effects = match interpret_builtin_effects_with_home(
+                                let result = match run_builtin_child(
                                     &xargs_head,
                                     &invocation,
-                                    command_variables.get("HOME").map(String::as_str),
-                                ) {
-                                    Ok(effects) => effects,
-                                    Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence).into()),
-                                };
-                                if let Err(error) = prepare_recursive_remove_effects(
-                                    &mut invocation_effects,
                                     &pipeline_cwd,
+                                    command_variables.get("HOME").map(String::as_str),
                                     &filesystem,
-                                ) {
-                                    return Ok(failed_result_with_evidence(
-                                        id,
-                                        ExecutionOutcome::Failed,
-                                        error,
-                                        &request.limits,
-                                        evidence,
-                                    )
-                                    .into());
-                                }
-                                for authorization in builtin_authorizations(&id, &plan.command, &invocation_effects, &pipeline_cwd, &filesystem)? {
-                                    let permitted = permitted_effect(&authorization);
-                                    let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
-                                    record_evidence(&services, &events, &mut evidence, budget, &invocation_operation, EvidenceEvent {
-                                        execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
-                                        fields: BTreeMap::from([("command".into(), serde_json::Value::String(xargs_head.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
-                                    }).await?;
-                                    if let PolicyDecision::Deny { code, reason, steer } = decision {
-                                        let mut error = FlintError::new(code, reason).construct("builtin");
-                                        if let Some(steer) = steer { error = error.with_steer(steer); }
-                                        return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
-                                    }
-                                    if let Some((kind, path)) = permitted {
-                                        filesystem.permit_effect(kind, &path);
-                                    }
-                                }
-                                if let Some(du_plan) = &invocation_effects.du_plan {
-                                    match collect_authorized_du_traversal(
-                                        &id,
-                                        &plan.command,
-                                        du_plan,
-                                        &pipeline_cwd,
-                                        &filesystem,
-                                        &services,
-                                        &events,
-                                        &mut evidence,
+                                    &[],
+                                    None,
+                                    ChildContext {
+                                        id: &id,
+                                        request: &request,
+                                        services: &services,
+                                        events: &events,
+                                        evidence: &mut evidence,
                                         budget,
-                                        &invocation_operation,
-                                    )
-                                    .await
-                                    {
-                                        Ok(snapshot) => invocation_effects.du_snapshot = Some(snapshot),
-                                        Err(error) => {
-                                            let outcome = if matches!(error.code, ErrorCode::PolicyDenied) {
-                                                ExecutionOutcome::Denied
-                                            } else {
-                                                ExecutionOutcome::Failed
-                                            };
-                                            return Ok(failed_result_with_evidence(
-                                                id,
-                                                outcome,
-                                                error,
-                                                &request.limits,
-                                                evidence,
-                                            )
-                                            .into());
-                                        }
-                                    }
-                                }
-                                let result = match run_builtin_with_effects(&plan.command, &invocation, &[], &pipeline_cwd, &filesystem, &invocation_effects) {
+                                        operation: &invocation_operation,
+                                    },
+                                ).await {
                                     Ok(result) => result,
-                                    Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence).into()),
+                                    Err(refusal) => return Ok(failed_result_with_evidence(
+                                        id, refusal.outcome, refusal.error, &request.limits, evidence,
+                                    ).into()),
                                 };
                                 combined.stdout.extend(result.stdout);
                                 combined.stderr.extend(result.stderr);
                                 combined.mutations.extend(result.mutations);
-                                // Keep dispatching after a failing child, then report the
-                                // one aggregate status the reference uses.
+                                // Keep dispatching after a failing child, then report the one
+                                // aggregate status the reference uses.
                                 any_child_failed |= result.code != 0;
                             }
-                            combined.code = if any_child_failed { XARGS_CHILD_FAILURE_STATUS } else { 0 };
+                            if let Some(error) = &plan.parse_error {
+                                combined.stderr.extend_from_slice(error.as_bytes());
+                                combined.code = 1;
+                            } else {
+                                combined.code = if any_child_failed { XARGS_CHILD_FAILURE_STATUS } else { 0 };
+                            }
                             combined
                         } else {
                             let mut combined = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
@@ -1648,12 +1667,13 @@ async fn execute_request(
                                     &plan.command,
                                     &invocation,
                                     &pipeline_cwd,
-                                    &command_variables,
+                                    &exported_environment,
                                     &mut cancel,
                                     &cancel_reason,
                                     ChildContext { id: &id, request: &request, services: &services,
                                         events: &events, evidence: &mut evidence, budget,
                                         operation: &invocation_operation },
+    (&filesystem, &mut routes),
                                 ).await {
                                     Ok(result) => result,
                                     Err(error) => {
@@ -1671,19 +1691,29 @@ async fn execute_request(
                                 // aggregate status the reference uses.
                                 any_child_failed |= result.code != 0;
                             }
-                            combined.code = if any_child_failed { XARGS_CHILD_FAILURE_STATUS } else { 0 };
+                            if let Some(error) = &plan.parse_error {
+                                combined.stderr.extend_from_slice(error.as_bytes());
+                                combined.code = 1;
+                            } else {
+                                combined.code = if any_child_failed { XARGS_CHILD_FAILURE_STATUS } else { 0 };
+                            }
                             combined
                         }
                     } else if name == "export" || name == "unset" {
                         if name == "export" {
                             for arg in &args {
-                                if let Some((key, value)) = arg.split_once('=') {
+                                let key = if let Some((key, value)) = arg.split_once('=') {
                                     command_variables.insert(key.to_string(), value.to_string());
-                                }
+                                    key
+                                } else {
+                                    arg
+                                };
+                                command_exports.insert(key.to_owned());
                             }
                         } else {
                             for key in &args {
                                 command_variables.remove(key);
+                                command_exports.remove(key);
                             }
                         }
                         BuiltinOutput {
@@ -1694,7 +1724,18 @@ async fn execute_request(
                             mutations: Vec::new(),
                         }
                     } else if name == "env" {
-                        let plan = effects.env_plan.as_ref().expect("env interpretation").clone();
+                        let mut plan = effects.env_plan.as_ref().expect("env interpretation").clone();
+                        let mut overlay = exported_environment;
+                        let mut operation = operation.child("env:child");
+                        loop {
+                            overlay.extend(std::mem::take(&mut plan.assignments));
+                            let Some((head, child_args)) = &plan.child else { break; };
+                            if !head.eq_ignore_ascii_case("env") { break; }
+                            plan = interpret_builtin_effects_with_home(
+                                "env", child_args, overlay.get("HOME").map(String::as_str),
+                            )?.env_plan.expect("env interpretation");
+                            operation = operation.child("env:child");
+                        }
                         if plan.policy {
                             BuiltinOutput {
                                 stdout: ENV_POLICY_NOTICE.as_bytes().to_vec(),
@@ -1718,43 +1759,28 @@ async fn execute_request(
                                     evidence,
                                 ).into());
                             }
-                            let mut overlay = command_variables.clone();
-                            for (key, value) in &plan.assignments {
-                                overlay.insert(key.clone(), value.clone());
-                            }
                             // C56 supplement: the child head lowercases for
                             // the registry lookup and dispatch (CD
                             // executor.rs:2702); head_refusal above already saw
                             // the raw spelling.
                             let child_canonical = child_head.to_ascii_lowercase();
-                            if child_canonical == "env" {
-                                // Unobserved in the executed reference; refuse
-                                // rather than invent nested env semantics.
-                                return Ok(failed_result_with_evidence(
-                                    id,
-                                    ExecutionOutcome::Failed,
-                                    FlintError::new(
-                                        ErrorCode::UnsupportedConstruct,
-                                        "env does not support env as its child command",
-                                    )
-                                    .construct("env"),
-                                    &request.limits,
-                                    evidence,
-                                ).into());
-                            }
                             if FOUNDATION_BUILTINS.contains(&child_canonical.as_str()) {
                                 match run_builtin_child(
                                     &child_canonical,
                                     &child_args,
                                     &pipeline_cwd,
-                                    command_variables.get("HOME").map(String::as_str),
+                                    overlay.get("HOME").map(String::as_str),
                                     &filesystem,
                                     &command_input,
+                                    None,
                                     ChildContext { id: &id, request: &request, services: &services,
                                         events: &events, evidence: &mut evidence, budget,
-                                        operation: &operation.child("env:child") },
+                                        operation: &operation },
                                 ).await {
-                                    Ok(result) => result,
+                                    Ok(mut result) => {
+                                        result.cwd = pipeline_cwd.clone();
+                                        result
+                                    }
                                     Err(refusal) => return Ok(failed_result_with_evidence(id, refusal.outcome, refusal.error, &request.limits, evidence).into()),
                                 }
                             } else {
@@ -1769,7 +1795,8 @@ async fn execute_request(
                                     &cancel_reason,
                                     ChildContext { id: &id, request: &request, services: &services,
                                         events: &events, evidence: &mut evidence, budget,
-                                        operation: &operation.child("env:child") },
+                                        operation: &operation },
+    (&filesystem, &mut routes),
                                 ).await {
                                     Ok(result) => result,
                                     Err(error) => {
@@ -1779,16 +1806,8 @@ async fn execute_request(
                                 }
                             }
                         } else {
-                            // Print the merged environment, sorted. Assignments
-                            // live only in this merged copy: the shell's own
-                            // environment is untouched (the observed
-                            // `env Q=1; printf '%s\n' $Q` prints an empty line).
-                            let mut merged = command_variables.clone();
-                            for (key, value) in &plan.assignments {
-                                merged.insert(key.clone(), value.clone());
-                            }
                             let mut stdout = Vec::new();
-                            for (key, value) in &merged {
+                            for (key, value) in &overlay {
                                 stdout.extend_from_slice(format!("{key}={value}\n").as_bytes());
                             }
                             BuiltinOutput { stdout, stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() }
@@ -1807,48 +1826,18 @@ async fn execute_request(
                             result.stderr = b"timeout: missing command operand\n".to_vec();
                             result
                         } else {
-                            let seconds = match plan.seconds_raw.parse::<f64>() {
-                                Ok(value) => value,
-                                Err(_) => {
-                                    return Ok(failed_result_with_evidence(
-                                        id,
-                                        ExecutionOutcome::Failed,
-                                        FlintError::new(
-                                            ErrorCode::ExecutionFailed,
-                                            format!("timeout: invalid duration: {}", plan.seconds_raw),
-                                        ),
-                                        &request.limits,
-                                        evidence,
-                                    ).into());
-                                }
-                            };
-                            // C47 clamp: every layer clamps its own duration
-                            // into [0.05s, 600s] before binding its deadline.
-                            let mut effective = std::time::Instant::now()
-                                + std::time::Duration::from_secs_f64(seconds.clamp(0.05, 600.0));
-                            // Nested timeouts narrow: the effective deadline is
-                            // the earliest of every layer, which is why the
-                            // observed `timeout 5 timeout 1 sleep 30` fires at
-                            // one second, not five.
+                            let started = std::time::Instant::now();
+                            let mut effective = timeout_deadline(&plan.seconds_raw, started)?;
                             let mut head = plan.child_head.clone();
                             let mut child_args = plan.child_args.clone();
-                            while head == "timeout" {
-                                let inner = parse_timeout_plan(&child_args)
-                                    .expect("timeout plan parsing is infallible");
+                            while head.eq_ignore_ascii_case("timeout") {
+                                let inner = parse_timeout_plan(&child_args)?;
                                 if inner.child_head.is_empty() {
                                     head = String::new();
                                     break;
                                 }
-                                let inner_seconds = inner.seconds_raw.parse::<f64>().map_err(|_| {
-                                    FlintError::new(
-                                        ErrorCode::ExecutionFailed,
-                                        format!("timeout: invalid duration: {}", inner.seconds_raw),
-                                    )
-                                })?;
-                                let inner_deadline = std::time::Instant::now()
-                                    + std::time::Duration::from_secs_f64(inner_seconds.clamp(0.05, 600.0));
-                                if inner_deadline < effective {
-                                    effective = inner_deadline;
+                                if let Some(inner_deadline) = timeout_deadline(&inner.seconds_raw, started)? {
+                                    effective = Some(effective.map_or(inner_deadline, |outer| outer.min(inner_deadline)));
                                 }
                                 head = inner.child_head;
                                 child_args = inner.child_args;
@@ -1861,11 +1850,6 @@ async fn execute_request(
                                 let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 1, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
                                 result.stderr = b"timeout: missing command operand\n".to_vec();
                                 result
-                            } else if head_canonical == "sleep" {
-                                // The one long-running builtin: sleeps in slices
-                                // and reports 124 when the deadline fires, which
-                                // is exactly the timeout convention.
-                                run_sleep(&child_args, Some(effective), &pipeline_cwd)?
                             } else if FOUNDATION_BUILTINS.contains(&head_canonical.as_str()) {
                                 match run_builtin_child(
                                     &head_canonical,
@@ -1874,30 +1858,39 @@ async fn execute_request(
                                     command_variables.get("HOME").map(String::as_str),
                                     &filesystem,
                                     &command_input,
+                                    effective,
                                     ChildContext { id: &id, request: &request, services: &services,
                                         events: &events, evidence: &mut evidence, budget,
                                         operation: &operation.child("timeout:child") },
                                 ).await {
-                                    Ok(result) => result,
+                                    Ok(mut result) => {
+                                        // A timeout child is a wrapper process;
+                                        // its builtin cwd cannot mutate the parent shell.
+                                        result.cwd = pipeline_cwd.clone();
+                                        result
+                                    }
                                     Err(refusal) => return Ok(failed_result_with_evidence(id, refusal.outcome, refusal.error, &request.limits, evidence).into()),
                                 }
                             } else {
-                                let remaining = effective
-                                    .saturating_duration_since(std::time::Instant::now());
-                                match tokio::time::timeout(
-                                    remaining,
-                                    run_xargs_capability(
-                                        &head,
-                                        &child_args,
-                                        &pipeline_cwd,
-                                        &command_variables,
-                                        &mut cancel,
-                                        &cancel_reason,
-                                        ChildContext { id: &id, request: &request, services: &services,
-                                            events: &events, evidence: &mut evidence, budget,
-                                            operation: &operation.child("timeout:child") },
-                                    ),
-                                ).await {
+                                let child_operation = operation.child("timeout:child");
+                                let child = run_xargs_capability(
+                                    &head,
+                                    &child_args,
+                                    &pipeline_cwd,
+                                    &exported_environment,
+                                    &mut cancel,
+                                    &cancel_reason,
+                                    ChildContext { id: &id, request: &request, services: &services,
+                                        events: &events, evidence: &mut evidence, budget,
+                                        operation: &child_operation },
+    (&filesystem, &mut routes),
+                                );
+                                let outcome = if let Some(deadline) = effective {
+                                    tokio::time::timeout_at(deadline.into(), child).await
+                                } else {
+                                    Ok(child.await)
+                                };
+                                match outcome {
                                     Ok(Ok(result)) => result,
                                     Ok(Err(error)) => {
                                         let outcome = if matches!(error.code, ErrorCode::CapabilityRequired | ErrorCode::CapabilityUnknown | ErrorCode::CapabilityDenied | ErrorCode::PolicyDenied) { ExecutionOutcome::Denied }
@@ -1938,8 +1931,13 @@ async fn execute_request(
                             cwd: pipeline_cwd.clone(),
                             mutations: Vec::new(),
                         }
-                    } else { match run_builtin_with_effects(&name, &args, &command_input, &pipeline_cwd, &filesystem, &effects) {
+                    } else { match run_builtin_interruptible(
+                        &name, &args, &command_input, &pipeline_cwd, &filesystem, &effects, Some(&cancel_reason),
+                    ) {
                         Ok(result) => result,
+                        Err(error) if matches!(error.code, ErrorCode::Cancelled | ErrorCode::TimedOut) => {
+                            return Ok(cancellation_result(id, &request.limits, &cancel_reason, stdout, stderr, evidence).into());
+                        }
                         Err(error) => {
                             // A builtin's own refusal keeps its class: the
                             // undeclared-Read denial (cd's sentinel and /dev/
@@ -1967,6 +1965,7 @@ async fn execute_request(
                     (result, "builtin")
                 };
                 let mut result = result;
+                let mut logical_cwd_after_command = None;
                 // C23/D-09: a successful `cd` publishes the new directory into
                 // the shell's PWD as part of the builtin itself. The write is
                 // keyed on cd's success, not on the directory having changed:
@@ -1976,17 +1975,53 @@ async fn execute_request(
                 // `export PWD=x` are ordinary assignments that never move the
                 // real directory.
                 if name == "cd" && result.code == 0 {
+                    command_exports.extend(["PWD".to_owned(), "OLDPWD".to_owned()]);
+                    if let Some(previous_pwd) = command_variables.get("PWD").cloned() {
+                        command_variables.insert(String::from("OLDPWD"), previous_pwd);
+                    } else {
+                        command_variables.remove("OLDPWD");
+                    }
+                    let logical = command_cd_logical
+                        .unwrap_or_else(|| result.cwd.clone());
                     command_variables.insert(
                         String::from("PWD"),
-                        result.cwd.to_string_lossy().into_owned(),
+                        logical.to_string_lossy().into_owned(),
                     );
+                    logical_cwd_after_command = Some(logical);
+                }
+                for (key, (previous, was_exported)) in temporary_previous {
+                    let changed_by_builtin = result.code == 0 && match name.as_str() {
+                        "cd" => matches!(key.as_str(), "PWD" | "OLDPWD"),
+                        "export" | "unset" => args.iter().any(|arg| {
+                            arg.split_once('=').map_or(arg.as_str(), |(name, _)| name) == key
+                        }),
+                        _ => false,
+                    };
+                    if !changed_by_builtin {
+                        if !was_exported {
+                            command_exports.remove(&key);
+                        }
+                        if let Some(value) = previous {
+                            command_variables.insert(key, value);
+                        } else {
+                            command_variables.remove(&key);
+                        }
+                    }
                 }
                 if !substitution_stderr.is_empty() {
                     let mut combined = substitution_stderr;
                     combined.extend(result.stderr);
                     result.stderr = combined;
                 }
-                let (routed_stdout, routed_stderr, redirected_paths) = route_outputs(result.stdout, result.stderr, routes, &filesystem, &pipeline_cwd)?;
+                let (routed_stdout, routed_stderr, redirected_paths) = match route_outputs(result.stdout, result.stderr, routes, &filesystem, &pipeline_cwd) {
+                    Ok(outputs) => outputs,
+                    Err(error) => {
+                        let mut mutations = result.mutations;
+                        mutations.extend(error.partial_mutations.iter().cloned());
+                        let cleanup_complete = mutations.is_empty();
+                        return Err(error.partial_mutations(mutations).cleanup(cleanup_complete));
+                    }
+                };
                 result.stdout = routed_stdout; result.stderr = routed_stderr; result.mutations.extend(redirected_paths);
                 record_evidence(
                     &services,
@@ -2038,7 +2073,11 @@ async fn execute_request(
                 pipeline_code = result.code;
                 if pipeline.commands.len() == 1 {
                     variables = command_variables;
+                    exports = command_exports;
                     cwd = result.cwd;
+                    if let Some(logical) = logical_cwd_after_command {
+                        logical_cwd = logical;
+                    }
                 }
             }
             stdout.extend(pipeline_input);
@@ -2074,9 +2113,6 @@ async fn execute_request(
                 stderr,
                 evidence,
             ),
-            environment: variables,
-            cwd,
-            status: last_code,
         });
     }
     // FLINT-ENV-001: after a script COMPLETES, name every referenced variable
@@ -2129,9 +2165,6 @@ async fn execute_request(
         .await;
     Ok(InternalExecutionOutcome {
         result,
-        environment: variables,
-        cwd,
-        status: last_code,
     })
 }
 
@@ -2145,17 +2178,84 @@ struct SubstitutionOutput {
     operation_id: String,
 }
 
-/// Whether an EXPANDED word is an assignment prefix (`NAME=value`): non-empty
-/// name of alphanumerics/underscores not starting with a digit. Mirrors
-/// embedded's `is_assignment` exactly.
-fn is_assignment(value: &str) -> bool {
-    value.split_once('=').is_some_and(|(key, _)| {
-        !key.is_empty()
-            && key
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            && !key.starts_with(|ch: char| ch.is_ascii_digit())
-    })
+struct RuntimeSubstitution<'a> {
+    id: &'a str,
+    request: &'a ExecutionRequest,
+    services: &'a RuntimeServices,
+    events: &'a broadcast::Sender<RuntimeEvent>,
+    cancel_reason: &'a Arc<AtomicU8>,
+    evidence: &'a mut Vec<EvidenceEvent>,
+    budget: &'a ExecutionBudget,
+    operation: &'a OperationIdentity,
+    word_index: usize,
+    body_index: usize,
+    cwd: &'a Path,
+    logical_cwd: &'a Path,
+    exports: &'a BTreeSet<String>,
+    stderr: &'a mut Vec<u8>,
+    operation_ids: &'a mut Vec<String>,
+    stderr_operation_ids: &'a mut Vec<String>,
+    failure: Option<ExecutionOutcome>,
+}
+
+impl CommandSubstitution for RuntimeSubstitution<'_> {
+    fn substitute<'a>(
+        &'a mut self,
+        body: &'a str,
+        variables: &'a BTreeMap<String, String>,
+        status: i32,
+    ) -> futures_util::future::BoxFuture<'a, Result<SubstitutionResult, FlintError>> {
+        Box::pin(async move {
+            let body_index = self.body_index;
+            self.body_index += 1;
+            match run_command_substitution(
+                body,
+                self.id,
+                self.request,
+                self.services,
+                self.events,
+                self.cancel_reason,
+                self.evidence,
+                self.budget,
+                self.operation,
+                self.word_index,
+                body_index,
+                self.cwd,
+                self.logical_cwd,
+                variables,
+                status,
+                self.exports,
+            )
+            .await
+            {
+                Ok(output) => {
+                    self.operation_ids.push(output.operation_id.clone());
+                    if !output.stderr.is_empty() {
+                        self.stderr.extend(output.stderr);
+                        self.stderr_operation_ids.push(output.operation_id);
+                    }
+                    Ok(output.result)
+                }
+                Err(SubstitutionFailure::Execution {
+                    error,
+                    outcome,
+                    stderr,
+                }) => {
+                    self.failure = Some(outcome);
+                    self.stderr.extend(stderr);
+                    Err(error)
+                }
+                Err(SubstitutionFailure::Cancelled { stderr }) => {
+                    self.failure = Some(ExecutionOutcome::Cancelled);
+                    self.stderr.extend(stderr);
+                    Err(FlintError::new(
+                        ErrorCode::Cancelled,
+                        "command substitution cancelled",
+                    ))
+                }
+            }
+        })
+    }
 }
 
 /// Why a command substitution could not produce its output. The caller turns
@@ -2163,18 +2263,20 @@ fn is_assignment(value: &str) -> bool {
 /// for the equivalent failure — a denial inside a substitution denies the
 /// whole command, exactly as if it had been written flat.
 enum SubstitutionFailure {
-    Execution { error: FlintError, outcome: ExecutionOutcome, stderr: Vec<u8> },
-    Cancelled { stderr: Vec<u8> },
+    Execution {
+        error: FlintError,
+        outcome: ExecutionOutcome,
+        stderr: Vec<u8>,
+    },
+    Cancelled {
+        stderr: Vec<u8>,
+    },
 }
 
-/// Execute every `$(...)` in a raw word, left to right, and return the
-/// captured stdout of each body. Each body runs as a FULL nested execution —
-/// parsed, policy-gated, capability-resolved, evidenced — never as a shortcut
-/// around the broker. The command actually authorized is the command actually
-/// executed, for the substitution's contents too.
+/// A substituted body uses the ordinary runtime, sharing policy, evidence and budget.
 #[allow(clippy::too_many_arguments)]
-async fn run_command_substitutions(
-    raw: &str,
+async fn run_command_substitution(
+    body: &str,
     id: &str,
     request: &ExecutionRequest,
     services: &RuntimeServices,
@@ -2184,227 +2286,283 @@ async fn run_command_substitutions(
     budget: &ExecutionBudget,
     operation: &OperationIdentity,
     word_index: usize,
-    state: &mut NestedShellState,
-) -> Result<Vec<SubstitutionOutput>, SubstitutionFailure> {
-    let mut outputs = Vec::new();
-    for (body_index, body) in command_substitutions(raw)
-        .map_err(|error| SubstitutionFailure::Execution {
-            outcome: ExecutionOutcome::Failed,
-            error,
-            stderr: Vec::new(),
-        })?
-        .into_iter()
-        .enumerate()
-    {
-        // Nested output is CONSUMED semantically — spliced into command text
-        // and forwarded as stderr — never merely presented. Its retention
-        // therefore floors at the semantic observed limit, so a presentation
-        // cap can never silently truncate the command text a substitution
-        // produces. The semantic limit itself (combined_observed_bytes) and
-        // everything else inherit unchanged.
-        let semantic_retention =
-            usize::try_from(request.limits.combined_observed_bytes).unwrap_or(usize::MAX);
-        let mut nested_limits = request.limits.clone();
-        nested_limits.stdout_retained_bytes = nested_limits.stdout_retained_bytes.max(semantic_retention);
-        nested_limits.stderr_retained_bytes = nested_limits.stderr_retained_bytes.max(semantic_retention);
-        let nested_request = ExecutionRequest {
-            script: body,
-            cwd: state.cwd.clone(),
-            state_root: request.state_root.clone(),
-            environment: state.variables.clone(),
-            limits: nested_limits,
-            correlation: request.correlation.clone(),
-        };
-        // Relay the outer cancellation/timeout into the nested execution so a
-        // substitution can never outlive the command that contains it.
-        let (nested_cancel_tx, nested_cancel_rx) = oneshot::channel();
-        let relay_done = Arc::new(AtomicBool::new(false));
-        let relay = {
-            let done = relay_done.clone();
-            let reason = cancel_reason.clone();
-            tokio::spawn(async move {
-                loop {
-                    if done.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if reason.load(Ordering::Acquire) != 0 {
-                        let _ = nested_cancel_tx.send(());
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+    body_index: usize,
+    cwd: &Path,
+    logical_cwd: &Path,
+    variables: &BTreeMap<String, String>,
+    status: i32,
+    exports: &BTreeSet<String>,
+) -> Result<SubstitutionOutput, SubstitutionFailure> {
+    // Nested output is CONSUMED semantically — spliced into command text
+    // and forwarded as stderr — never merely presented. Its retention
+    // therefore floors at the semantic observed limit, so a presentation
+    // cap can never silently truncate the command text a substitution
+    // produces. The semantic limit itself (combined_observed_bytes) and
+    // everything else inherit unchanged.
+    let semantic_retention =
+        usize::try_from(request.limits.combined_observed_bytes).unwrap_or(usize::MAX);
+    let mut nested_limits = request.limits.clone();
+    nested_limits.stdout_retained_bytes =
+        nested_limits.stdout_retained_bytes.max(semantic_retention);
+    nested_limits.stderr_retained_bytes =
+        nested_limits.stderr_retained_bytes.max(semantic_retention);
+    let nested_request = ExecutionRequest {
+        script: body.to_owned(),
+        cwd: cwd.to_path_buf(),
+        state_root: request.state_root.clone(),
+        environment: variables.clone(),
+        limits: nested_limits,
+        correlation: request.correlation.clone(),
+    };
+    // Relay the outer cancellation/timeout into the nested execution so a
+    // substitution can never outlive the command that contains it.
+    let (nested_cancel_tx, nested_cancel_rx) = oneshot::channel();
+    let relay_done = Arc::new(AtomicBool::new(false));
+    let relay = {
+        let done = relay_done.clone();
+        let reason = cancel_reason.clone();
+        tokio::spawn(async move {
+            loop {
+                if done.load(Ordering::Acquire) {
+                    return;
                 }
+                if reason.load(Ordering::Acquire) != 0 {
+                    let _ = nested_cancel_tx.send(());
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    // Nested runs keep the outer execution id and reuse the outer
+    // services; their public event stream is discarded because the
+    // substitution's stdout is captured, not streamed.
+    // Boxed to break the recursion cycle: a substitution body can itself
+    // contain substitutions, so the future graph is genuinely recursive.
+    let nested_operation_prefix = format!(
+        "{}/substitution:{word_index}:body:{body_index}",
+        operation.id
+    );
+    let nested = Box::pin(execute_request(
+        nested_request,
+        id.to_string(),
+        services.clone(),
+        nested_cancel_rx,
+        cancel_reason.clone(),
+        broadcast::channel(64).0,
+        budget,
+        nested_operation_prefix.clone(),
+        Some(nested_operation_prefix.clone()),
+        false,
+        status,
+        Some(exports.clone()),
+        Some(logical_cwd.to_path_buf()),
+    ))
+    .await;
+    relay_done.store(true, Ordering::Release);
+    relay.abort();
+    let outcome = nested.map_err(|error| SubstitutionFailure::Execution {
+        outcome: ExecutionOutcome::Failed,
+        error,
+        stderr: Vec::new(),
+    })?;
+    // Nested evidence joins the outer result in assignment order: every
+    // sequence was already assigned globally at record time, so the merge
+    // is a plain append — no post-hoc renumbering anywhere.
+    evidence.extend(outcome.result.evidence);
+    match outcome.result.outcome {
+        // A nonzero inner status does NOT fail the outer command — bash
+        // splices the captured output and carries on.
+        ExecutionOutcome::Completed | ExecutionOutcome::Failed
+            if outcome.result.outcome == ExecutionOutcome::Completed
+                || outcome
+                    .result
+                    .runtime_error
+                    .as_ref()
+                    .is_some_and(is_required_parameter_error) =>
+        {
+            let status = if outcome.result.outcome == ExecutionOutcome::Completed {
+                outcome.result.shell_exit_code.unwrap_or(0)
+            } else {
+                1
+            };
+            let substitution_identity =
+                OperationIdentity::new(nested_operation_prefix.clone(), Some(operation.id.clone()));
+            record_evidence(
+                services,
+                events,
+                evidence,
+                budget,
+                &substitution_identity,
+                EvidenceEvent {
+                    execution_id: id.to_string(),
+                    sequence: 0,
+                    kind: "substitution_completed".into(),
+                    fields: BTreeMap::from([
+                        ("shellExitCode".into(), serde_json::json!(status)),
+                        ("cleanupComplete".into(), serde_json::Value::Bool(true)),
+                        (
+                            "stdout".into(),
+                            serde_json::to_value(&outcome.result.stdout).unwrap_or_default(),
+                        ),
+                        (
+                            "stderr".into(),
+                            serde_json::to_value(&outcome.result.stderr).unwrap_or_default(),
+                        ),
+                    ]),
+                },
+            )
+            .await
+            .map_err(|error| SubstitutionFailure::Execution {
+                outcome: ExecutionOutcome::Failed,
+                error,
+                stderr: outcome.result.stderr.retained.clone(),
+            })?;
+            Ok(SubstitutionOutput {
+                result: SubstitutionResult {
+                    stdout: String::from_utf8_lossy(&outcome.result.stdout.retained).into_owned(),
+                    status,
+                },
+                stderr: outcome.result.stderr.retained,
+                operation_id: nested_operation_prefix,
             })
-        };
-        // Nested runs keep the outer execution id and reuse the outer
-        // services; their public event stream is discarded because the
-        // substitution's stdout is captured, not streamed.
-        // Boxed to break the recursion cycle: a substitution body can itself
-        // contain substitutions, so the future graph is genuinely recursive.
-        let nested_operation_prefix = format!(
-            "{}/substitution:{word_index}:body:{body_index}",
-            operation.id
-        );
-        let nested = Box::pin(execute_request(
-            nested_request,
-            id.to_string(),
-            services.clone(),
-            nested_cancel_rx,
-            cancel_reason.clone(),
-            broadcast::channel(64).0,
-            budget,
-            nested_operation_prefix.clone(),
-            Some(nested_operation_prefix.clone()),
-            false,
-            state.status,
-        ))
-        .await;
-        relay_done.store(true, Ordering::Release);
-        relay.abort();
-        let outcome = nested.map_err(|error| SubstitutionFailure::Execution {
-            outcome: ExecutionOutcome::Failed,
-            error,
-            stderr: Vec::new(),
-        })?;
-        // Nested evidence joins the outer result in assignment order: every
-        // sequence was already assigned globally at record time, so the merge
-        // is a plain append — no post-hoc renumbering anywhere.
-        evidence.extend(outcome.result.evidence);
-        match outcome.result.outcome {
-            // A nonzero inner status does NOT fail the outer command — bash
-            // splices the captured output and carries on.
-            ExecutionOutcome::Completed => {
-                let status = outcome.result.shell_exit_code.unwrap_or(0);
-                state.variables = outcome.environment;
-                state.cwd = outcome.cwd;
-                state.status = outcome.status;
-                let substitution_identity = OperationIdentity::new(
-                    nested_operation_prefix.clone(),
-                    Some(operation.id.clone()),
-                );
-                record_evidence(
-                    services,
-                    events,
-                    evidence,
-                    budget,
-                    &substitution_identity,
-                    EvidenceEvent {
-                        execution_id: id.to_string(),
-                        sequence: 0,
-                        kind: "substitution_completed".into(),
-                        fields: BTreeMap::from([
-                            ("shellExitCode".into(), serde_json::json!(status)),
-                            ("cleanupComplete".into(), serde_json::Value::Bool(true)),
-                            ("stdout".into(), serde_json::to_value(&outcome.result.stdout).unwrap_or_default()),
-                            ("stderr".into(), serde_json::to_value(&outcome.result.stderr).unwrap_or_default()),
-                        ]),
-                    },
+        }
+        ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut => {
+            let partial_stderr = outcome.result.stderr.retained.clone();
+            let error = outcome.result.runtime_error.clone().unwrap_or_else(|| {
+                FlintError::new(ErrorCode::Cancelled, "nested execution cancelled")
+            });
+            let terminal =
+                OperationIdentity::new(nested_operation_prefix, Some(operation.id.clone()));
+            record_evidence(
+                services,
+                events,
+                evidence,
+                budget,
+                &terminal,
+                EvidenceEvent {
+                    execution_id: id.to_string(),
+                    sequence: 0,
+                    kind: "execution_cancelled".into(),
+                    fields: BTreeMap::from([
+                        (
+                            "errorCode".into(),
+                            serde_json::to_value(&error.code).unwrap_or_default(),
+                        ),
+                        ("cleanupComplete".into(), serde_json::Value::Bool(true)),
+                        (
+                            "stdout".into(),
+                            serde_json::to_value(&outcome.result.stdout).unwrap_or_default(),
+                        ),
+                        (
+                            "stderr".into(),
+                            serde_json::to_value(&outcome.result.stderr).unwrap_or_default(),
+                        ),
+                    ]),
+                },
+            )
+            .await
+            .map_err(|error| SubstitutionFailure::Execution {
+                outcome: ExecutionOutcome::Failed,
+                error,
+                stderr: partial_stderr.clone(),
+            })?;
+            Err(SubstitutionFailure::Cancelled {
+                stderr: partial_stderr,
+            })
+        }
+        res_outcome => {
+            let partial_stderr = outcome.result.stderr.retained.clone();
+            let error = outcome.result.runtime_error.clone().unwrap_or_else(|| {
+                FlintError::new(
+                    ErrorCode::InternalError,
+                    "nested command substitution failed",
                 )
-                .await
-                .map_err(|error| SubstitutionFailure::Execution {
-                    outcome: ExecutionOutcome::Failed,
-                    error,
-                    stderr: outcome.result.stderr.retained.clone(),
-                })?;
-                outputs.push(SubstitutionOutput {
-                    result: SubstitutionResult {
-                        stdout: String::from_utf8_lossy(&outcome.result.stdout.retained).into_owned(),
-                        status,
-                    },
-                    stderr: outcome.result.stderr.retained,
-                    operation_id: nested_operation_prefix,
-                });
-            }
-            ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut => {
-                let mut partial_stderr: Vec<u8> = outputs
-                    .iter()
-                    .flat_map(|output| output.stderr.iter().copied())
-                    .collect();
-                partial_stderr.extend_from_slice(&outcome.result.stderr.retained);
-                let error = outcome.result.runtime_error.clone().unwrap_or_else(|| {
-                    FlintError::new(ErrorCode::Cancelled, "nested execution cancelled")
-                });
-                let terminal = OperationIdentity::new(
-                    nested_operation_prefix,
-                    Some(operation.id.clone()),
-                );
-                record_evidence(
-                    services,
-                    events,
-                    evidence,
-                    budget,
-                    &terminal,
-                    EvidenceEvent {
-                        execution_id: id.to_string(),
-                        sequence: 0,
-                        kind: "execution_cancelled".into(),
-                        fields: BTreeMap::from([
-                            ("errorCode".into(), serde_json::to_value(&error.code).unwrap_or_default()),
-                            ("cleanupComplete".into(), serde_json::Value::Bool(true)),
-                            ("stdout".into(), serde_json::to_value(&outcome.result.stdout).unwrap_or_default()),
-                            ("stderr".into(), serde_json::to_value(&outcome.result.stderr).unwrap_or_default()),
-                        ]),
-                    },
-                )
-                .await
-                .map_err(|error| SubstitutionFailure::Execution {
-                    outcome: ExecutionOutcome::Failed,
-                    error,
-                    stderr: partial_stderr.clone(),
-                })?;
-                return Err(SubstitutionFailure::Cancelled {
-                    stderr: partial_stderr,
-                });
-            }
-            res_outcome => {
-                let mut partial_stderr: Vec<u8> = outputs
-                    .iter()
-                    .flat_map(|output| output.stderr.iter().copied())
-                    .collect();
-                partial_stderr.extend_from_slice(&outcome.result.stderr.retained);
-                let error = outcome.result.runtime_error.clone().unwrap_or_else(|| {
-                        FlintError::new(
-                            ErrorCode::InternalError,
-                            "nested command substitution failed",
-                        )
-                    });
-                let terminal = OperationIdentity::new(
-                    nested_operation_prefix,
-                    Some(operation.id.clone()),
-                );
-                record_evidence(
-                    services,
-                    events,
-                    evidence,
-                    budget,
-                    &terminal,
-                    EvidenceEvent {
-                        execution_id: id.to_string(),
-                        sequence: 0,
-                        kind: "execution_failed".into(),
-                        fields: BTreeMap::from([
-                            ("outcome".into(), serde_json::to_value(&res_outcome).unwrap_or_default()),
-                            ("errorCode".into(), serde_json::to_value(&error.code).unwrap_or_default()),
-                            ("cleanupComplete".into(), serde_json::Value::Bool(true)),
-                            ("stdout".into(), serde_json::to_value(&outcome.result.stdout).unwrap_or_default()),
-                            ("stderr".into(), serde_json::to_value(&outcome.result.stderr).unwrap_or_default()),
-                        ]),
-                    },
-                )
-                .await
-                .map_err(|error| SubstitutionFailure::Execution {
-                    outcome: ExecutionOutcome::Failed,
-                    error,
-                    stderr: partial_stderr.clone(),
-                })?;
-                return Err(SubstitutionFailure::Execution {
-                    error,
-                    outcome: res_outcome,
-                    stderr: partial_stderr,
-                });
-            }
+            });
+            let terminal =
+                OperationIdentity::new(nested_operation_prefix, Some(operation.id.clone()));
+            record_evidence(
+                services,
+                events,
+                evidence,
+                budget,
+                &terminal,
+                EvidenceEvent {
+                    execution_id: id.to_string(),
+                    sequence: 0,
+                    kind: "execution_failed".into(),
+                    fields: BTreeMap::from([
+                        (
+                            "outcome".into(),
+                            serde_json::to_value(&res_outcome).unwrap_or_default(),
+                        ),
+                        (
+                            "errorCode".into(),
+                            serde_json::to_value(&error.code).unwrap_or_default(),
+                        ),
+                        ("cleanupComplete".into(), serde_json::Value::Bool(true)),
+                        (
+                            "stdout".into(),
+                            serde_json::to_value(&outcome.result.stdout).unwrap_or_default(),
+                        ),
+                        (
+                            "stderr".into(),
+                            serde_json::to_value(&outcome.result.stderr).unwrap_or_default(),
+                        ),
+                    ]),
+                },
+            )
+            .await
+            .map_err(|error| SubstitutionFailure::Execution {
+                outcome: ExecutionOutcome::Failed,
+                error,
+                stderr: partial_stderr.clone(),
+            })?;
+            Err(SubstitutionFailure::Execution {
+                error,
+                outcome: res_outcome,
+                stderr: partial_stderr,
+            })
         }
     }
-    Ok(outputs)
+}
+
+fn is_required_parameter_error(error: &FlintError) -> bool {
+    error.code == ErrorCode::InvalidExpansion
+        && error.construct.as_deref() == Some("required_parameter")
+}
+
+fn required_parameter_result(
+    id: String,
+    error: FlintError,
+    limits: &ExecutionLimits,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    evidence: Vec<EvidenceEvent>,
+    budget: &ExecutionBudget,
+) -> ExecutionResult {
+    let observed = (stdout.len() as u64).saturating_add(stderr.len() as u64);
+    let total = budget
+        .observed_bytes
+        .fetch_add(observed, Ordering::Relaxed)
+        .saturating_add(observed);
+    let error = if total > limits.combined_observed_bytes {
+        FlintError::new(
+            ErrorCode::OutputLimitExceeded,
+            "combined output limit exceeded",
+        )
+    } else {
+        error
+    };
+    failed_result_with_output_evidence(
+        id,
+        ExecutionOutcome::Failed,
+        error.cleanup(true),
+        limits,
+        stdout,
+        stderr,
+        evidence,
+    )
 }
 
 fn failed_result(
@@ -2416,7 +2574,7 @@ fn failed_result(
     ExecutionResult {
         execution_id: id,
         outcome,
-        shell_exit_code: None,
+        shell_exit_code: error.shell_exit_code,
         stdout: OutputDescriptor::from_bytes(&[], limits.stdout_retained_bytes),
         stderr: OutputDescriptor::from_bytes(&[], limits.stderr_retained_bytes),
         evidence: Vec::new(),
@@ -3336,6 +3494,232 @@ async fn authorize_descendant_read(
     Ok(())
 }
 
+async fn compare_directories(
+    plan: &crate::builtins::DiffPlan,
+    cwd: &Path,
+    filesystem: &crate::filesystem::FileSystem,
+    input: &[u8],
+    context: ChildContext<'_>,
+) -> Result<Option<BuiltinOutput>, ChildRefusal> {
+    let [left, right] = plan.operands.as_slice() else {
+        return Ok(None);
+    };
+    let ChildContext {
+        id,
+        request,
+        services,
+        events,
+        evidence,
+        budget,
+        operation,
+    } = context;
+    let classify = |error: FlintError| ChildRefusal {
+        outcome: if matches!(error.code, ErrorCode::IoDenied | ErrorCode::PolicyDenied) {
+            ExecutionOutcome::Denied
+        } else {
+            ExecutionOutcome::Failed
+        },
+        error,
+    };
+    let inspect = |operand: &str, tree_entry: bool| -> Result<Option<bool>, ChildRefusal> {
+        if matches!(operand, "-" | "/dev/stdin" | "/dev/null") {
+            return Ok(Some(false));
+        }
+        match filesystem.entry_metadata(cwd, Path::new(operand)) {
+            Ok(metadata)
+                if (tree_entry || metadata.is_dir())
+                    && crate::filesystem::is_reparse_point(&metadata) =>
+            {
+                Err(classify(FlintError::new(
+                    ErrorCode::IoDenied,
+                    "diff refuses reparse entries",
+                )))
+            }
+            Ok(metadata) => Ok(Some(metadata.is_dir())),
+            // The single-file comparison already renders ordinary operand errors.
+            Err(error) if error.io_failure.is_some() => Ok(None),
+            Err(error) => Err(classify(error)),
+        }
+    };
+    let [Some(left_dir), Some(right_dir)] = [inspect(left, false)?, inspect(right, false)?] else {
+        return Ok(None);
+    };
+    if !left_dir && !right_dir {
+        return Ok(None);
+    }
+    let child_name =
+        |parent: &str, leaf: &str| format!("{}/{leaf}", parent.trim_end_matches(['/', '\\']));
+    if left_dir != right_dir {
+        let (directory, file) = if left_dir {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let Some(basename) = Path::new(file)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|_| !matches!(file.as_str(), "-" | "/dev/stdin" | "/dev/null"))
+        else {
+            let mut result = wrapper_output(2, cwd);
+            result.stderr = b"diff: cannot compare standard input to a directory\n".to_vec();
+            return Ok(Some(result));
+        };
+        let peer = child_name(directory, basename);
+        authorize_descendant_read(
+            id,
+            "diff",
+            Path::new(&peer),
+            cwd,
+            filesystem,
+            services,
+            events,
+            evidence,
+            budget,
+            operation,
+        )
+        .await
+        .map_err(classify)?;
+        inspect(&peer, true)?;
+        let mut files = plan.clone();
+        files.operands[usize::from(!left_dir)] = peer;
+        return crate::builtins::diff_files(&files, filesystem, cwd, input)
+            .map(Some)
+            .map_err(classify);
+    }
+
+    enum Item {
+        Compare(String, String, bool),
+        OnlyIn(String, String),
+    }
+    let read_names = |directory: &str| -> Result<Vec<String>, ChildRefusal> {
+        filesystem
+            .read_dir(cwd, Path::new(directory))
+            .map_err(classify)?
+            .into_iter()
+            .map(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        classify(FlintError::new(
+                            ErrorCode::InvalidPath,
+                            "diff entry name is not UTF-8",
+                        ))
+                    })
+            })
+            .collect()
+    };
+    let mut result = wrapper_output(0, cwd);
+    let mut pending = vec![Item::Compare(left.clone(), right.clone(), true)];
+    while let Some(item) = pending.pop() {
+        match item {
+            Item::OnlyIn(parent, name) => {
+                result.code = result.code.max(1);
+                result
+                    .stdout
+                    .extend_from_slice(format!("Only in {parent}: {name}\n").as_bytes());
+            }
+            Item::Compare(left, right, root) => {
+                let (ld, rd) = if root {
+                    (true, true)
+                } else {
+                    for path in [&left, &right] {
+                        authorize_descendant_read(
+                            id,
+                            "diff",
+                            Path::new(path),
+                            cwd,
+                            filesystem,
+                            services,
+                            events,
+                            evidence,
+                            budget,
+                            operation,
+                        )
+                        .await
+                        .map_err(classify)?;
+                    }
+                    match (inspect(&left, true)?, inspect(&right, true)?) {
+                        (Some(ld), Some(rd)) => (ld, rd),
+                        _ => {
+                            return Err(classify(FlintError::new(
+                                ErrorCode::ExecutionFailed,
+                                "diff directory contents changed during comparison",
+                            )))
+                        }
+                    }
+                };
+                if ld && rd && (root || plan.recursive) {
+                    let mut names = BTreeMap::new();
+                    for name in read_names(&left)? {
+                        names.insert(name, (true, false));
+                    }
+                    for name in read_names(&right)? {
+                        names.entry(name).or_insert((false, false)).1 = true;
+                    }
+                    for (name, sides) in names.into_iter().rev() {
+                        pending.push(match sides {
+                            (true, true) => Item::Compare(
+                                child_name(&left, &name),
+                                child_name(&right, &name),
+                                false,
+                            ),
+                            (true, false) => Item::OnlyIn(left.clone(), name),
+                            (false, true) => Item::OnlyIn(right.clone(), name),
+                            (false, false) => unreachable!("directory entry has a side"),
+                        });
+                    }
+                } else if ld && rd {
+                    result.stdout.extend_from_slice(
+                        format!("Common subdirectories: {left} and {right}\n").as_bytes(),
+                    );
+                } else if ld || rd {
+                    let kind = |dir| if dir { "a directory" } else { "a regular file" };
+                    result.code = result.code.max(1);
+                    result.stdout.extend_from_slice(
+                        format!(
+                            "File {left} is {} while file {right} is {}\n",
+                            kind(ld),
+                            kind(rd)
+                        )
+                        .as_bytes(),
+                    );
+                } else {
+                    let mut files = plan.clone();
+                    files.operands = vec![left.clone(), right.clone()];
+                    let pair = crate::builtins::diff_files(&files, filesystem, cwd, &[])
+                        .map_err(classify)?;
+                    if pair.code == 1
+                        && plan.mode != crate::builtins::DiffMode::Brief
+                        && !pair.stdout.starts_with(b"Binary files ")
+                    {
+                        let options = if plan.options.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{} ", plan.options.join(" "))
+                        };
+                        result.stdout.extend_from_slice(
+                            format!("diff {options}{left} {right}\n").as_bytes(),
+                        );
+                    }
+                    result.code = result.code.max(pair.code);
+                    result.stdout.extend(pair.stdout);
+                    result.stderr.extend(pair.stderr);
+                }
+            }
+        }
+        if result.stdout.len().saturating_add(result.stderr.len()) as u64
+            > request.limits.combined_observed_bytes
+        {
+            return Err(classify(FlintError::new(
+                ErrorCode::OutputLimitExceeded,
+                "combined output limit exceeded",
+            )));
+        }
+    }
+    Ok(Some(result))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "archive traversal spans policy, evidence, and filesystem state"
@@ -3642,6 +4026,11 @@ struct FetchPlan {
     head_only: bool,
     include_headers: bool,
     fail_on_http_error: bool,
+    dump_header: Option<String>,
+    write_out: Vec<WriteOutPart>,
+    silent: bool,
+    show_error: bool,
+    transfer: crate::fetch::TransferOptions,
 }
 
 impl Default for FetchPlan {
@@ -3657,6 +4046,11 @@ impl Default for FetchPlan {
             head_only: false,
             include_headers: false,
             fail_on_http_error: false,
+            dump_header: None,
+            write_out: Vec::new(),
+            silent: false,
+            show_error: false,
+            transfer: crate::fetch::TransferOptions::default(),
         }
     }
 }
@@ -3679,7 +4073,7 @@ fn unsupported_fetch_flag(name: &str, flag: &str) -> FlintError {
         return FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {flag}"));
     }
     let supported = if name == "curl" {
-        "-s -S -f -L -o <file> -O -H <header> -X <method> -d <data> -m <secs> -I -i"
+        "-s -S -f -L -o <file> -O -D <file|-> -H <header> -X <method> -d <data> -m <secs> -I -i -w <format>"
     } else {
         "-q -O <file> -H <header> -X <method> -d <data> -m <secs> -i -I -f -L"
     };
@@ -3688,77 +4082,344 @@ fn unsupported_fetch_flag(name: &str, flag: &str) -> FlintError {
         .with_steer(Steer::new("flag_subset").detail("use", format!("the supported {name} subset: {supported}")))
 }
 
+/// Expand curl short option clusters without interpreting option values
+/// as switches. The same plan is used by the executor's write preflight.
+fn curl_options(args: &[String]) -> Result<Vec<String>, FlintError> {
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if arg == "--" {
+            result.extend_from_slice(&args[i - 1..]);
+            break;
+        }
+        if arg.starts_with("--") {
+            result.push(arg.clone());
+            if matches!(
+                arg.as_str(),
+                "--request"
+                    | "--header"
+                    | "--data"
+                    | "--data-raw"
+                    | "--max-time"
+                    | "--timeout"
+                    | "--output"
+                    | "--user"
+                    | "--write-out"
+                    | "--dump-header"
+            ) {
+                if let Some(value) = args.get(i) {
+                    result.push(value.clone());
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            result.push(arg.clone());
+            continue;
+        }
+        let mut flags = arg[1..].char_indices().peekable();
+        while let Some((_, flag)) = flags.next() {
+            let single = format!("-{flag}");
+            if "sSfLIOi".contains(flag) {
+                result.push(single);
+            } else if "oHXdmuwD".contains(flag) {
+                result.push(single);
+                if let Some((offset, _)) = flags.peek() {
+                    result.push(arg[1 + *offset..].to_string());
+                } else if let Some(value) = args.get(i) {
+                    result.push(value.clone());
+                    i += 1;
+                }
+                break;
+            } else {
+                return Err(unsupported_fetch_flag("curl", &single));
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Debug, Clone)]
+enum WriteOutPart {
+    Literal(String),
+    Status,
+    SizeDownload,
+    ContentType,
+}
+
+/// Only bounded inline formats are supported. Never interpret a format as
+/// a path or a request to write a new file, execute a command, or disclose
+/// unmasked request metadata. Parse before any network or filesystem effect.
+fn parse_write_out(raw: &str) -> Result<Vec<WriteOutPart>, FlintError> {
+    let invalid = || {
+        unsupported_fetch_flag(
+            "curl",
+            "write-out format (inline http_code, response_code, size_download, content_type only)",
+        )
+    };
+    if raw.len() > 8192 || raw.starts_with('@') || raw.contains('\0') {
+        return Err(invalid());
+    }
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' if chars.peek() == Some(&'%') => {
+                chars.next();
+                literal.push('%');
+            }
+            '%' if chars.peek() == Some(&'{') => {
+                chars.next();
+                if !literal.is_empty() {
+                    parts.push(WriteOutPart::Literal(std::mem::take(&mut literal)));
+                }
+                let mut name = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(c) if name.len() < 64 => name.push(c),
+                        _ => return Err(invalid()),
+                    }
+                }
+                parts.push(match name.as_str() {
+                    "http_code" | "response_code" => WriteOutPart::Status,
+                    "size_download" => WriteOutPart::SizeDownload,
+                    "content_type" => WriteOutPart::ContentType,
+                    _ => return Err(invalid()),
+                });
+            }
+            // Reject curl output-routing extensions rather than treating
+            // their syntax as a harmless literal.
+            '%' if chars.peek() == Some(&'o') => return Err(invalid()),
+            '\\' => match chars.next() {
+                Some('n') => literal.push('\n'),
+                Some('r') => literal.push('\r'),
+                Some('t') => literal.push('\t'),
+                Some(c) => {
+                    literal.push('\\');
+                    literal.push(c);
+                }
+                None => literal.push('\\'),
+            },
+            c => literal.push(c),
+        }
+    }
+    if !literal.is_empty() {
+        parts.push(WriteOutPart::Literal(literal));
+    }
+    Ok(parts)
+}
+
+fn render_write_out(
+    parts: &[WriteOutPart],
+    status: u16,
+    size: usize,
+    content_type: &str,
+    text_mode: bool,
+) -> Vec<u8> {
+    let mut result = Vec::new();
+    for part in parts {
+        match part {
+            WriteOutPart::Literal(value) => result.extend_from_slice(value.as_bytes()),
+            WriteOutPart::Status => result.extend_from_slice(format!("{:03}", status).as_bytes()),
+            // This is the size of the bounded, sanitized response exposed
+            // by the broker, not an unbounded transfer or secret byte count.
+            WriteOutPart::SizeDownload => result.extend_from_slice(size.to_string().as_bytes()),
+            WriteOutPart::ContentType => {
+                result.extend_from_slice(content_type.as_bytes());
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if !text_mode {
+            return result;
+        }
+        let mut text_stream = Vec::with_capacity(result.len());
+        for byte in result {
+            if byte == b'\n' {
+                text_stream.push(b'\r');
+            }
+            text_stream.push(byte);
+        }
+        text_stream
+    }
+    #[cfg(not(windows))]
+    {
+        result
+    }
+}
+
 fn parse_fetch_args(name: &str, args: &[String]) -> Result<FetchPlan, FlintError> {
+    let normalized;
+    let args = if name == "curl" {
+        normalized = curl_options(args)?;
+        normalized.as_slice()
+    } else {
+        args
+    };
     let mut plan = FetchPlan::default();
+    plan.transfer.follow_redirects = name != "curl";
     let mut index = 0;
-    let mut explicit_method = false;
+    let mut options = true;
     while index < args.len() {
-        match args[index].as_str() {
-            "-o" | "--output" => plan.output_path = Some(fetch_value(args, &mut index, "-o", name)?),
+        let arg = &args[index];
+        if options && arg == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        let flag = if options { arg.as_str() } else { "" };
+        match flag {
+            "-o" | "--output" => {
+                plan.output_path = Some(fetch_value(args, &mut index, "-o", name)?)
+            }
             "-O" if name == "curl" => plan.remote_name_output = true,
-            "-O" if name == "wget" => plan.output_path = Some(fetch_value(args, &mut index, "-O", name)?),
-            "-s" | "-S" | "--silent" | "--show-error" if name == "curl" => {}
+            "-O" if name == "wget" => {
+                plan.output_path = Some(fetch_value(args, &mut index, "-O", name)?)
+            }
+            "-s" | "--silent" if name == "curl" => plan.silent = true,
+            "-S" | "--show-error" if name == "curl" => plan.show_error = true,
+            "-D" | "--dump-header" if name == "curl" => {
+                plan.dump_header = Some(fetch_value(args, &mut index, "-D", name)?);
+            }
+            "-w" | "--write-out" if name == "curl" => {
+                plan.write_out = parse_write_out(&fetch_value(args, &mut index, "-w", name)?)?;
+            }
             "-q" if name == "wget" => {}
-            "-L" | "--location" => {}
+            "-L" | "--location" => plan.transfer.follow_redirects = true,
             "-i" | "--include" => plan.include_headers = true,
-            "-I" | "--head" => { plan.head_only = true; plan.include_headers = true; }
+            "-I" | "--head" => {
+                plan.head_only = true;
+                plan.include_headers = true;
+            }
             "-f" | "--fail" => plan.fail_on_http_error = true,
             "-X" | "--request" => {
                 plan.method = fetch_value(args, &mut index, "-X", name)?.to_ascii_uppercase();
-                reqwest::Method::from_bytes(plan.method.as_bytes()).map_err(|error|
-                    FlintError::new(ErrorCode::ExecutionFailed, format!("invalid HTTP method: {error}"))
-                )?;
-                explicit_method = true;
+                reqwest::Method::from_bytes(plan.method.as_bytes()).map_err(|error| {
+                    FlintError::new(
+                        ErrorCode::ExecutionFailed,
+                        format!("invalid HTTP method: {error}"),
+                    )
+                })?;
+                plan.transfer.explicit_method = true;
             }
             "-H" | "--header" => {
                 let raw = fetch_value(args, &mut index, "-H", name)?;
-                let (header_name, value) = raw.split_once(':').ok_or_else(|| FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: -H requires Name: value")))?;
+                let (header_name, value) = raw.split_once(':').ok_or_else(|| {
+                    FlintError::new(
+                        ErrorCode::ExecutionFailed,
+                        format!("{name}: -H requires Name: value"),
+                    )
+                })?;
                 let header_name = header_name.trim();
                 let value = value.trim();
-                reqwest::header::HeaderName::from_bytes(header_name.as_bytes()).map_err(|error|
-                    FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: invalid header name: {error}"))
+                reqwest::header::HeaderName::from_bytes(header_name.as_bytes()).map_err(
+                    |error| {
+                        FlintError::new(
+                            ErrorCode::ExecutionFailed,
+                            format!("{name}: invalid header name: {error}"),
+                        )
+                    },
                 )?;
-                reqwest::header::HeaderValue::from_str(value).map_err(|error|
-                    FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: invalid header value: {error}"))
-                )?;
+                reqwest::header::HeaderValue::from_str(value).map_err(|error| {
+                    FlintError::new(
+                        ErrorCode::ExecutionFailed,
+                        format!("{name}: invalid header value: {error}"),
+                    )
+                })?;
                 reject_unspendable_fetch_handle(value)?;
-                if header_name.eq_ignore_ascii_case("authorization") || header_name.eq_ignore_ascii_case("proxy-authorization") {
-                    return Err(FlintError::new(ErrorCode::PolicyDenied, "standalone fetch cannot spend credential headers"));
+                if header_name.eq_ignore_ascii_case("authorization")
+                    || header_name.eq_ignore_ascii_case("proxy-authorization")
+                {
+                    return Err(FlintError::new(
+                        ErrorCode::PolicyDenied,
+                        "standalone fetch cannot spend credential headers",
+                    ));
                 }
-                plan.headers.push((header_name.to_string(), value.to_string()));
+                plan.headers
+                    .push((header_name.to_string(), value.to_string()));
             }
             "-d" | "--data" | "--data-raw" => {
                 let raw = fetch_value(args, &mut index, "-d", name)?;
                 reject_unspendable_fetch_handle(&raw)?;
-                plan.body = Some(raw.into_bytes());
-                if !explicit_method { plan.method = "POST".into(); }
+                if let Some(body) = plan.body.as_mut().filter(|_| name == "curl") {
+                    body.push(b'&');
+                    body.extend_from_slice(raw.as_bytes());
+                } else {
+                    plan.body = Some(raw.into_bytes());
+                }
+                if !plan.transfer.explicit_method {
+                    plan.method = "POST".into();
+                }
             }
             "-m" | "--max-time" | "--timeout" => {
                 let raw = fetch_value(args, &mut index, "-m", name)?;
-                let seconds: f64 = raw.parse().map_err(|_| FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: invalid timeout value: {raw}")))?;
-                if !seconds.is_finite() { return Err(FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: invalid timeout value: {raw}"))); }
+                let seconds: f64 = raw.parse().map_err(|_| {
+                    FlintError::new(
+                        ErrorCode::ExecutionFailed,
+                        format!("{name}: invalid timeout value: {raw}"),
+                    )
+                })?;
+                if !seconds.is_finite() {
+                    return Err(FlintError::new(
+                        ErrorCode::ExecutionFailed,
+                        format!("{name}: invalid timeout value: {raw}"),
+                    ));
+                }
                 plan.timeout = Duration::from_secs_f64(seconds.clamp(0.05, 300.0));
             }
             "-u" | "--user" if name == "curl" => {
                 let _ = fetch_value(args, &mut index, "-u", name)?;
-                return Err(FlintError::new(ErrorCode::PolicyDenied, "standalone curl cannot spend vaulted or plaintext credentials"));
+                return Err(FlintError::new(
+                    ErrorCode::PolicyDenied,
+                    "standalone curl cannot spend vaulted or plaintext credentials",
+                ));
             }
             "-u" | "--user" if name == "wget" => {
-                return Err(FlintError::new(ErrorCode::PolicyDenied, "wget does not accept -u; use a governed request header"));
+                return Err(FlintError::new(
+                    ErrorCode::PolicyDenied,
+                    "wget does not accept -u; use a governed request header",
+                ));
             }
             value if value.starts_with('-') => {
                 return Err(unsupported_fetch_flag(name, value));
             }
-            value if plan.url.is_none() => {
-                reject_unspendable_fetch_handle(value)?;
-                plan.url = Some(value.to_string());
+            _ if plan.url.is_none() => {
+                reject_unspendable_fetch_handle(arg)?;
+                plan.url = Some(arg.to_owned());
             }
-            _ => return Err(FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: only one URL per invocation is supported"))),
+            _ => {
+                return Err(FlintError::new(
+                    ErrorCode::ExecutionFailed,
+                    format!("{name}: only one URL per invocation is supported"),
+                ))
+            }
         }
         index += 1;
     }
-    if plan.body.is_some() && !plan.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
-        plan.headers.push(("Content-Type".into(), "application/x-www-form-urlencoded".into()));
+    if plan.body.is_some()
+        && !plan
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        plan.headers.push((
+            "Content-Type".into(),
+            "application/x-www-form-urlencoded".into(),
+        ));
+        plan.transfer.implicit_content_type = name == "curl";
+    }
+    plan.transfer.explicit_method &= name == "curl";
+    plan.transfer.collect_heads =
+        name == "curl" && (plan.include_headers || plan.dump_header.is_some());
+    if name == "curl" && plan.output_path.as_deref() == Some("-") {
+        plan.output_path = None;
+        plan.remote_name_output = false;
     }
     if plan.remote_name_output && plan.output_path.is_none() {
         if let Some(url) = &plan.url {
@@ -3776,44 +4437,169 @@ async fn run_fetch_builtin(
     limits: &ExecutionLimits,
     services: &RuntimeServices,
     filesystem: &crate::filesystem::FileSystem,
-) -> Result<(BuiltinOutput, crate::fetch::FetchResponse), FlintError> {
+) -> Result<(BuiltinOutput, Option<crate::fetch::FetchResponse>), FlintError> {
     let request = crate::fetch::FetchRequest {
-        url: plan.url.clone().ok_or_else(|| FlintError::new(ErrorCode::ParseError, "fetch requires a URL"))?,
+        url: plan
+            .url
+            .clone()
+            .ok_or_else(|| FlintError::new(ErrorCode::ParseError, "fetch requires a URL"))?,
         method: plan.method.clone(),
         headers: plan.headers.clone(),
         body: plan.body.clone(),
         timeout: plan.timeout,
         head_only: plan.head_only,
     };
-    let response = crate::fetch::send(
-        execution_id, &request,
-        limits.network_response_bytes.min(crate::fetch::RESPONSE_LIMIT_BYTES),
+    let mut report = crate::fetch::TransferReport::default();
+    let transfer = crate::fetch::send_with_options(
+        execution_id,
+        &request,
+        limits
+            .network_response_bytes
+            .min(crate::fetch::RESPONSE_LIMIT_BYTES),
         services.policy.as_ref(),
-    ).await?;
+        plan.transfer,
+        &mut report,
+    )
+    .await;
+    let report_transfer_errors = command != "curl" || !plan.silent || plan.show_error;
+    let text_mode = plan.output_path.is_some();
+    let (response, heads) = match transfer {
+        Ok(response) => response,
+        Err(error)
+            if command == "curl"
+                && error.code == ErrorCode::ExecutionFailed
+                && error.construct.as_deref() == Some("fetch") =>
+        {
+            let code = error.shell_exit_code.unwrap_or(7);
+            let stderr = if report_transfer_errors {
+                let detail = if code == 18 {
+                    if let Some(length) = report.content_length {
+                        format!("end of response with {} bytes missing",
+                            length.saturating_sub(report.size as u64))
+                    } else {
+                        error.message
+                    }
+                } else {
+                    error.message
+                };
+                curl_diagnostic(code, &detail)
+            } else {
+                Vec::new()
+            };
+            return Ok((
+                BuiltinOutput {
+                    stdout: render_write_out(
+                        &plan.write_out, report.status, report.size, &report.content_type, text_mode,
+                    ),
+                    stderr,
+                    code,
+                    cwd: cwd.to_path_buf(),
+                    mutations: Vec::new(),
+                },
+                None,
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     let failed_http = plan.fail_on_http_error && response.status >= 400;
     let mut result = BuiltinOutput {
-        stdout: Vec::new(), stderr: Vec::new(), code: if failed_http { 22 } else { 0 },
-        cwd: cwd.to_path_buf(), mutations: Vec::new(),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        code: if failed_http { 22 } else { 0 },
+        cwd: cwd.to_path_buf(),
+        mutations: Vec::new(),
     };
-    if plan.include_headers {
-        result.stderr.extend_from_slice(format!("HTTP/1.1 {}\r\n", response.status).as_bytes());
+    if let Some(path) = &plan.dump_header {
+        if path == "-" {
+            result.stdout.extend_from_slice(&heads);
+        } else {
+            result
+                .mutations
+                .push(filesystem.write(cwd, Path::new(path), &heads, false)?);
+        }
+    }
+    if command != "curl" && plan.include_headers {
+        result
+            .stderr
+            .extend_from_slice(format!("HTTP/1.1 {}\r\n", response.status).as_bytes());
         for (name, value) in &response.headers {
-            result.stderr.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+            result
+                .stderr
+                .extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
         }
         result.stderr.extend_from_slice(b"\r\n");
     }
     if failed_http {
-        result.stderr.extend_from_slice(format!("{command}: the requested URL returned error: {}\n", response.status).as_bytes());
+        if report_transfer_errors {
+            if command == "curl" {
+                result.stderr.extend(curl_diagnostic(
+                    22, &format!("The requested URL returned error: {}", response.status),
+                ));
+            } else {
+                result.stderr.extend_from_slice(
+                    format!("{command}: the requested URL returned error: {}\n", response.status).as_bytes()
+                );
+            }
+        }
     } else {
-        let mut bytes = response.bytes.clone();
-        if response.truncated { bytes.extend_from_slice(crate::fetch::TRUNCATION_MARKER.as_bytes()); }
-        if let Some(path) = &plan.output_path {
-            result.mutations.push(filesystem.write(cwd, std::path::Path::new(path), &bytes, false)?);
+        let mut body = if command == "curl" && plan.include_headers {
+            heads
         } else {
-            result.stdout = bytes;
+            Vec::new()
+        };
+        body.extend_from_slice(&response.bytes);
+        if response.truncated {
+            body.extend_from_slice(crate::fetch::TRUNCATION_MARKER.as_bytes());
+        }
+        if let Some(path) = &plan.output_path {
+            let written = filesystem.write(cwd, Path::new(path), &body, false);
+            match written {
+                Ok(path) => result.mutations.push(path),
+                Err(error) if command == "curl"
+                    && plan.dump_header.is_none()
+                    && error.code == ErrorCode::ExecutionFailed
+                    && error.partial_mutations.is_empty()
+                    && matches!(error.io_failure, Some(
+                        flint_core::IoFailure::NotFound
+                        | flint_core::IoFailure::NotADirectory
+                        | flint_core::IoFailure::IsDirectory
+                    )) =>
+                {
+                    result.code = 23;
+                    if report_transfer_errors {
+                        result.stderr.extend(curl_diagnostic(
+                            23, &format!("client returned ERROR on write of {} bytes", body.len()),
+                        ));
+                    }
+                }
+                Err(mut error) => {
+                    error.partial_mutations.extend(result.mutations);
+                    return Err(error);
+                }
+            }
+        } else {
+            result.stdout.extend(body);
         }
     }
-    Ok((result, response))
+
+    let content_type = response
+        .headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("content-type"))
+        .map_or("", |(_, value)| value.as_str());
+    result.stdout.extend(render_write_out(
+        &plan.write_out,
+        response.status,
+        if result.code != 0 { 0 } else { response.bytes.len() },
+        content_type,
+        text_mode,
+    ));
+    Ok((result, Some(response)))
+}
+
+fn curl_diagnostic(code: i32, detail: &str) -> Vec<u8> {
+    let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+    format!("curl: ({code}) {detail}{newline}").into_bytes()
 }
 
 fn parse_unzip_args(args: &[String]) -> Result<(&str, &str, bool), FlintError> {
@@ -3949,6 +4735,95 @@ struct ChildContext<'a> {
     operation: &'a OperationIdentity,
 }
 
+async fn prepare_transfer_paths(
+    command: &str,
+    effects: &mut BuiltinEffects,
+    cwd: &Path,
+    filesystem: &crate::filesystem::FileSystem,
+    context: ChildContext<'_>,
+) -> Result<(), ChildRefusal> {
+    let Some(plan) = &mut effects.transfer_plan else {
+        return Ok(());
+    };
+    let ChildContext {
+        id,
+        services,
+        events,
+        evidence,
+        budget,
+        operation,
+        ..
+    } = context;
+    let failed = |error| ChildRefusal {
+        error,
+        outcome: ExecutionOutcome::Failed,
+    };
+    let (directory, targets) = plan.resolve_targets(cwd, filesystem).map_err(failed)?;
+    if directory {
+        // A directory operand and its destination entries are separate effects.
+        for path in &targets {
+            if effects
+                .writes
+                .iter()
+                .any(|root| filesystem.lexical(cwd, Path::new(root)) == *path)
+            {
+                continue;
+            }
+            let decision = services
+                .policy
+                .evaluate(AuthorizationRequest::FileWrite {
+                    execution_id: id.to_owned(),
+                    path: path.clone(),
+                })
+                .await
+                .map_err(host_error)
+                .map_err(failed)?;
+            record_evidence(
+                services,
+                events,
+                evidence,
+                budget,
+                operation,
+                EvidenceEvent {
+                    execution_id: id.to_owned(),
+                    sequence: 0,
+                    kind: "authorization_decision".into(),
+                    fields: BTreeMap::from([
+                        ("command".into(), serde_json::Value::String(command.into())),
+                        (
+                            "decision".into(),
+                            serde_json::Value::String(policy_decision_name(&decision).into()),
+                        ),
+                    ]),
+                },
+            )
+            .await
+            .map_err(failed)?;
+            if let PolicyDecision::Deny {
+                code,
+                reason,
+                steer,
+            } = decision
+            {
+                let mut error = FlintError::new(code, reason).construct("builtin");
+                if let Some(steer) = steer {
+                    error = error.with_steer(steer);
+                }
+                return Err(ChildRefusal {
+                    error,
+                    outcome: ExecutionOutcome::Denied,
+                });
+            }
+            filesystem.permit_effect(crate::filesystem::EffectKind::Write, path);
+            filesystem
+                .check_transfer_target(cwd, path)
+                .map_err(failed)?;
+        }
+    }
+    plan.targets = Some((directory, targets));
+    Ok(())
+}
+
 async fn run_builtin_child(
     command: &str,
     invocation: &[String],
@@ -3956,9 +4831,11 @@ async fn run_builtin_child(
     home: Option<&str>,
     filesystem: &crate::filesystem::FileSystem,
     input: &[u8],
+    deadline: Option<std::time::Instant>,
     context: ChildContext<'_>,
 ) -> Result<BuiltinOutput, ChildRefusal> {
-    let ChildContext { id, services, events, evidence, budget, operation, .. } = context;
+    let ChildContext { id, request, services, events, evidence, budget, operation } = context;
+    let timed_out = || deadline.is_some_and(|instant| std::time::Instant::now() >= instant);
     let failed = |error: FlintError| ChildRefusal { error, outcome: ExecutionOutcome::Failed };
     let mut child_effects = match interpret_builtin_effects_with_home(command, invocation, home) {
         Ok(effects) => effects,
@@ -4006,6 +4883,10 @@ async fn run_builtin_child(
             filesystem.permit_effect(kind, &path);
         }
     }
+    prepare_transfer_paths(
+        command, &mut child_effects, pipeline_cwd, filesystem,
+        ChildContext { id, request, services, events, evidence, budget, operation },
+    ).await?;
     if let Some(du_plan) = &child_effects.du_plan {
         match collect_authorized_du_traversal(
             id,
@@ -4032,8 +4913,71 @@ async fn run_builtin_child(
             }
         }
     }
+    if timed_out() {
+        return Ok(wrapper_output(124, pipeline_cwd));
+    }
+    if matches!(command, "export" | "unset") {
+        // A dispatched child owns a temporary environment. Its assignments
+        // and removals have no observable effect after the child returns.
+        return Ok(wrapper_output(0, pipeline_cwd));
+    }
+    if let Some(plan) = &child_effects.diff_plan {
+        if let Some(result) = compare_directories(
+            plan, pipeline_cwd, filesystem, input,
+            ChildContext { id, request, services, events, evidence, budget, operation },
+        ).await? {
+            return Ok(result);
+        }
+    }
+    if command == "sleep" {
+        return run_sleep(invocation, deadline, pipeline_cwd).map_err(failed);
+    }
+    if command == "xargs" {
+        let plan = plan_xargs(invocation, input).map_err(failed)?;
+        let mut combined = wrapper_output(0, pipeline_cwd);
+        let mut child_failed = false;
+        for (index, args) in plan.invocations.into_iter().enumerate() {
+            let child_operation = operation.child(format!("xargs:{index}"));
+            let child_name = plan.command.to_ascii_lowercase();
+            let result = Box::pin(run_builtin_child(
+                &child_name, &args, pipeline_cwd, home, filesystem, &[], deadline,
+                ChildContext { id, request, services, events, evidence, budget, operation: &child_operation },
+            )).await?;
+            combined.stdout.extend(result.stdout);
+            combined.stderr.extend(result.stderr);
+            combined.mutations.extend(result.mutations);
+            if timed_out() {
+                combined.code = 124;
+                return Ok(combined);
+            }
+            child_failed |= result.code != 0;
+        }
+        if let Some(error) = plan.parse_error {
+            combined.code = 1;
+            combined.stderr.extend_from_slice(error.as_bytes());
+        } else if child_failed {
+            combined.code = XARGS_CHILD_FAILURE_STATUS;
+        }
+        return Ok(combined);
+    }
+    if matches!(command, "which" | "type") {
+        return Ok(crate::builtins::lookup_command(command, invocation, pipeline_cwd, |name| {
+            services.capabilities.approved_executable_path(name)
+        }));
+    }
     run_builtin_with_effects(command, invocation, input, pipeline_cwd, filesystem, &child_effects)
         .map_err(failed)
+}
+
+fn wrapper_output(code: i32, cwd: &Path) -> BuiltinOutput {
+    BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code, cwd: cwd.to_path_buf(), mutations: Vec::new() }
+}
+
+fn timeout_deadline(raw: &str, started: std::time::Instant) -> Result<Option<std::time::Instant>, FlintError> {
+    let seconds = crate::builtins::duration_seconds(raw).ok_or_else(|| {
+        FlintError::new(ErrorCode::ExecutionFailed, format!("timeout: invalid duration: {raw}"))
+    })?;
+    Ok((seconds > 0.0).then(|| started + Duration::from_secs_f64(seconds.min(600.0))))
 }
 
 async fn run_xargs_capability(
@@ -4044,6 +4988,7 @@ async fn run_xargs_capability(
     cancel: &mut oneshot::Receiver<()>,
     cancel_reason: &AtomicU8,
     context: ChildContext<'_>,
+    redirections: (&crate::filesystem::FileSystem, &mut OutputRoutes),
 ) -> Result<BuiltinOutput, FlintError> {
     let ChildContext { id: execution_id, request, services, events, evidence, budget, operation } = context;
     if let Some(error) = head_refusal(command) {
@@ -4168,6 +5113,8 @@ async fn run_xargs_capability(
     }
     budget.processes.fetch_add(1, Ordering::Relaxed);
     let environment = external_process_environment(shell_environment, &grant.environment);
+    let (filesystem, routes) = redirections;
+    routes.open_native_redirects(filesystem, cwd)?;
     let process = crate::process::run(
         crate::process::ProcessSpec {
             executable: grant.executable,
@@ -4277,107 +5224,353 @@ fn external_process_environment(
     environment
 }
 
-#[derive(Clone)]
-struct PreparedRedirection { fd: u32, kind: RedirectionKind, target: String, path: Option<PathBuf> }
+struct PreparedRedirection {
+    fd: u32,
+    kind: RedirectionKind,
+    target: String,
+    path: Option<PathBuf>,
+}
 
 #[derive(Clone)]
-enum OutputSink { Stdout, Stderr, File { path: PathBuf, append: bool }, Closed }
+enum OutputSink {
+    Stdout,
+    Stderr,
+    File {
+        destination: usize,
+        descriptor: usize,
+        append: bool,
+    },
+    Closed,
+}
 
-struct OutputRoutes { stdout: OutputSink, stderr: OutputSink }
+struct OutputRoutes {
+    stdout: OutputSink,
+    stderr: OutputSink,
+    files: Vec<PreparedOutput>,
+    stdin_is_file: bool,
+}
 
-fn prepare_redirections(
+struct PreparedOutput {
+    original: PathBuf,
+    target: crate::filesystem::PreparedOutputPath,
+    truncate: bool,
+    contents: Vec<u8>,
+    native: Option<crate::filesystem::NativeRedirect>,
+}
+
+impl OutputRoutes {
+    fn open_native_redirects(
+        &mut self,
+        filesystem: &crate::filesystem::FileSystem,
+        cwd: &Path,
+    ) -> Result<(), FlintError> {
+        for file in &mut self.files {
+            if file.native.is_none() {
+                file.native = filesystem.open_native_redirect(cwd, &file.original, &file.target)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct RedirectionSubstitution;
+
+impl CommandSubstitution for RedirectionSubstitution {
+    fn substitute<'a>(
+        &'a mut self,
+        _body: &'a str,
+        _variables: &'a BTreeMap<String, String>,
+        _status: i32,
+    ) -> futures_util::future::BoxFuture<'a, Result<SubstitutionResult, FlintError>> {
+        Box::pin(std::future::ready(Err(FlintError::new(
+            ErrorCode::UnsupportedConstruct,
+            "command substitution in redirection targets",
+        ))))
+    }
+}
+
+async fn prepare_redirections(
     command: &flint_core::SimpleCommand,
     context: &mut ExpansionContext<'_>,
-    cwd: &std::path::Path,
+    cwd: &Path,
     filesystem: &crate::filesystem::FileSystem,
     status: &ExpansionStatus,
 ) -> Result<Vec<PreparedRedirection>, FlintError> {
-    command.redirections.iter().map(|redirection| {
-        // Redirection targets never run substitutions — matching embedded
-        // Flint, they are refused rather than half-expanded.
-        if !command_substitutions(&redirection.target.raw)?.is_empty() {
-            return Err(FlintError::new(
-                ErrorCode::UnsupportedConstruct,
-                "command substitution in redirection targets",
-            )
-            .at(redirection.target.span.clone()));
-        }
-        let expanded = expand_word(
+    let mut prepared = Vec::with_capacity(command.redirections.len());
+    for redirection in &command.redirections {
+        let expanded = expand_word_with(
             &redirection.target,
             context,
-            &[],
+            false,
             &mut ExpansionStatus {
                 current: status.current,
                 last_substitution: None,
             },
-        )?;
-        if expanded.fields.len() != 1 { return Err(FlintError::new(ErrorCode::InvalidExpansion, "redirection target must expand to one field").construct("redirection")); }
-        let target = expanded.fields[0].clone();
-        let fd = redirection.fd.unwrap_or(match redirection.kind { RedirectionKind::Read | RedirectionKind::DuplicateInput => 0, _ => 1 });
+            &mut RedirectionSubstitution,
+        )
+        .await?;
+        let [target] = expanded.fields.as_slice() else {
+            return Err(FlintError::new(
+                ErrorCode::InvalidExpansion,
+                "ambiguous redirection target",
+            )
+            .construct("redirection")
+            .with_shell_exit_code(1));
+        };
+        if target.is_empty() {
+            return Err(
+                FlintError::new(ErrorCode::InvalidExpansion, "empty redirection target")
+                    .construct("redirection")
+                    .with_shell_exit_code(1),
+            );
+        }
+        let fd = redirection.fd.unwrap_or(match redirection.kind {
+            RedirectionKind::Read | RedirectionKind::DuplicateInput => 0,
+            _ => 1,
+        });
         let path = match redirection.kind {
+            RedirectionKind::Read if target == "/dev/stdin" => None,
             RedirectionKind::Read
             | RedirectionKind::Write
             | RedirectionKind::Append
-            | RedirectionKind::WriteBoth => Some(filesystem.lexical(cwd, std::path::Path::new(&target))),
+            | RedirectionKind::WriteBoth => Some(filesystem.lexical(cwd, Path::new(target))),
             _ => None,
         };
-        Ok(PreparedRedirection { fd, kind: redirection.kind.clone(), target, path })
-    }).collect()
+        prepared.push(PreparedRedirection {
+            fd,
+            kind: redirection.kind.clone(),
+            target: target.clone(),
+            path,
+        });
+    }
+    Ok(prepared)
 }
 
-fn redirection_authorizations(execution_id: &str, redirections: &[PreparedRedirection]) -> Vec<AuthorizationRequest> {
-    redirections.iter().filter_map(|redirection| match (&redirection.kind, &redirection.path) {
-        (RedirectionKind::Read, Some(path)) => Some(AuthorizationRequest::FileRead { execution_id: execution_id.to_string(), path: path.clone() }),
-        (RedirectionKind::Write | RedirectionKind::Append | RedirectionKind::WriteBoth, Some(path)) => Some(AuthorizationRequest::FileWrite { execution_id: execution_id.to_string(), path: path.clone() }),
-        _ => None,
-    }).collect()
+fn redirection_authorizations(
+    execution_id: &str,
+    redirections: &[PreparedRedirection],
+) -> Vec<AuthorizationRequest> {
+    redirections
+        .iter()
+        .filter_map(|redirection| match (&redirection.kind, &redirection.path) {
+            (RedirectionKind::Read, Some(path)) => Some(AuthorizationRequest::FileRead {
+                execution_id: execution_id.to_string(),
+                path: path.clone(),
+            }),
+            (
+                RedirectionKind::Write | RedirectionKind::Append | RedirectionKind::WriteBoth,
+                Some(path),
+            ) => Some(AuthorizationRequest::FileWrite {
+                execution_id: execution_id.to_string(),
+                path: path.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
-fn apply_input_redirections(input: &[u8], redirections: &[PreparedRedirection], filesystem: &crate::filesystem::FileSystem, cwd: &std::path::Path) -> Result<(Vec<u8>, OutputRoutes), FlintError> {
-    let mut input = input.to_vec();
-    let mut routes = OutputRoutes { stdout: OutputSink::Stdout, stderr: OutputSink::Stderr };
-    for redirection in redirections {
+fn apply_input_redirections(
+    input: &[u8],
+    redirections: &[PreparedRedirection],
+    filesystem: &crate::filesystem::FileSystem,
+    cwd: &Path,
+) -> Result<(Vec<u8>, OutputRoutes), FlintError> {
+    use crate::filesystem::{EffectKind, FileSystem};
+    let mut command_input = input.to_vec();
+    let mut input_path = None;
+    let mut routes = OutputRoutes {
+        stdout: OutputSink::Stdout,
+        stderr: OutputSink::Stderr,
+        files: Vec::new(),
+        stdin_is_file: false,
+    };
+    for (descriptor, redirection) in redirections.iter().enumerate() {
         match redirection.kind {
-            RedirectionKind::Read if redirection.fd == 0 => input = filesystem.read(cwd, redirection.path.as_ref().unwrap())?,
-            RedirectionKind::DuplicateInput if redirection.fd == 0 && redirection.target == "-" => input.clear(),
-            RedirectionKind::DuplicateInput if redirection.fd == 0 && redirection.target == "0" => {}
-            RedirectionKind::Write | RedirectionKind::Append => {
-                let sink = OutputSink::File { path: redirection.path.clone().unwrap(), append: matches!(redirection.kind, RedirectionKind::Append) };
-                match redirection.fd { 1 => routes.stdout = sink, 2 => routes.stderr = sink, _ => return Err(FlintError::new(ErrorCode::UnsupportedConstruct, "only descriptors 0, 1, and 2 are supported")) }
+            RedirectionKind::Read if redirection.fd == 0 => {
+                if let Some(path) = &redirection.path {
+                    match filesystem.resolve_existing(cwd, path, EffectKind::Read) {
+                        Ok(target) => {
+                            command_input = filesystem.read(cwd, &target)?;
+                            input_path = Some(target);
+                        }
+                        Err(error) if error.io_failure == Some(flint_core::IoFailure::NotFound) => {
+                            let target =
+                                filesystem.resolve_for_create(cwd, path, EffectKind::Read)?;
+                            if !routes.files.iter().any(|entry| entry.target.path == target) {
+                                return Err(error);
+                            }
+                            command_input.clear();
+                            input_path = Some(target);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    command_input = input.to_vec();
+                    input_path = None;
+                }
             }
-            RedirectionKind::WriteBoth => {
-                let sink = OutputSink::File { path: redirection.path.clone().unwrap(), append: false };
-                routes.stdout = sink.clone();
-                routes.stderr = sink;
+            RedirectionKind::DuplicateInput if redirection.fd == 0 && redirection.target == "-" => {
+                command_input.clear();
+                input_path = None;
+            }
+            RedirectionKind::DuplicateInput if redirection.fd == 0 && redirection.target == "0" => {
+            }
+            RedirectionKind::Write | RedirectionKind::Append | RedirectionKind::WriteBoth => {
+                let original = redirection.path.as_ref().expect("output has a path");
+                let target = filesystem.prepare_output(cwd, original).map_err(|error| {
+                    if error.code == ErrorCode::ExecutionFailed
+                        && matches!(
+                            error.io_failure,
+                            Some(
+                                flint_core::IoFailure::NotFound
+                                    | flint_core::IoFailure::NotADirectory
+                            )
+                        )
+                    {
+                        error.with_shell_exit_code(1)
+                    } else {
+                        error
+                    }
+                })?;
+                let append = redirection.kind == RedirectionKind::Append;
+                let destination = if let Some(index) =
+                    routes.files.iter().position(|entry| entry.target.same_destination(&target))
+                {
+                    routes.files[index].truncate |= !append;
+                    index
+                } else {
+                    routes.files.push(PreparedOutput {
+                        original: original.clone(),
+                        target,
+                        truncate: !append,
+                        contents: Vec::new(),
+                        native: None,
+                    });
+                    routes.files.len() - 1
+                };
+                let sink = OutputSink::File {
+                    destination,
+                    descriptor,
+                    append,
+                };
+                if redirection.kind == RedirectionKind::WriteBoth {
+                    routes.stdout = sink.clone();
+                    routes.stderr = sink;
+                } else {
+                    match redirection.fd {
+                        1 => routes.stdout = sink,
+                        2 => routes.stderr = sink,
+                        _ => {
+                            return Err(FlintError::new(
+                                ErrorCode::UnsupportedConstruct,
+                                "only descriptors 0, 1, and 2 are supported",
+                            ))
+                        }
+                    }
+                }
             }
             RedirectionKind::DuplicateOutput => {
-                let sink = match redirection.target.as_str() { "-" => OutputSink::Closed, "1" => routes.stdout.clone(), "2" => routes.stderr.clone(), _ => return Err(FlintError::new(ErrorCode::ParseError, "invalid output descriptor")) };
-                match redirection.fd { 1 => routes.stdout = sink, 2 => routes.stderr = sink, _ => return Err(FlintError::new(ErrorCode::UnsupportedConstruct, "only descriptors 1 and 2 are supported")) }
+                let sink = match redirection.target.as_str() {
+                    "-" => OutputSink::Closed,
+                    "1" => routes.stdout.clone(),
+                    "2" => routes.stderr.clone(),
+                    _ => {
+                        return Err(FlintError::new(
+                            ErrorCode::ParseError,
+                            "invalid output descriptor",
+                        ))
+                    }
+                };
+                match redirection.fd {
+                    1 => routes.stdout = sink,
+                    2 => routes.stderr = sink,
+                    _ => {
+                        return Err(FlintError::new(
+                            ErrorCode::UnsupportedConstruct,
+                            "only descriptors 1 and 2 are supported",
+                        ))
+                    }
+                }
             }
-            RedirectionKind::Read | RedirectionKind::DuplicateInput => return Err(FlintError::new(ErrorCode::UnsupportedConstruct, "unsupported input descriptor")),
+            RedirectionKind::Read | RedirectionKind::DuplicateInput => {
+                return Err(FlintError::new(
+                    ErrorCode::UnsupportedConstruct,
+                    "unsupported input descriptor",
+                ));
+            }
         }
     }
-    Ok((input, routes))
+    if input_path.as_ref().is_some_and(|path| {
+        routes
+            .files
+            .iter()
+            .any(|entry| entry.truncate && FileSystem::same_file(&entry.target.path, path))
+    }) {
+        command_input.clear();
+    }
+    routes.stdin_is_file = input_path.as_ref().is_some_and(|path| !crate::filesystem::is_null(path));
+    Ok((command_input, routes))
 }
 
 type RoutedOutput = (Vec<u8>, Vec<u8>, Vec<PathBuf>);
 
-fn route_outputs(stdout: Vec<u8>, stderr: Vec<u8>, routes: OutputRoutes, filesystem: &crate::filesystem::FileSystem, cwd: &std::path::Path) -> Result<RoutedOutput, FlintError> {
-    let mut captured_stdout = Vec::new(); let mut captured_stderr = Vec::new(); let mut mutations = Vec::new();
-    route_stream(stdout, routes.stdout, filesystem, cwd, &mut captured_stdout, &mut captured_stderr, &mut mutations)?;
-    route_stream(stderr, routes.stderr, filesystem, cwd, &mut captured_stdout, &mut captured_stderr, &mut mutations)?;
+fn route_outputs(
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    mut routes: OutputRoutes,
+    filesystem: &crate::filesystem::FileSystem,
+    cwd: &Path,
+) -> Result<RoutedOutput, FlintError> {
+    let mut captured_stdout = Vec::new();
+    let mut captured_stderr = Vec::new();
+    // A duplicated descriptor shares its position. Distinct opens of the
+    // same path each start at offset zero unless opened for append.
+    let shared_descriptor = matches!((&routes.stdout, &routes.stderr),
+        (OutputSink::File { descriptor: a, .. }, OutputSink::File { descriptor: b, .. }) if a == b);
+    for (bytes, sink, follows_stdout) in [
+        (stdout, routes.stdout, false),
+        (stderr, routes.stderr, shared_descriptor),
+    ] {
+        match sink {
+            OutputSink::Stdout => captured_stdout.extend(bytes),
+            OutputSink::Stderr => captured_stderr.extend(bytes),
+            OutputSink::Closed => {}
+            OutputSink::File {
+                destination,
+                append,
+                ..
+            } => {
+                let contents = &mut routes.files[destination].contents;
+                if append || follows_stdout {
+                    contents.extend(bytes);
+                } else {
+                    contents.resize(contents.len().max(bytes.len()), 0);
+                    contents[..bytes.len()].copy_from_slice(&bytes);
+                }
+            }
+        }
+    }
+    let mut mutations = Vec::new();
+    for mut file in routes.files {
+        match filesystem.publish_prepared_output(
+            cwd,
+            &file.original,
+            &file.target,
+            &file.contents,
+            !file.truncate,
+            file.native.as_mut(),
+        ) {
+            Ok(path) => mutations.push(path),
+            Err(error) => {
+                mutations.extend(error.partial_mutations.iter().cloned());
+                return Err(error.partial_mutations(mutations));
+            }
+        }
+    }
     Ok((captured_stdout, captured_stderr, mutations))
 }
 
-fn route_stream(bytes: Vec<u8>, sink: OutputSink, filesystem: &crate::filesystem::FileSystem, cwd: &std::path::Path, stdout: &mut Vec<u8>, stderr: &mut Vec<u8>, mutations: &mut Vec<PathBuf>) -> Result<(), FlintError> {
-    match sink {
-        OutputSink::Stdout => stdout.extend(bytes), OutputSink::Stderr => stderr.extend(bytes), OutputSink::Closed => {}
-        OutputSink::File { path, append } => mutations.push(filesystem.write(cwd, &path, &bytes, append)?),
-    }
-    Ok(())
-}
-
-fn verify_capability_digest(grant: &crate::host::CapabilityGrant) -> Result<(), FlintError> {
+pub(crate) fn verify_capability_digest(grant: &crate::host::CapabilityGrant) -> Result<(), FlintError> {
     crate::capability::require_absolute(&grant.executable)?;
     let mut file = std::fs::File::open(&grant.executable).map_err(|error| {
         FlintError::new(

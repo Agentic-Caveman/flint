@@ -104,9 +104,7 @@ async fn c47_timeout_matrix_rows() {
     check("nested_inner_binds", "timeout 5 timeout 0.05 sleep 5", Expect::Status { code: 124, stdout: "", stderr: "" }).await;
     // t01-c47-timeout-fast-child-under-tight-limit
     check("fast_child", "timeout 0.5 echo done", Expect::Status { code: 0, stdout: "done\n", stderr: "" }).await;
-    // t01-c47-timeout-duration-clamp-floor: 0 clamps up to the 0.05s floor,
-    // which still fires against sleep 5.
-    check("clamp_floor", "timeout 0 sleep 5", Expect::Status { code: 124, stdout: "", stderr: "" }).await;
+    check("zero_disables_deadline", "timeout 0 sleep 0.08", Expect::Status { code: 0, stdout: "", stderr: "" }).await;
     // t01-c47-timeout-unknown-child-capability: timeout does not bypass
     // capability acquisition; the unknown head refuses unchanged. The
     // executed capshape probe pinned the diagnostic verbatim with the

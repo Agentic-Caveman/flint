@@ -48,6 +48,10 @@ pub enum IoFailure {
     NotFound,
     PermissionDenied,
     NotADirectory,
+    IsDirectory,
+    AlreadyExists,
+    DirectoryNotEmpty,
+    SameFile,
     Other,
 }
 
@@ -57,6 +61,9 @@ impl From<std::io::ErrorKind> for IoFailure {
             std::io::ErrorKind::NotFound => Self::NotFound,
             std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
             std::io::ErrorKind::NotADirectory => Self::NotADirectory,
+            std::io::ErrorKind::IsADirectory => Self::IsDirectory,
+            std::io::ErrorKind::AlreadyExists => Self::AlreadyExists,
+            std::io::ErrorKind::DirectoryNotEmpty => Self::DirectoryNotEmpty,
             _ => Self::Other,
         }
     }
@@ -73,6 +80,8 @@ pub struct FlintError {
     pub construct: Option<String>,
     pub steer: Option<Steer>,
     pub cleanup_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partial_mutations: Vec<PathBuf>,
 }
@@ -87,6 +96,7 @@ impl FlintError {
             construct: None,
             steer: None,
             cleanup_complete: None,
+            shell_exit_code: None,
             partial_mutations: Vec::new(),
         }
     }
@@ -108,6 +118,10 @@ impl FlintError {
     }
     pub fn cleanup(mut self, complete: bool) -> Self {
         self.cleanup_complete = Some(complete);
+        self
+    }
+    pub fn with_shell_exit_code(mut self, code: i32) -> Self {
+        self.shell_exit_code = Some(code);
         self
     }
     pub fn partial_mutations(mut self, paths: Vec<PathBuf>) -> Self {

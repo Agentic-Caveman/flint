@@ -269,7 +269,7 @@ async fn c55_grep_rows_match_the_executed_reference() {
         &[("alpha.txt", ALPHA), ("beta.txt", BETA)],
         Expect::Ok {
             status: 0,
-            stdout: "alpha.txt:2\nbeta.txt:2\n",
+            stdout: "alpha.txt\nbeta.txt\n",
             stderr: "",
         },
     )
@@ -477,7 +477,7 @@ async fn c55_grep_rows_match_the_executed_reference() {
         &[("alpha.txt", ALPHA)],
         Expect::Ok {
             status: 2,
-            stdout: "cat dog bird\nthe cat sleeps\n",
+            stdout: "alpha.txt:cat dog bird\nalpha.txt:the cat sleeps\n",
             stderr: "grep: missing.txt: No such file or directory\n",
         },
     )

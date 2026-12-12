@@ -903,18 +903,17 @@ async fn substitutions_in_separate_words_do_not_share_nested_environment_or_stat
 }
 
 #[tokio::test]
-async fn substitutions_in_same_word_share_nested_environment_cwd_and_status() {
-    // Same word environment sharing:
+async fn sibling_substitutions_share_status_and_isolate_shell_state() {
     let result = run(r#"echo "$(X=hello)$(echo ${X:-empty})""#).await;
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
-    assert_eq!(stdout(&result), "hello\n");
+    assert_eq!(stdout(&result), "empty\n");
 
     // Different words environment isolation:
     let result = run(r#"echo "$(X=hello)" "$(echo ${X:-empty})""#).await;
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(stdout(&result), " empty\n");
 
-    // Same word cwd sharing:
+    // Each sibling starts from the enclosing directory.
     let (h1, workspace1, state1) = host().await;
     let result = h1
         .runtime()
@@ -926,7 +925,7 @@ async fn substitutions_in_same_word_share_nested_environment_cwd_and_status() {
         .await
         .unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
-    assert_eq!(stdout(&result), "inside\n");
+    assert_eq!(stdout(&result), "\n");
 
     // Different word cwd isolation:
     let (h2, workspace2, state2) = host().await;

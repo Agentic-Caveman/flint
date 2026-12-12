@@ -345,9 +345,12 @@ async fn malformed_argvs_embedded_answers_as_results() {
     let result = run("cp only-one; echo $?").await;
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(stdout(&result), "1\n");
-    assert_eq!(stderr(&result), "cp: expected source and destination\n");
+    assert_eq!(
+        stderr(&result),
+        "cp: missing destination file operand after 'only-one'\nTry 'cp --help' for more information.\n"
+    );
     let result = run("diff a; echo $?").await;
-    assert_eq!(stdout(&result), "1\n");
+    assert_eq!(stdout(&result), "2\n");
     assert_eq!(stderr(&result), "diff: expected exactly two files\n");
     let result = run("grep; echo $?").await;
     assert_eq!(stdout(&result), "1\n");
@@ -365,9 +368,7 @@ async fn condition_failures_are_status_results() {
 
 #[tokio::test]
 async fn effect_failures_still_abort_like_embedded() {
-    // Embedded's rm propagates a failed removal as a FlintError too: mutating
-    // effects may not fail silently into a status.
-    let result = run("rm missing-path; echo SHOULD_NOT_RUN").await;
+    let result = run("cat < missing-path; echo SHOULD_NOT_RUN").await;
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
     assert_eq!(stdout(&result), "");
 }
