@@ -29,7 +29,8 @@ and `user.email` in Git before committing. The sign-off must match the
 commit author identity; GitHub's no-reply email is acceptable when it is
 also the author email. If you forgot the sign-off, amend your commit with
 `git commit --amend --signoff` and update the pull request. The DCO check
-runs automatically on pull requests. Existing commits in the repository
+runs automatically on pull requests and must pass before merging into `main`.
+Existing commits in the repository
 are not retroactively subject to this check.
 
 ## Pull request workflow
@@ -64,5 +65,7 @@ reviewer approval.
 
 Intentional submissions for inclusion in Flint are licensed under Apache-2.0
 as provided by Section 5 of that license, unless explicitly stated otherwise.
-Maintainers decide whether changes are accepted; a sign-off does not require
+Flint is founder-led; see [GOVERNANCE.md](./GOVERNANCE.md). Contributors
+receive recognition without automatic governance rights. The founder retains
+final authority over contribution acceptance; a sign-off does not require
 a pull request to be merged.
