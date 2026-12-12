@@ -152,4 +152,5 @@ relocation, and cross-platform contract tests in this repository.
 
 Flint is licensed under the [Apache License, Version 2.0](./LICENSE).
 See [NOTICE](./NOTICE) for project attribution. Contributions follow
-[CONTRIBUTING.md](./CONTRIBUTING.md), including DCO sign-off; no CLA is required.
+[CONTRIBUTING.md](./CONTRIBUTING.md), including mandatory DCO sign-off; no CLA is required.
+See [GOVERNANCE.md](./GOVERNANCE.md) for Flint's founder-led governance.
