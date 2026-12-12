@@ -651,7 +651,8 @@ async fn recursive_operations_never_follow_directory_symlinks() {
         .execute(request("find . -name secret.txt", workspace.path(), state.path()))
         .await
         .unwrap();
-    assert_eq!(found.stdout.retained, b"real/secret.txt\n");
+    assert_eq!(found.outcome, ExecutionOutcome::Completed, "{found:?}");
+    assert_eq!(found.stdout.retained, b"./real/secret.txt\n");
     host.runtime()
         .execute(request("rm -rf link", workspace.path(), state.path()))
         .await

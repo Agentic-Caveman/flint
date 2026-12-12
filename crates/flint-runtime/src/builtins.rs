@@ -2755,6 +2755,80 @@ fn dirname_operands(args: &[String]) -> Result<Vec<&str>, FlintError> {
     Ok(operands)
 }
 
+/// Pure string path operations must understand explicitly Windows-spelled
+/// operands on Unix too. Do not use this for filesystem access or authority.
+/// Ambiguous relative names retain native Path semantics.
+fn windows_lexical_parts(name: &str) -> Option<(&str, &str)> {
+    fn sep(b: u8) -> bool { matches!(b, b'/' | b'\\') }
+    fn drive(s: &[u8]) -> bool {
+        s.len() >= 2 && s[0].is_ascii_alphabetic() && s[1] == b':'
+    }
+    let bytes = name.as_bytes();
+    let (prefix, unc) = if drive(bytes) {
+        (2, false)
+    } else if bytes.starts_with(b"\\\\?\\") && drive(&bytes[4..]) {
+        (6, false)
+    } else if bytes.starts_with(b"\\\\?\\") && bytes.get(4..8).is_some_and(|s| s.eq_ignore_ascii_case(b"UNC\\")) {
+        (8, true)
+    } else if bytes.starts_with(b"\\\\") {
+        (2, true)
+    } else {
+        return None;
+    };
+    let mut root = prefix;
+    if unc {
+        // The server and share together are the volume prefix, never a basename.
+        for _ in 0..2 {
+            let start = root;
+            while root < bytes.len() && !sep(bytes[root]) { root += 1; }
+            if root == start { return None; }
+            if root < bytes.len() { root += 1; }
+        }
+    } else if bytes.get(root).is_some_and(|b| sep(*b)) {
+        root += 1;
+    }
+    let rooted = unc || root > prefix;
+    let mut end = bytes.len();
+    loop {
+        while end > root && sep(bytes[end - 1]) { end -= 1; }
+        let mut start = end;
+        while start > root && !sep(bytes[start - 1]) { start -= 1; }
+        let leaf = &name[start..end];
+        if leaf == "." && start > root {
+            end = start;
+            continue;
+        }
+        if leaf.is_empty() {
+            return Some(("", if rooted { &name[..root] } else { "." }));
+        }
+        let mut parent_end = start;
+        while parent_end > root && sep(bytes[parent_end - 1]) { parent_end -= 1; }
+        let parent = if parent_end == 0 { "." } else { &name[..parent_end] };
+        return Some((if matches!(leaf, "." | "..") { "" } else { leaf }, parent));
+    }
+}
+
+fn lexical_basename(name: &str) -> &str {
+    if let Some((base, _)) = windows_lexical_parts(name) {
+        base
+    } else {
+        Path::new(name).file_name().and_then(|part| part.to_str()).unwrap_or_default()
+    }
+}
+
+fn lexical_dirname(name: &str) -> &str {
+    if let Some((_, parent)) = windows_lexical_parts(name) {
+        return parent;
+    }
+    let path = Path::new(name);
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            if path.has_root() && path.parent().is_none() { path } else { Path::new(".") }
+        })
+        .to_str().unwrap_or(".")
+}
+
 fn dirname(args: &[String], cwd: &Path) -> Result<BuiltinOutput, FlintError> {
     let operands = dirname_operands(args)?;
     if operands.is_empty() {
@@ -2766,18 +2840,7 @@ fn dirname(args: &[String], cwd: &Path) -> Result<BuiltinOutput, FlintError> {
     }
     let mut out = String::new();
     for operand in operands {
-        let path = Path::new(operand);
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| {
-                if path.has_root() && path.parent().is_none() {
-                    path
-                } else {
-                    Path::new(".")
-                }
-            });
-        out.push_str(&parent.to_string_lossy());
+        out.push_str(lexical_dirname(operand));
         out.push('\n');
     }
     Ok(output(out.into_bytes(), 0, cwd))
@@ -4185,14 +4248,10 @@ pub(crate) fn run_builtin_interruptible(
         }
         // C30. Both are pure string operations over the operand as written --
         // no filesystem access, so nothing is declared or authorized. The
-        // algorithms are the executed reference's: std Path semantics.
+        // explicit Windows spellings use portable lexical parsing.
         "basename" => {
             let name = args.first().map(String::as_str).unwrap_or("");
-            let base = Path::new(name)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+            let base = lexical_basename(name).to_owned();
             let text = match args.get(1).map(String::as_str).filter(|s| !s.is_empty()) {
                 None => base,
                 Some(suffix) => base
@@ -4235,10 +4294,12 @@ pub(crate) fn run_builtin_interruptible(
                     ErrorCode::ExecutionFailed,
                     format!("df: could not query disk space for {}", target.display()),
                 );
-                if !filesystem.contains(&filesystem.lexical(cwd, Path::new(operand))) {
+                let resolved = filesystem.resolve_existing(cwd, Path::new(operand), crate::filesystem::EffectKind::Read)
+                    .map_err(|_| failure())?;
+                if !filesystem.contains(&resolved) {
                     return Err(failure());
                 }
-                let (total, used, available) = crate::process::disk_space_kib(&target)
+                let (total, used, available) = crate::process::disk_space_kib(&resolved)
                     .map_err(|_| failure())?;
                 let percent = used.saturating_mul(100).checked_div(total).unwrap_or(0);
                 let render = |kib: u64| {

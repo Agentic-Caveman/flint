@@ -71,15 +71,10 @@ impl Drop for Registration {
 /// reports the scoped refusal. A registered child is terminated through the
 /// operating system and removed from the registry.
 pub fn terminate_registered(pid: u32) -> bool {
-    let registered = match children().lock() {
-        Ok(children) => children.contains_key(&pid),
-        Err(_) => false,
-    };
-    if !registered {
-        return false;
-    }
+    let Ok(mut entries) = children().lock() else { return false; };
+    if !entries.contains_key(&pid) { return false; }
     let terminated = terminate_os(pid);
-    unregister(pid);
+    if terminated { entries.remove(&pid); }
     terminated
 }
 
@@ -104,7 +99,7 @@ fn terminate_os(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
-fn terminate_os(_pid: u32) -> bool {
-    false
+#[cfg(unix)]
+fn terminate_os(pid: u32) -> bool {
+    super::unix::terminate_owned_pid(pid)
 }

@@ -753,6 +753,7 @@ struct FindEntry<'a> {
     display: &'a str,
     file_name: &'a str,
     is_dir: bool,
+    is_file: bool,
     len: u64,
     modified: Option<SystemTime>,
 }
@@ -806,7 +807,7 @@ impl FindEval<'_> {
                 }
             }
             FindPredicate::Type(kind) => match kind {
-                'f' => !self.entry.is_dir,
+                'f' => self.entry.is_file,
                 _ => self.entry.is_dir,
             },
             // Days truncate before comparing (the classic contract); a file
@@ -970,7 +971,7 @@ fn walk_starts(
     let now = SystemTime::now();
     let mut out = Vec::new();
     for start in &validated.starts {
-        let metadata = match fs.metadata(cwd, Path::new(start)) {
+        let metadata = match find_entry_metadata(fs, cwd, start) {
             Ok(metadata) => metadata,
             Err(error) => {
                 start_error(start, error)?;
@@ -980,6 +981,17 @@ fn walk_starts(
         walk(fs, cwd, start, metadata, 0, validated, now, &mut out)?;
     }
     Ok(out)
+}
+
+fn find_entry_metadata(fs: &FileSystem, cwd: &Path, display: &str) -> Result<std::fs::Metadata, FlintError> {
+    let path = Path::new(display);
+    let entry = fs.entry_metadata(cwd, path)?;
+    if crate::filesystem::is_reparse_point(&entry) {
+        // Maintain the existing fail-closed check for an escaping redirect,
+        // but do not enumerate the target of an in-root link.
+        fs.resolve_existing(cwd, path, crate::filesystem::EffectKind::Read)?;
+    }
+    Ok(entry)
 }
 
 fn walk(
@@ -992,7 +1004,8 @@ fn walk(
     now: SystemTime,
     out: &mut Vec<u8>,
 ) -> Result<(), FlintError> {
-    let is_dir = metadata.is_dir();
+    let reparse = crate::filesystem::is_reparse_point(&metadata);
+    let is_dir = metadata.is_dir() && !reparse;
     let owned_name = Path::new(display)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -1002,6 +1015,7 @@ fn walk(
             display,
             file_name: &owned_name,
             is_dir,
+            is_file: metadata.is_file() && !reparse,
             len: metadata.len(),
             modified: metadata.modified().ok(),
         },
@@ -1036,7 +1050,7 @@ fn walk(
             .unwrap_or_default();
         let separator = if display.ends_with(['/', '\\']) { "" } else { "/" };
         let child_display = format!("{display}{separator}{name}");
-        let metadata = fs.metadata(cwd, Path::new(&child_display))?;
+        let metadata = find_entry_metadata(fs, cwd, &child_display)?;
         walk(fs, cwd, &child_display, metadata, depth + 1, validated, now, out)?;
     }
     Ok(())
@@ -1077,6 +1091,7 @@ mod newermt_tests {
                     display: "f",
                     file_name: "f",
                     is_dir: false,
+                    is_file: true,
                     len: 1,
                     modified: Some(modified),
                 },

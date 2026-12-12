@@ -157,6 +157,10 @@ async fn run_platform(
         )
     })? as i32;
     let group = ProcessGroup(pid);
+    let _registration = registry::Registration::new(
+        pid as u32,
+        spec.executable.file_name().unwrap_or(spec.executable.as_os_str()).to_string_lossy().into_owned(),
+    );
     let mut stdin = child.stdin.take().expect("piped stdin");
     match spec.stdin {
         ProcessStdin::Closed => drop(stdin),

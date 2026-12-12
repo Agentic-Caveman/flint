@@ -153,7 +153,15 @@ async fn check(id: &str, script: &str, expect: Expect, effects: &[EffectCheck]) 
                 "{id}: construct mismatch"
             );
             let normalized = error.message.replace(&workspace.path().display().to_string(), "<TMP>");
-            assert_eq!(normalized, message, "{id}: message mismatch");
+            // Preserve the exact native diagnostic, including the OS error number.
+            #[cfg(windows)]
+            let not_empty = 145;
+            #[cfg(unix)]
+            let not_empty = libc::ENOTEMPTY;
+            let expected = message.replace("<TMP>\\", &format!("<TMP>{}", std::path::MAIN_SEPARATOR))
+                .replace("The directory is not empty. (os error 145)", &std::io::Error::from_raw_os_error(not_empty).to_string())
+                .replace("The system cannot find the file specified. (os error 2)", &std::io::Error::from_raw_os_error(2).to_string());
+            assert_eq!(normalized, expected, "{id}: message mismatch");
         }
     }
     for effect in effects {

@@ -348,7 +348,7 @@ async fn cancellation_and_ordered_descriptor_duplication_are_owned() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     handle.cancel();
     let result = handle.wait().await.unwrap();
-    assert_eq!(result.outcome, ExecutionOutcome::Cancelled);
+    assert_eq!(result.outcome, ExecutionOutcome::Cancelled, "{result:?}");
     assert_eq!(result.runtime_error.unwrap().cleanup_complete, Some(true));
 }
 

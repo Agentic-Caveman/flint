@@ -28,6 +28,13 @@ fn strip_verbatim(path: &Path) -> String {
     text.trim_start_matches(r"\\?\UNC\").trim_start_matches(r"\\?\").to_string()
 }
 
+fn native_error_suffix(windows: &str) -> String {
+    windows.replace('\\', std::path::MAIN_SEPARATOR_STR).replace(
+        "The system cannot find the file specified. (os error 2)",
+        &std::io::Error::from_raw_os_error(2).to_string(),
+    )
+}
+
 fn rfc3339_shape(value: &str) -> bool {
     // `Modify: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?\+00:00`
     let rest = value.strip_prefix("Modify: ").unwrap_or(value);
@@ -94,7 +101,7 @@ async fn check(id: &str, script: &str, fixture: Option<(&str, &[u8])>, expect: E
             let error = result.runtime_error.as_ref().unwrap_or_else(|| panic!("{id}: expected a refusal"));
             assert_eq!(error.code, code, "{id}: code");
             assert!(
-                error.message.starts_with(message_starts) && error.message.ends_with(message_ends),
+                error.message.starts_with(message_starts) && error.message.ends_with(&native_error_suffix(message_ends)),
                 "{id}: message {:?} does not match {message_starts:?}..{message_ends:?}",
                 error.message
             );
@@ -138,7 +145,7 @@ async fn c45_metadata_rows_match_the_executed_reference() {
             "pinned df header, got {text:?}"
         );
         let row = lines.next().expect("one volume row");
-        let mount = format!("{}\\.", strip_verbatim(root.path()));
+        let mount = root.path().join(".").display().to_string();
         let tokens: Vec<&str> = row.split_whitespace().collect();
         assert_eq!(tokens.len(), 6, "volume row shape: {row:?}");
         assert_eq!(tokens[0], "volume", "volume row shape: {row:?}");
@@ -184,7 +191,7 @@ async fn c45_metadata_rows_match_the_executed_reference() {
             "pinned df header, got {text:?}"
         );
         let row = lines.next().expect("one volume row");
-        let mount = format!("{}\\.", strip_verbatim(root.path()));
+        let mount = root.path().join(".").display().to_string();
         let tokens: Vec<&str> = row.split_whitespace().collect();
         assert_eq!(tokens.len(), 6, "volume row shape: {row:?}");
         assert_eq!(tokens[0], "volume", "volume row shape: {row:?}");
@@ -262,7 +269,7 @@ async fn c45_metadata_rows_match_the_executed_reference() {
             .await
             .unwrap();
         assert_eq!(result.shell_exit_code, Some(0));
-        let expected = format!("{}\\a.txt\n", strip_verbatim(&display_root(root.path())));
+        let expected = format!("{}\n", display_root(root.path()).join("a.txt").display());
         assert_eq!(String::from_utf8_lossy(&result.stdout.retained), expected);
     }
 
