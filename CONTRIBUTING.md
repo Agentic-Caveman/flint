@@ -32,6 +32,22 @@ also the author email. If you forgot the sign-off, amend your commit with
 runs automatically on pull requests. Existing commits in the repository
 are not retroactively subject to this check.
 
+## Pull request workflow
+
+All changes to `main`, including maintainer changes, must go through a pull
+request. Direct pushes to `main`, force pushes, and branch deletion are not
+permitted. Maintainers may merge their own pull requests without a separate
+reviewer approval.
+
+1. Create a feature, fix, or release branch from the current `main`.
+2. Commit your changes with the required DCO sign-off.
+3. Push the branch to the repository (or your fork if you lack write access).
+4. Open a pull request targeting `main`. Describe what changed, why, the
+   verification performed and its results, and any known limitations or
+   outstanding work. Use the pull request template.
+5. Review the changes and verification results, then merge the pull request
+   when ready.
+
 ## What to submit
 
 - Follow [FLINT_STANDALONE.md](./FLINT_STANDALONE.md), the canonical public
