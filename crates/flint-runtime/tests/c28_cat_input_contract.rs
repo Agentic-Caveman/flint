@@ -1,4 +1,4 @@
-﻿//! C28 / D-15 â€” `cat` stdin, special-input, and per-operand failure behavior.
+//! C28 / D-15 â€” `cat` stdin, special-input, and per-operand failure behavior.
 //!
 //! Code Dweller's `cat` is the only reader that accepts more than one operand,
 //! so it is the only one that can show multi-operand continuation at all. Its
@@ -35,8 +35,8 @@ use flint_runtime::evidence::EvidenceEvent;
 use flint_runtime::{
     AuthorizationRequest, CapabilityRequest, CapabilityResolution, CapabilityResolver, EventSink,
     EvidenceSink, ExecutionLimits, ExecutionOutcome, ExecutionRequest, FlintRuntime, HostError,
-    LocalHost, LocalHostOptions, PolicyDecision, PolicyEngine, RuntimeEvent, WorkspaceMutationEvent,
-    WorkspaceMutationSink,
+    LocalHost, LocalHostOptions, PolicyDecision, PolicyEngine, RuntimeEvent,
+    WorkspaceMutationEvent, WorkspaceMutationSink,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -364,7 +364,7 @@ impl WorkspaceMutationSink for Discard {
 /// Run `script` and return the workspace root alongside every filesystem path
 /// the runtime asked to authorize. The root travels with the list so a caller
 /// can prove the grants stayed inside it.
-async fn authorizations(script: &str) -> (PathBuf, Vec<String>) {
+async fn authorizations(script: &str) -> (tempfile::TempDir, Vec<PathBuf>) {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let root = workspace.path().to_path_buf();
@@ -386,16 +386,16 @@ async fn authorizations(script: &str) -> (PathBuf, Vec<String>) {
     // The runtime holds a clone of `recorded` for its own lifetime, so the
     // recorded set is read back while the guard is still alive.
     let decisions = recorded.lock().unwrap();
-    let paths: Vec<String> = decisions
+    let paths: Vec<PathBuf> = decisions
         .iter()
         .map(|entry| match entry {
             AuthorizationRequest::FileRead { path, .. }
             | AuthorizationRequest::FileWrite { path, .. }
-            | AuthorizationRequest::FileDelete { path, .. } => path.display().to_string(),
+            | AuthorizationRequest::FileDelete { path, .. } => path.clone(),
             other => panic!("cat declared an unexpected effect: {other:?}"),
         })
         .collect();
-    (root, paths)
+    (workspace, paths)
 }
 
 /// A pseudo-input is not a filesystem path, so it must not be authorized as one.
@@ -413,7 +413,8 @@ async fn c28_pseudo_inputs_receive_no_filesystem_authorization() {
 /// Every real operand is authorized, in operand order, and nothing else is.
 #[tokio::test]
 async fn c28_authorization_targets_exactly_the_real_operands_in_order() {
-    let (root, requested) = authorizations("cat - a.txt /dev/null b.txt missing.txt").await;
+    let (workspace, requested) = authorizations("cat - a.txt /dev/null b.txt missing.txt").await;
+    let root = workspace.path().canonicalize().expect("workspace resolves");
     let names: Vec<String> = requested
         .iter()
         .map(|path| {
@@ -429,17 +430,28 @@ async fn c28_authorization_targets_exactly_the_real_operands_in_order() {
     // inside the broker path instead of around it. A failure on one operand
     // therefore cannot push a later one outside the authorized set.
     assert_eq!(names, ["a.txt", "b.txt", "missing.txt"]);
-    // Every grant stays inside this test's own workspace root. A pseudo-input
-    // that had been turned into a path resolves outside it — a drive-rooted
-    // device path on Windows — so containment proves the point without
-    // pattern-matching a temp directory's random name. `lexical` hands the
-    // policy a verbatim `\\?\` path, which is stripped here only so the
-    // comparison is against the same spelling `root` has.
-    for path in &requested {
-        let normalized = Path::new(path.strip_prefix(r"\\?\").unwrap_or(path));
+    // Resolve the real parent while the temporary directory is alive.
+    // This handles Windows 8.3 aliases and macOS /var aliases without
+    // accepting any different directory or weakening the ordered operand set.
+    for (path, name) in requested.iter().zip(["a.txt", "b.txt", "missing.txt"]) {
         assert!(
-            normalized.starts_with(&root),
-            "{path} escaped the workspace root {root:?}"
+            path.is_absolute(),
+            "authorization must name an absolute target: {path:?}"
         );
+        let parent = path.parent().expect("authorized operand has a parent");
+        assert_eq!(
+            parent.canonicalize().expect("authorized parent resolves"),
+            root,
+            "{path:?} escaped the workspace root"
+        );
+        assert_eq!(path.file_name().unwrap(), name);
+        if name != "missing.txt" {
+            assert_eq!(
+                path.canonicalize().unwrap(),
+                root.join(name).canonicalize().unwrap()
+            );
+        } else {
+            assert!(!path.exists(), "missing operand unexpectedly exists");
+        }
     }
 }

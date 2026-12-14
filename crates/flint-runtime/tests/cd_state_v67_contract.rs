@@ -57,8 +57,26 @@ fn normalized_path(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn path_ends_with(actual: &str, expected: &Path) -> bool {
-    normalized_path(actual).ends_with(&normalized_path(&expected.to_string_lossy()))
+// Compare directory identity, not a suffix: Windows may expand 8.3 names
+// and macOS may expand /var to /private/var. Logical-link spelling is
+// asserted separately in the tests that exercise it.
+fn same_directory(actual: &str, expected: &Path) -> bool {
+    let actual = if cfg!(windows) {
+        actual.to_owned()
+    } else {
+        actual.replace('\\', "/")
+    };
+    let actual = Path::new(&actual);
+    assert!(
+        actual.is_absolute(),
+        "not an absolute directory: {actual:?}"
+    );
+    actual
+        .canonicalize()
+        .expect("reported directory must exist")
+        == expected
+            .canonicalize()
+            .expect("workspace directory must exist")
 }
 
 fn paths_equal(left: &str, right: &str) -> bool {
@@ -104,7 +122,7 @@ async fn canceled_path_components_are_checked_before_parent_normalization() {
         let result = run(&script, workspace.path()).await;
         let output = lines(&result);
         assert_eq!(output[0], "1", "{path}: {output:?}");
-        assert!(path_ends_with(&output[1], workspace.path()));
+        assert!(same_directory(&output[1], workspace.path()));
         assert_eq!(output.len(), 2, "{path}: {output:?}");
         assert!(
             stderr(&result).contains(&format!("cd: {path}: {reason}")),
@@ -137,7 +155,10 @@ async fn canceled_outside_link_does_not_gain_a_workspace_read_grant() {
 
     assert_eq!(result.outcome, ExecutionOutcome::Denied);
     assert_eq!(
-        result.runtime_error.as_ref().map(|error| error.code.clone()),
+        result
+            .runtime_error
+            .as_ref()
+            .map(|error| error.code.clone()),
         Some(flint_core::ErrorCode::IoDenied)
     );
 }
@@ -157,11 +178,23 @@ async fn successful_cd_updates_oldpwd_and_cd_dash_swaps_logical_state() {
 
     let output = lines(&result);
     assert!(output[0].ends_with("\\alias"), "stdout: {output:?}");
-    assert!(path_ends_with(&output[1], workspace.path()));
-    assert!(paths_equal(&output[2], &output[1]), "cd - prints the destination");
-    assert!(paths_equal(&output[3], &output[1]), "PWD becomes the destination");
-    assert!(paths_equal(&output[4], &output[0]), "OLDPWD becomes the prior logical cwd");
-    assert!(paths_equal(&output[5], &output[1]), "pwd uses the resulting logical cwd");
+    assert!(same_directory(&output[1], workspace.path()));
+    assert!(
+        paths_equal(&output[2], &output[1]),
+        "cd - prints the destination"
+    );
+    assert!(
+        paths_equal(&output[3], &output[1]),
+        "PWD becomes the destination"
+    );
+    assert!(
+        paths_equal(&output[4], &output[0]),
+        "OLDPWD becomes the prior logical cwd"
+    );
+    assert!(
+        paths_equal(&output[5], &output[1]),
+        "pwd uses the resulting logical cwd"
+    );
     assert_eq!(output.len(), 6);
     assert_eq!(stderr(&result), "");
 }
@@ -190,7 +223,11 @@ async fn oldpwd_copies_shell_pwd_and_survives_failed_cd() {
         workspace.path(),
     )
     .await;
-    assert_eq!(lines(&overlay), ["wrong"], "the cd prefix environment supplies prior PWD");
+    assert_eq!(
+        lines(&overlay),
+        ["wrong"],
+        "the cd prefix environment supplies prior PWD"
+    );
 
     let retained = run(
         "cd .; cd target; cd missing; printf '%s\\n' \"$OLDPWD\"; pwd",
@@ -198,9 +235,12 @@ async fn oldpwd_copies_shell_pwd_and_survives_failed_cd() {
     )
     .await;
     let output = lines(&retained);
-    assert!(path_ends_with(&output[0], workspace.path()));
+    assert!(same_directory(&output[0], workspace.path()));
     assert!(output[1].ends_with("\\target"));
-    assert_eq!(stderr(&retained), "cd: missing: No such file or directory\n");
+    assert_eq!(
+        stderr(&retained),
+        "cd: missing: No such file or directory\n"
+    );
 }
 
 #[tokio::test]
@@ -216,15 +256,14 @@ async fn cd_dash_preserves_empty_and_relative_oldpwd_output() {
     let empty_output = lines(&empty);
     assert_eq!(empty_output[0], "", "empty OLDPWD prints an empty line");
     assert_eq!(empty_output[1], "status=0");
-    assert!(path_ends_with(&empty_output[2], workspace.path()));
+    assert!(same_directory(&empty_output[2], workspace.path()));
 
-    let relative = run(
-        "OLDPWD=sub cd -; pwd",
-        workspace.path(),
-    )
-    .await;
+    let relative = run("OLDPWD=sub cd -; pwd", workspace.path()).await;
     let relative_output = lines(&relative);
-    assert_eq!(relative_output[0], "sub", "cd - prints the selected spelling");
+    assert_eq!(
+        relative_output[0], "sub",
+        "cd - prints the selected spelling"
+    );
     assert!(relative_output[1].ends_with("\\sub"));
     assert_eq!(stderr(&relative), "");
 }
@@ -250,16 +289,16 @@ async fn cd_state_stays_isolated_in_wrappers_and_pipelines() {
     std::fs::create_dir(workspace.path().join("target")).unwrap();
 
     let result = run(
-        "cd .; cd target | cat; pwd; env cd target; pwd; timeout 5 cd target; pwd",
+        "cd .; cd target | cat; pwd; env cd target; pwd; timeout 5 cd target; pwd; printf target | xargs cd; pwd",
         workspace.path(),
     )
     .await;
 
     let output = lines(&result);
-    assert_eq!(output.len(), 3, "stdout: {output:?}");
+    assert_eq!(output.len(), 4, "stdout: {output:?}");
     for directory in output {
         assert!(
-            path_ends_with(&directory, workspace.path()),
+            same_directory(&directory, workspace.path()),
             "wrapper or pipeline leaked cd state: {directory:?}"
         );
     }

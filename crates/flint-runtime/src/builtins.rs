@@ -120,7 +120,10 @@ fn parse_xargs_count(value: Option<&str>) -> Result<usize, FlintError> {
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0)
         .ok_or_else(|| {
-            FlintError::new(ErrorCode::ParseError, "xargs -n requires a positive integer")
+            FlintError::new(
+                ErrorCode::ParseError,
+                "xargs -n requires a positive integer",
+            )
         })
 }
 
@@ -174,12 +177,18 @@ pub fn plan_xargs(args: &[String], input: &[u8]) -> Result<XargsPlan, FlintError
         index += 1;
     }
     if max_args == Some(0) {
-        return Err(FlintError::new(ErrorCode::ParseError, "xargs -n requires a positive count"));
+        return Err(FlintError::new(
+            ErrorCode::ParseError,
+            "xargs -n requires a positive count",
+        ));
     }
     // GNU xargs runs `echo` when no child command is given. Use `.get(..)` so an
     // omitted command (index == args.len()) yields an empty fixed-arg list rather
     // than panicking on the `index + 1` slice.
-    let command = args.get(index).cloned().unwrap_or_else(|| "echo".to_string());
+    let command = args
+        .get(index)
+        .cloned()
+        .unwrap_or_else(|| "echo".to_string());
     let fixed: &[String] = args.get(index + 1..).unwrap_or(&[]);
     let text = String::from_utf8_lossy(input);
     let (values, parse_error) = if nul {
@@ -206,7 +215,12 @@ pub fn plan_xargs(args: &[String], input: &[u8]) -> Result<XargsPlan, FlintError
     } else if let Some(token) = &replace_token {
         values
             .iter()
-            .map(|item| fixed.iter().map(|arg| arg.replace(token.as_str(), item)).collect())
+            .map(|item| {
+                fixed
+                    .iter()
+                    .map(|arg| arg.replace(token.as_str(), item))
+                    .collect()
+            })
             .collect()
     } else {
         let chunk_size = max_args.unwrap_or(values.len()).max(1);
@@ -257,10 +271,15 @@ fn parse_xargs_items(input: &str, by_line: bool) -> (Vec<String>, Option<String>
         match ch {
             '\\' => {
                 let bytes = token.as_bytes();
-                let drive_prefix = bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+                let drive_prefix =
+                    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
                 let unc_prefix = !started && characters.peek() == Some(&'\\');
                 native_path |= cfg!(windows) && (drive_prefix || unc_prefix);
-                if native_path && characters.peek().is_none_or(|next| !matches!(next, ' ' | '\t')) {
+                if native_path
+                    && characters
+                        .peek()
+                        .is_none_or(|next| !matches!(next, ' ' | '\t'))
+                {
                     token.push(ch);
                 } else {
                     escape = true;
@@ -306,7 +325,11 @@ fn parse_xargs_items(input: &str, by_line: bool) -> (Vec<String>, Option<String>
 }
 
 fn unmatched_xargs_quote(delimiter: char) -> String {
-    let kind = if delimiter == '\'' { "single" } else { "double" };
+    let kind = if delimiter == '\'' {
+        "single"
+    } else {
+        "double"
+    };
     format!(
         "xargs: unmatched {kind} quote; by default quotes are special to xargs unless you use the -0 option\n"
     )
@@ -434,8 +457,8 @@ pub(crate) fn plan_cd_path(cwd: &Path, logical_cwd: &Path, value: &str) -> CdPat
     let value = if value.is_empty() { "." } else { value };
     let operand = PathBuf::from(value.replace('/', std::path::MAIN_SEPARATOR_STR));
     let raw = crate::filesystem::absolute(cwd, &operand);
-    let relative = !operand.has_root()
-        && !matches!(operand.components().next(), Some(Component::Prefix(_)));
+    let relative =
+        !operand.has_root() && !matches!(operand.components().next(), Some(Component::Prefix(_)));
     let map_physical = |path: &Path| {
         if relative {
             if let Ok(suffix) = path.strip_prefix(logical_cwd) {
@@ -506,7 +529,11 @@ pub(crate) struct CatPlan {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SliceCount { Take(usize), ExceptLast(usize), From(usize) }
+pub(crate) enum SliceCount {
+    Take(usize),
+    ExceptLast(usize),
+    From(usize),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeadTailPlan {
@@ -553,10 +580,14 @@ fn expand_delimiters(raw: &str) -> Result<Vec<String>, String> {
             Some('r') => out.push("\r".to_string()),
             Some('\\') => out.push("\\".to_string()),
             Some(other) if other.is_ascii_digit() => {
-                return Err(format!("delimiter list contains an unsupported octal escape: \\{other}"))
+                return Err(format!(
+                    "delimiter list contains an unsupported octal escape: \\{other}"
+                ))
             }
             Some(other) => {
-                return Err(format!("delimiter list contains an unsupported escape: \\{other}"))
+                return Err(format!(
+                    "delimiter list contains an unsupported escape: \\{other}"
+                ))
             }
             None => return Err("delimiter list ends with an unescaped backslash".to_string()),
         }
@@ -600,13 +631,21 @@ fn parse_nl_plan(args: &[String]) -> NlPlan {
             refusal = Some(format!("nl: unrecognized option '{arg}'\n"));
             break;
         }
-        inputs.push(if arg == "-" { TextInput::Stdin } else { TextInput::File(arg.to_string()) });
+        inputs.push(if arg == "-" {
+            TextInput::Stdin
+        } else {
+            TextInput::File(arg.to_string())
+        });
         index += 1;
     }
     if inputs.is_empty() && refusal.is_none() {
         inputs.push(TextInput::Stdin);
     }
-    NlPlan { number_all, inputs, refusal }
+    NlPlan {
+        number_all,
+        inputs,
+        refusal,
+    }
 }
 
 /// One `comm` input plus the two-deep line history GNU keeps for it.
@@ -629,15 +668,21 @@ enum TextLines {
 
 impl TextLines {
     fn read(
-        filesystem: &FileSystem, cwd: &Path, input: &TextInput,
+        filesystem: &FileSystem,
+        cwd: &Path,
+        input: &TextInput,
     ) -> Result<Result<Self, OperandFailure>, FlintError> {
         match input {
             TextInput::Stdin => Ok(Ok(Self::Stdin)),
             TextInput::File(path) => text_coreutils::read_input(filesystem, cwd, Some(path), &[])
-                .map(|result| result.map(|bytes| {
-                    let records: Vec<_> = text_coreutils::byte_records(&bytes).map(<[u8]>::to_vec).collect();
-                    Self::File(records.into_iter())
-                })),
+                .map(|result| {
+                    result.map(|bytes| {
+                        let records: Vec<_> = text_coreutils::byte_records(&bytes)
+                            .map(<[u8]>::to_vec)
+                            .collect();
+                        Self::File(records.into_iter())
+                    })
+                }),
         }
     }
 
@@ -653,7 +698,13 @@ impl CommInput {
     fn new<'a>(mut lines: TextLines, stdin: &mut impl Iterator<Item = &'a [u8]>) -> Self {
         // GNU does not order-check the opening read.
         let current = lines.next(stdin);
-        Self { lines, current, previous: None, before_previous: None, warned: false }
+        Self {
+            lines,
+            current,
+            previous: None,
+            before_previous: None,
+            warned: false,
+        }
     }
 
     fn advance<'a>(&mut self, stdin: &mut impl Iterator<Item = &'a [u8]>) {
@@ -678,7 +729,9 @@ fn order_disordered(mode: OrderCheck, seen_unpairable: bool, input: &CommInput) 
     if mode == OrderCheck::Default && !seen_unpairable {
         return false;
     }
-    let (Some(previous), Some(current)) = input.check_pair() else { return false };
+    let (Some(previous), Some(current)) = input.check_pair() else {
+        return false;
+    };
     // Byte order, matching memcmp2 rather than locale collation.
     previous > current
 }
@@ -761,7 +814,10 @@ fn run_comm(
                 continue;
             }
             inputs[index].warned = true;
-            stderr.push_str(&format!("comm: file {} is not in sorted order\n", index + 1));
+            stderr.push_str(&format!(
+                "comm: file {} is not in sorted order\n",
+                index + 1
+            ));
             // --check-order makes the first disorder fatal, which is why the
             // trailing "input is not in sorted order" never appears for it.
             if plan.order_check == OrderCheck::Always {
@@ -821,7 +877,9 @@ fn run_paste(
             let mut position = 0;
             while let Some(line) = column.next(&mut shared) {
                 if position > 0 {
-                    result.stdout.extend_from_slice(separator_at(&plan.delimiters, position - 1).as_bytes());
+                    result
+                        .stdout
+                        .extend_from_slice(separator_at(&plan.delimiters, position - 1).as_bytes());
                 }
                 result.stdout.extend(line);
                 position += 1;
@@ -927,7 +985,6 @@ impl TextInput {
         }
     }
 }
-
 
 /// When `comm` reports disordered input.
 ///
@@ -1109,7 +1166,11 @@ pub(crate) struct MvPlan {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DiffMode { Normal, Unified, Brief }
+pub(crate) enum DiffMode {
+    Normal,
+    Unified,
+    Brief,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiffPlan {
@@ -1304,37 +1365,37 @@ pub(crate) fn interpret_builtin_effects_with_shell(
 ) -> Result<BuiltinEffects, FlintError> {
     let mut effects = BuiltinEffects::default();
     match name {
-        "cd" => {
-            match args {
-                [] if home.is_none() => effects.cd_failure = Some((1, "cd: HOME not set\n")),
-                [arg] if arg == "-" && oldpwd.is_none() => {
-                    effects.cd_failure = Some((1, "cd: OLDPWD not set\n"));
-                }
-                [arg] if arg.is_empty() => effects.cd_failure = Some((1, "cd: null directory\n")),
-                [_, _, ..] => effects.cd_failure = Some((2, "cd: too many arguments\n")),
-                _ => {
-                    let (target, print) = match args {
-                        [] => (home.expect("checked HOME"), false),
-                        [arg] if arg == "-" => (oldpwd.expect("checked OLDPWD"), true),
-                        [arg] => (arg.as_str(), false),
-                        _ => unreachable!("checked operand count"),
-                    };
-                    let read_target = if target.is_empty() { "." } else { target };
-                    effects.reads.push(read_target.to_owned());
-                    effects.cd_target = Some(target.to_owned());
-                    effects.cd_print_destination = print;
-                }
+        "cd" => match args {
+            [] if home.is_none() => effects.cd_failure = Some((1, "cd: HOME not set\n")),
+            [arg] if arg == "-" && oldpwd.is_none() => {
+                effects.cd_failure = Some((1, "cd: OLDPWD not set\n"));
             }
-        }
+            [arg] if arg.is_empty() => effects.cd_failure = Some((1, "cd: null directory\n")),
+            [_, _, ..] => effects.cd_failure = Some((2, "cd: too many arguments\n")),
+            _ => {
+                let (target, print) = match args {
+                    [] => (home.expect("checked HOME"), false),
+                    [arg] if arg == "-" => (oldpwd.expect("checked OLDPWD"), true),
+                    [arg] => (arg.as_str(), false),
+                    _ => unreachable!("checked operand count"),
+                };
+                let read_target = if target.is_empty() { "." } else { target };
+                effects.reads.push(read_target.to_owned());
+                effects.cd_target = Some(target.to_owned());
+                effects.cd_print_destination = print;
+            }
+        },
         "cat" => {
             let plan = parse_cat_plan(args)?;
             // Only REAL filesystem operands are declared for authorization.
             // `-` and `/dev/null` are inputs the runtime already holds; giving
             // them a filesystem grant would authorize a path nothing reads.
-            effects.reads.extend(plan.inputs.iter().filter_map(|input| match input {
-                CatInput::File(path) => Some(path.clone()),
-                CatInput::Stdin | CatInput::Empty => None,
-            }));
+            effects
+                .reads
+                .extend(plan.inputs.iter().filter_map(|input| match input {
+                    CatInput::File(path) => Some(path.clone()),
+                    CatInput::Stdin | CatInput::Empty => None,
+                }));
             effects.cat_plan = Some(plan);
         }
         "head" | "tail" => {
@@ -1343,7 +1404,12 @@ pub(crate) fn interpret_builtin_effects_with_shell(
             // multi-operand refusal, so authorization runs first and a
             // denied operand outranks the refusal (D-17). The refusal
             // itself is deferred to execution, which reads no bytes.
-            effects.reads.extend(plan.paths.iter().filter(|p| text_coreutils::real_path(p)).cloned());
+            effects.reads.extend(
+                plan.paths
+                    .iter()
+                    .filter(|p| text_coreutils::real_path(p))
+                    .cloned(),
+            );
             if plan.paths.len() > 1 {
                 plan.refusal = Some("head/tail with multiple files".to_string());
             }
@@ -1415,7 +1481,9 @@ pub(crate) fn interpret_builtin_effects_with_shell(
                 if options && arg.len() > 1 && arg.starts_with('-') {
                     // Column selectors may be bundled, as in `-12`.
                     if name == "comm"
-                        && arg[1..].bytes().all(|byte| matches!(byte, b'1' | b'2' | b'3'))
+                        && arg[1..]
+                            .bytes()
+                            .all(|byte| matches!(byte, b'1' | b'2' | b'3'))
                     {
                         for byte in arg[1..].bytes() {
                             match byte {
@@ -1439,7 +1507,11 @@ pub(crate) fn interpret_builtin_effects_with_shell(
             }
             // A rejected argv declares no reads: execution refuses before any
             // operand is opened, so authorization and dispatch agree.
-            let reads = if refusal.is_some() { Vec::new() } else { declared_text_reads(&inputs) };
+            let reads = if refusal.is_some() {
+                Vec::new()
+            } else {
+                declared_text_reads(&inputs)
+            };
             match name {
                 "comm" => {
                     if refusal.is_none() && inputs.len() != 2 {
@@ -1460,8 +1532,12 @@ pub(crate) fn interpret_builtin_effects_with_shell(
                         inputs.push(TextInput::Stdin);
                     }
                     effects.reads.extend(reads);
-                    effects.paste_plan =
-                        Some(PastePlan { serial, delimiters, inputs, refusal });
+                    effects.paste_plan = Some(PastePlan {
+                        serial,
+                        delimiters,
+                        inputs,
+                        refusal,
+                    });
                 }
                 _ => {
                     effects.reads.extend(reads);
@@ -1471,7 +1547,12 @@ pub(crate) fn interpret_builtin_effects_with_shell(
         }
         "wc" => {
             let plan = text_coreutils::parse_wc(args)?;
-            effects.reads.extend(plan.paths.iter().filter(|p| text_coreutils::real_path(p)).cloned());
+            effects.reads.extend(
+                plan.paths
+                    .iter()
+                    .filter(|p| text_coreutils::real_path(p))
+                    .cloned(),
+            );
             effects.wc_plan = Some(plan);
         }
         "diff" => {
@@ -1519,7 +1600,12 @@ pub(crate) fn interpret_builtin_effects_with_shell(
             // multi-operand refusal, so authorization runs first and a
             // denied operand outranks the refusal (D-17). The refusal
             // itself is deferred to execution, which reads no bytes.
-            effects.reads.extend(plan.paths.iter().filter(|p| text_coreutils::real_path(p)).cloned());
+            effects.reads.extend(
+                plan.paths
+                    .iter()
+                    .filter(|p| text_coreutils::real_path(p))
+                    .cloned(),
+            );
             if plan.paths.len() > 1 {
                 plan.refusal = Some("sort with multiple files".to_string());
             }
@@ -1531,7 +1617,12 @@ pub(crate) fn interpret_builtin_effects_with_shell(
             // multi-operand refusal, so authorization runs first and a
             // denied operand outranks the refusal (D-17). The refusal
             // itself is deferred to execution, which reads no bytes.
-            effects.reads.extend(plan.paths.iter().filter(|p| text_coreutils::real_path(p)).cloned());
+            effects.reads.extend(
+                plan.paths
+                    .iter()
+                    .filter(|p| text_coreutils::real_path(p))
+                    .cloned(),
+            );
             if plan.paths.len() > 1 {
                 plan.refusal = Some("uniq with output files".to_string());
             }
@@ -1539,7 +1630,12 @@ pub(crate) fn interpret_builtin_effects_with_shell(
         }
         "grep" => {
             let plan = parse_grep_plan(args)?;
-            effects.reads.extend(plan.paths.iter().filter(|path| text_coreutils::real_path(path)).cloned());
+            effects.reads.extend(
+                plan.paths
+                    .iter()
+                    .filter(|path| text_coreutils::real_path(path))
+                    .cloned(),
+            );
             effects.grep_plan = Some(plan);
         }
         "sha256sum" | "md5sum" => {
@@ -1551,10 +1647,12 @@ pub(crate) fn interpret_builtin_effects_with_shell(
             let plan = parse_hash_plan(algorithm, args)?;
             // Same rule as `cat` (C28): pseudo-inputs are inputs the runtime
             // already holds, not filesystem paths, so they produce NO grant.
-            effects.reads.extend(plan.inputs.iter().filter_map(|input| match input {
-                HashInput::File(path) => Some(path.clone()),
-                HashInput::Stdin(_) | HashInput::Empty(_) => None,
-            }));
+            effects
+                .reads
+                .extend(plan.inputs.iter().filter_map(|input| match input {
+                    HashInput::File(path) => Some(path.clone()),
+                    HashInput::Stdin(_) | HashInput::Empty(_) => None,
+                }));
             effects.sha256_plan = Some(plan);
         }
         "ls" | "dir" => {
@@ -1586,7 +1684,9 @@ pub(crate) fn interpret_builtin_effects_with_shell(
             let plan = parse_transfer_plan(name, args)?;
             if let Some((destination, sources)) = plan.operands.split_last() {
                 if !sources.is_empty() {
-                    effects.reads.extend(sources.iter().filter(|source| !source.is_empty()).cloned());
+                    effects
+                        .reads
+                        .extend(sources.iter().filter(|source| !source.is_empty()).cloned());
                     if name == "mv" {
                         effects.deletes = effects.reads.clone();
                     }
@@ -1636,8 +1736,7 @@ pub(crate) fn interpret_builtin_effects_with_shell(
                 .cloned()
                 .collect();
             let plan = CpPlan {
-                paths: (operands.len() == 2)
-                    .then(|| (operands[0].clone(), operands[1].clone())),
+                paths: (operands.len() == 2).then(|| (operands[0].clone(), operands[1].clone())),
             };
             if let Some((source, destination)) = &plan.paths {
                 effects.reads.push(source.clone());
@@ -1654,8 +1753,7 @@ pub(crate) fn interpret_builtin_effects_with_shell(
                     || (arg.starts_with('-') && arg != "-" && arg[1..].contains(['r', 'R']))
             });
             let force = args.iter().any(|arg| {
-                arg == "--force"
-                    || (arg.starts_with('-') && arg != "-" && arg[1..].contains('f'))
+                arg == "--force" || (arg.starts_with('-') && arg != "-" && arg[1..].contains('f'))
             });
             let paths: Vec<String> = args
                 .iter()
@@ -1663,14 +1761,23 @@ pub(crate) fn interpret_builtin_effects_with_shell(
                 .cloned()
                 .collect();
             effects.deletes = paths.clone();
-            effects.del_plan = Some(DelPlan { recursive, force, paths });
+            effects.del_plan = Some(DelPlan {
+                recursive,
+                force,
+                paths,
+            });
         }
         // C56: `findstr` is an owned grep shim; /I -> -i and /N -> -n are
         // translated before grep's parser runs (CD a10-b4).
         "findstr" => {
             let translated = findstr_to_grep_args(args);
             let plan = parse_grep_plan(&translated)?;
-            effects.reads.extend(plan.paths.iter().filter(|path| text_coreutils::real_path(path)).cloned());
+            effects.reads.extend(
+                plan.paths
+                    .iter()
+                    .filter(|path| text_coreutils::real_path(path))
+                    .cloned(),
+            );
             effects.grep_plan = Some(plan);
         }
         "find" => {
@@ -1692,7 +1799,9 @@ pub(crate) fn interpret_builtin_effects_with_shell(
         "stat" => {
             if args.first().is_some_and(|arg| arg == "-c") {
                 // Preserve the refusal boundary for format operands.
-                effects.reads.extend(args.last().filter(|arg| arg.as_str() != "-c").cloned());
+                effects
+                    .reads
+                    .extend(args.last().filter(|arg| arg.as_str() != "-c").cloned());
             } else {
                 let mut options = true;
                 for arg in args {
@@ -1721,7 +1830,9 @@ pub(crate) fn interpret_builtin_effects_with_shell(
                 if let Some(file) = &invocation.file {
                     effects.writes.push(file.clone());
                     if !invocation.plan.backup_suffix.is_empty() {
-                        effects.writes.push(format!("{file}{}", invocation.plan.backup_suffix));
+                        effects
+                            .writes
+                            .push(format!("{file}{}", invocation.plan.backup_suffix));
                     }
                 }
             }
@@ -1853,14 +1964,25 @@ fn parse_seq_plan(args: &[String]) -> Result<SeqPlan, FlintError> {
 /// byte size and kind on one tab-separated line, the mtime as RFC 3339 in
 /// UTC, and the read-only attribute as the Access line.
 fn render_stat(name: &str, metadata: &std::fs::Metadata) -> String {
-    let kind = if metadata.is_dir() { "directory" } else { "regular file" };
+    let kind = if metadata.is_dir() {
+        "directory"
+    } else {
+        "regular file"
+    };
     let modified = metadata
         .modified()
         .ok()
         .map(|m| chrono::DateTime::<chrono::Utc>::from(m).to_rfc3339())
         .unwrap_or_else(|| "unknown".to_string());
-    let access = if metadata.permissions().readonly() { "read-only" } else { "read-write" };
-    format!("  File: {name}\n  Size: {}\t{kind}\nModify: {modified}\nAccess: {access}\n", metadata.len())
+    let access = if metadata.permissions().readonly() {
+        "read-only"
+    } else {
+        "read-write"
+    };
+    format!(
+        "  File: {name}\n  Size: {}\t{kind}\nModify: {modified}\nAccess: {access}\n",
+        metadata.len()
+    )
 }
 
 pub(crate) fn parse_timeout_plan(args: &[String]) -> Result<TimeoutPlan, FlintError> {
@@ -2094,8 +2216,11 @@ fn gnu_regex_to_rust(command: &str, pattern: &str, extended: bool) -> Result<Str
                 }
                 // GNU grep has only these letter escapes. Do not leak Rust
                 // syntax (\d, \r, \p, \A, etc.) into its BRE/ERE dialect.
-                x if x.is_alphanumeric() && !matches!(x, 'w' | 'W' | 's' | 'S' | 'b' | 'B')
-                        && !(command == "sed" && matches!(x, 'a' | 'f' | 'n' | 'r' | 't' | 'v' | 'x')) => {
+                x if x.is_alphanumeric()
+                    && !matches!(x, 'w' | 'W' | 's' | 'S' | 'b' | 'B')
+                    && !(command == "sed"
+                        && matches!(x, 'a' | 'f' | 'n' | 'r' | 't' | 'v' | 'x')) =>
+                {
                     out.push_str(&regex::escape(&x.to_string()));
                     branch_start = false;
                 }
@@ -2212,7 +2337,9 @@ fn grep_regex_spans<'a>(regex: &Regex, raw: &'a [u8]) -> Vec<&'a [u8]> {
             boundaries[view] = original;
         }
     }
-    matches.map(|span| &raw[boundaries[span.start()]..boundaries[span.end()]]).collect()
+    matches
+        .map(|span| &raw[boundaries[span.start()]..boundaries[span.end()]])
+        .collect()
 }
 
 fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
@@ -2312,7 +2439,9 @@ fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
         } else if let Some(rest) = value.strip_prefix("--context=") {
             symmetric = Some(parse_grep_count(rest, "--context")?);
         } else if matches!(value, "--before-context" | "--after-context" | "--context") {
-            let raw_count = args.get(index + 1).ok_or_else(|| grep_flag_refusal(value))?;
+            let raw_count = args
+                .get(index + 1)
+                .ok_or_else(|| grep_flag_refusal(value))?;
             let count = Some(parse_grep_count(raw_count, value)?);
             match value {
                 "--before-context" => before = count,
@@ -2331,9 +2460,15 @@ fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
                     'n' => plan.number = true,
                     'i' => plan.insensitive = true,
                     'v' => plan.invert = true,
-                    'E' => { plan.extended = true; plan.fixed = false; },
+                    'E' => {
+                        plan.extended = true;
+                        plan.fixed = false;
+                    }
                     'F' => plan.fixed = true,
-                    'G' => { plan.extended = false; plan.fixed = false; },
+                    'G' => {
+                        plan.extended = false;
+                        plan.fixed = false;
+                    }
                     'R' => {
                         plan.recursive = true;
                         plan.follow_links = true;
@@ -2360,9 +2495,7 @@ fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
                             match args.get(index + 1) {
                                 Some(next) => match next.parse::<usize>() {
                                     Ok(count) => (count, true),
-                                    Err(_) => {
-                                        return Err(grep_count_refusal(&format!("-{flag}")))
-                                    }
+                                    Err(_) => return Err(grep_count_refusal(&format!("-{flag}"))),
                                 },
                                 None => return Err(grep_flag_refusal(value)),
                             }
@@ -2410,10 +2543,7 @@ fn parse_grep_plan(args: &[String]) -> Result<GrepPlan, FlintError> {
 /// The single-operand restriction that used to live here ("accepts one file or
 /// stdin") was the divergence C33 closed: the reference digests every operand
 /// it can read, in argument order.
-fn parse_hash_plan(
-    algorithm: HashAlgorithm,
-    args: &[String],
-) -> Result<HashPlan, FlintError> {
+fn parse_hash_plan(algorithm: HashAlgorithm, args: &[String]) -> Result<HashPlan, FlintError> {
     let mut inputs = Vec::new();
     let mut options = true;
     for arg in args {
@@ -2519,14 +2649,16 @@ fn parse_touch_stamp(raw: &str) -> Result<std::time::SystemTime, FlintError> {
     };
     if !digits.chars().all(|ch| ch.is_ascii_digit())
         || !matches!(digits.len(), 8 | 10 | 12)
-        || seconds.is_some_and(|value| value.len() != 2 || !value.chars().all(|ch| ch.is_ascii_digit()))
+        || seconds
+            .is_some_and(|value| value.len() != 2 || !value.chars().all(|ch| ch.is_ascii_digit()))
     {
         return Err(FlintError::new(
             ErrorCode::ExecutionFailed,
             format!("touch: invalid date format '{raw}'"),
         ));
     }
-    let number = |start: usize, length: usize| digits[start..start + length].parse::<u32>().unwrap();
+    let number =
+        |start: usize, length: usize| digits[start..start + length].parse::<u32>().unwrap();
     let (year, offset) = match digits.len() {
         8 => (chrono::Local::now().year(), 0),
         10 => {
@@ -2539,7 +2671,9 @@ fn parse_touch_stamp(raw: &str) -> Result<std::time::SystemTime, FlintError> {
     let day = number(offset + 2, 2);
     let hour = number(offset + 4, 2);
     let minute = number(offset + 6, 2);
-    let second = seconds.map(|value| value.parse::<u32>().unwrap()).unwrap_or(0);
+    let second = seconds
+        .map(|value| value.parse::<u32>().unwrap())
+        .unwrap_or(0);
     use chrono::Datelike;
     let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)
         .and_then(|date| date.and_hms_opt(hour, minute, second))
@@ -2550,9 +2684,9 @@ fn parse_touch_stamp(raw: &str) -> Result<std::time::SystemTime, FlintError> {
             )
         })?;
     match Local.from_local_datetime(&naive) {
-        chrono::LocalResult::Single(value) | chrono::LocalResult::Ambiguous(value, _) => {
-            Ok(std::time::SystemTime::from(value.with_timezone(&chrono::Utc)))
-        }
+        chrono::LocalResult::Single(value) | chrono::LocalResult::Ambiguous(value, _) => Ok(
+            std::time::SystemTime::from(value.with_timezone(&chrono::Utc)),
+        ),
         chrono::LocalResult::None => Err(FlintError::new(
             ErrorCode::ExecutionFailed,
             format!("touch: invalid date format '{raw}'"),
@@ -2669,7 +2803,11 @@ fn parse_du_plan(args: &[String]) -> Result<DuPlan, FlintError> {
     if targets.is_empty() {
         targets.push(".".into());
     }
-    Ok(DuPlan { targets, summarize, human_readable })
+    Ok(DuPlan {
+        targets,
+        summarize,
+        human_readable,
+    })
 }
 
 fn parse_test_plan(name: &str, args: &[String]) -> Result<TestPlan, FlintError> {
@@ -2711,7 +2849,10 @@ fn parse_test_plan(name: &str, args: &[String]) -> Result<TestPlan, FlintError> 
             })
         }
         [left, operator, right]
-            if matches!(operator.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") =>
+            if matches!(
+                operator.as_str(),
+                "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+            ) =>
         {
             Ok(TestPlan::Numeric {
                 left: left
@@ -2755,6 +2896,110 @@ fn dirname_operands(args: &[String]) -> Result<Vec<&str>, FlintError> {
     Ok(operands)
 }
 
+/// Pure string path operations must understand explicitly Windows-spelled
+/// operands on Unix too. Do not use this for filesystem access or authority.
+/// Ambiguous relative names retain native Path semantics.
+fn windows_lexical_parts(name: &str) -> Option<(&str, &str)> {
+    fn sep(b: u8) -> bool {
+        matches!(b, b'/' | b'\\')
+    }
+    fn drive(s: &[u8]) -> bool {
+        s.len() >= 2 && s[0].is_ascii_alphabetic() && s[1] == b':'
+    }
+    let bytes = name.as_bytes();
+    let (prefix, unc) = if drive(bytes) {
+        (2, false)
+    } else if bytes.starts_with(b"\\\\?\\") && drive(&bytes[4..]) {
+        (6, false)
+    } else if bytes.starts_with(b"\\\\?\\")
+        && bytes
+            .get(4..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"UNC\\"))
+    {
+        (8, true)
+    } else if bytes.starts_with(b"\\\\") {
+        (2, true)
+    } else {
+        return None;
+    };
+    let mut root = prefix;
+    if unc {
+        // The server and share together are the volume prefix, never a basename.
+        for _ in 0..2 {
+            let start = root;
+            while root < bytes.len() && !sep(bytes[root]) {
+                root += 1;
+            }
+            if root == start {
+                return None;
+            }
+            if root < bytes.len() {
+                root += 1;
+            }
+        }
+    } else if bytes.get(root).is_some_and(|b| sep(*b)) {
+        root += 1;
+    }
+    let rooted = unc || root > prefix;
+    let mut end = bytes.len();
+    loop {
+        while end > root && sep(bytes[end - 1]) {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > root && !sep(bytes[start - 1]) {
+            start -= 1;
+        }
+        let leaf = &name[start..end];
+        if leaf == "." && start > root {
+            end = start;
+            continue;
+        }
+        if leaf.is_empty() {
+            return Some(("", if rooted { &name[..root] } else { "." }));
+        }
+        let mut parent_end = start;
+        while parent_end > root && sep(bytes[parent_end - 1]) {
+            parent_end -= 1;
+        }
+        let parent = if parent_end == 0 {
+            "."
+        } else {
+            &name[..parent_end]
+        };
+        return Some((if matches!(leaf, "." | "..") { "" } else { leaf }, parent));
+    }
+}
+
+fn lexical_basename(name: &str) -> &str {
+    if let Some((base, _)) = windows_lexical_parts(name) {
+        base
+    } else {
+        Path::new(name)
+            .file_name()
+            .and_then(|part| part.to_str())
+            .unwrap_or_default()
+    }
+}
+
+fn lexical_dirname(name: &str) -> &str {
+    if let Some((_, parent)) = windows_lexical_parts(name) {
+        return parent;
+    }
+    let path = Path::new(name);
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            if path.has_root() && path.parent().is_none() {
+                path
+            } else {
+                Path::new(".")
+            }
+        })
+        .to_str()
+        .unwrap_or(".")
+}
+
 fn dirname(args: &[String], cwd: &Path) -> Result<BuiltinOutput, FlintError> {
     let operands = dirname_operands(args)?;
     if operands.is_empty() {
@@ -2766,18 +3011,7 @@ fn dirname(args: &[String], cwd: &Path) -> Result<BuiltinOutput, FlintError> {
     }
     let mut out = String::new();
     for operand in operands {
-        let path = Path::new(operand);
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| {
-                if path.has_root() && path.parent().is_none() {
-                    path
-                } else {
-                    Path::new(".")
-                }
-            });
-        out.push_str(&parent.to_string_lossy());
+        out.push_str(lexical_dirname(operand));
         out.push('\n');
     }
     Ok(output(out.into_bytes(), 0, cwd))
@@ -2827,11 +3061,7 @@ impl OperandFailure {
 /// The shared read-path classifier: does this operand name something a
 /// builtin can read? Existence and kind come from metadata; the read itself
 /// can still fail (`Unreadable`).
-fn classify_operand(
-    filesystem: &FileSystem,
-    cwd: &Path,
-    path: &str,
-) -> Result<(), OperandFailure> {
+fn classify_operand(filesystem: &FileSystem, cwd: &Path, path: &str) -> Result<(), OperandFailure> {
     match filesystem.metadata(cwd, Path::new(path)) {
         Ok(metadata) if metadata.is_dir() => Err(OperandFailure::IsDirectory),
         Ok(_) => Ok(()),
@@ -2855,10 +3085,23 @@ fn hash_line(algorithm: HashAlgorithm, bytes: &[u8], label: &str) -> String {
 
 /// The failed-operand result: diagnostic on stderr, nonzero status, script
 /// continues. Message shapes are embedded's (`operand_failure`).
-fn operand_failure(command: &str, name: &str, failure: OperandFailure, cwd: &Path) -> BuiltinOutput {
+fn operand_failure(
+    command: &str,
+    name: &str,
+    failure: OperandFailure,
+    cwd: &Path,
+) -> BuiltinOutput {
     let (message, code) = match (command, &failure) {
-        ("head" | "tail", OperandFailure::Missing | OperandFailure::NotADirectory | OperandFailure::PermissionDenied) => (
-            format!("{command}: cannot open '{name}' for reading: {}\n", failure.reason()),
+        (
+            "head" | "tail",
+            OperandFailure::Missing
+            | OperandFailure::NotADirectory
+            | OperandFailure::PermissionDenied,
+        ) => (
+            format!(
+                "{command}: cannot open '{name}' for reading: {}\n",
+                failure.reason()
+            ),
             1,
         ),
         ("head" | "tail", _) => (
@@ -2949,7 +3192,11 @@ fn printf_integer(value: &str) -> (i64, Option<&'static str>) {
 
     let out_of_range = overflow || number > limit;
     let number = if out_of_range {
-        if negative { i64::MIN } else { i64::MAX }
+        if negative {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
     } else if negative && number == limit {
         i64::MIN
     } else if negative {
@@ -3026,15 +3273,17 @@ fn printf_bytes(format: &str, values: &[String]) -> Result<(Vec<u8>, Vec<u8>, i3
                                 out.extend(number.to_string().as_bytes());
                                 if let Some(error) = error {
                                     status = 1;
-                                    stderr.extend(
-                                        format!("printf: {value}: {error}\n").as_bytes(),
-                                    );
+                                    stderr.extend(format!("printf: {value}: {error}\n").as_bytes());
                                 }
                             }
                             None => out.push(b'0'),
                         },
                         'c' => {
-                            out.push(value.and_then(|value| value.as_bytes().first().copied()).unwrap_or(0));
+                            out.push(
+                                value
+                                    .and_then(|value| value.as_bytes().first().copied())
+                                    .unwrap_or(0),
+                            );
                         }
                         _ => unreachable!(),
                     }
@@ -3118,7 +3367,9 @@ fn mutation_operand_reason(error: &FlintError) -> Option<&'static str> {
 }
 
 fn record_mutation_operand(
-    result: &mut BuiltinOutput, attempted: Result<PathBuf, FlintError>, diagnostic: &str,
+    result: &mut BuiltinOutput,
+    attempted: Result<PathBuf, FlintError>,
+    diagnostic: &str,
 ) -> Result<(), FlintError> {
     match attempted {
         Ok(path) => result.mutations.push(path),
@@ -3130,9 +3381,13 @@ fn record_mutation_operand(
                     diagnostic.to_owned()
                 };
                 result.code = 1;
-                result.stderr.extend_from_slice(format!("{diagnostic}: {reason}\n").as_bytes());
+                result
+                    .stderr
+                    .extend_from_slice(format!("{diagnostic}: {reason}\n").as_bytes());
             } else {
-                error.partial_mutations.extend(result.mutations.iter().cloned());
+                error
+                    .partial_mutations
+                    .extend(result.mutations.iter().cloned());
                 return Err(error);
             }
         }
@@ -3197,10 +3452,7 @@ fn run_transfer(
         }
         let source_path = Path::new(source);
         if command == "mv" && !*directory && source == destination {
-            if filesystem
-                .entry_metadata(cwd, source_path)
-                .is_ok()
-            {
+            if filesystem.entry_metadata(cwd, source_path).is_ok() {
                 result.code = 1;
                 result.stderr.extend_from_slice(
                     format!("mv: '{source}' and '{destination}' are the same file\n").as_bytes(),
@@ -3319,9 +3571,7 @@ pub(crate) fn run_builtin_interruptible(
     cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     match name {
-        ":" | "true" | "false" => {
-            Ok(output(Vec::new(), if name == "false" { 1 } else { 0 }, cwd))
-        }
+        ":" | "true" | "false" => Ok(output(Vec::new(), if name == "false" { 1 } else { 0 }, cwd)),
         "echo" => {
             let suppress_newline = args.first().map(String::as_str) == Some("-n");
             let values = if suppress_newline { &args[1..] } else { args };
@@ -3343,7 +3593,11 @@ pub(crate) fn run_builtin_interruptible(
             // D-13 ignores operands; `-P` is the one stateful distinction,
             // resolving a logical cwd through the filesystem for display.
             let path = if args.first().map(String::as_str) == Some("-P") {
-                filesystem.resolve_existing(cwd, Path::new("."), crate::filesystem::EffectKind::Read)?
+                filesystem.resolve_existing(
+                    cwd,
+                    Path::new("."),
+                    crate::filesystem::EffectKind::Read,
+                )?
             } else {
                 effects
                     .pwd_logical_cwd
@@ -3358,21 +3612,24 @@ pub(crate) fn run_builtin_interruptible(
                 result.stderr.extend_from_slice(diagnostic.as_bytes());
                 return Ok(result);
             }
-            let target = effects
-                .cd_target
-                .as_deref()
-                .unwrap_or(".");
+            let target = effects.cd_target.as_deref().unwrap_or(".");
             // D-14: `cd ''` is rejected as a null directory before the
             // filesystem is touched, and the message names no operand -- there
             // is not one to name.
             if target.is_empty() && args.first().is_some_and(String::is_empty) {
-                return Ok(operand_failure("cd", target, OperandFailure::NullDirectory, cwd));
+                return Ok(operand_failure(
+                    "cd",
+                    target,
+                    OperandFailure::NullDirectory,
+                    cwd,
+                ));
             }
             let path_target = if target.is_empty() { "." } else { target };
             // Virtual I/O devices cannot become a working directory.
             let virtual_path = path_target.replace('\\', "/").to_ascii_lowercase();
             if virtual_path.starts_with("/dev/") {
-                let normalized = PathBuf::from(path_target.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let normalized =
+                    PathBuf::from(path_target.replace('/', std::path::MAIN_SEPARATOR_STR));
                 let declared_absent = if normalized.is_absolute() {
                     normalized
                 } else {
@@ -3428,17 +3685,23 @@ pub(crate) fn run_builtin_interruptible(
             // resolve failures are classified by the OS failure the layer
             // carried across, so a denied directory does not claim to be
             // absent and an unreadable one says why.
-            let resolved = match filesystem.resolve_existing(cwd, &plan.path, crate::filesystem::EffectKind::Read) {
+            let resolved = match filesystem.resolve_existing(
+                cwd,
+                &plan.path,
+                crate::filesystem::EffectKind::Read,
+            ) {
                 Ok(resolved) => resolved,
-                Err(error) if matches!(error.code, ErrorCode::IoDenied | ErrorCode::PolicyDenied) => return Err(error),
+                Err(error)
+                    if matches!(error.code, ErrorCode::IoDenied | ErrorCode::PolicyDenied) =>
+                {
+                    return Err(error)
+                }
                 Err(error) => {
                     let failure = match error.io_failure {
                         Some(IoFailure::PermissionDenied) => OperandFailure::PermissionDenied,
                         Some(IoFailure::NotADirectory) => OperandFailure::NotADirectory,
                         Some(IoFailure::NotFound) => OperandFailure::Missing,
-                        Some(_) | None => {
-                            OperandFailure::Unreadable(error.message.clone())
-                        }
+                        Some(_) | None => OperandFailure::Unreadable(error.message.clone()),
                     };
                     return Ok(operand_failure("cd", target, failure, cwd));
                 }
@@ -3506,7 +3769,16 @@ pub(crate) fn run_builtin_interruptible(
             result.stderr = stderr;
             Ok(result)
         }
-        "head" | "tail" => text_coreutils::head_tail(name, effects.head_tail_plan.as_ref().expect("head/tail interpretation"), filesystem, cwd, input),
+        "head" | "tail" => text_coreutils::head_tail(
+            name,
+            effects
+                .head_tail_plan
+                .as_ref()
+                .expect("head/tail interpretation"),
+            filesystem,
+            cwd,
+            input,
+        ),
         "nl" => {
             let plan = effects.nl_plan.as_ref().expect("nl interpretation");
             if let Some(message) = &plan.refusal {
@@ -3530,7 +3802,9 @@ pub(crate) fn run_builtin_interruptible(
                         result.stdout.extend_from_slice(b"       \n");
                     } else {
                         number += 1;
-                        result.stdout.extend_from_slice(format!("{number:>6}\t").as_bytes());
+                        result
+                            .stdout
+                            .extend_from_slice(format!("{number:>6}\t").as_bytes());
                         result.stdout.extend(line);
                         result.stdout.push(b'\n');
                     }
@@ -3560,11 +3834,17 @@ pub(crate) fn run_builtin_interruptible(
             run_rev(plan, filesystem, cwd, input)
         }
         "wc" => text_coreutils::wc(
-            effects.wc_plan.as_ref().expect("wc interpretation"), filesystem, cwd, input,
+            effects.wc_plan.as_ref().expect("wc interpretation"),
+            filesystem,
+            cwd,
+            input,
             effects.stdin_is_file,
         ),
         "diff" => text_coreutils::diff_files(
-            effects.diff_plan.as_ref().expect("diff interpretation"), filesystem, cwd, input,
+            effects.diff_plan.as_ref().expect("diff interpretation"),
+            filesystem,
+            cwd,
+            input,
         ),
         "cut" => {
             let plan = effects.cut_plan.as_ref().expect("cut interpretation");
@@ -3586,29 +3866,53 @@ pub(crate) fn run_builtin_interruptible(
                 FlintError::new(ErrorCode::InternalError, "du traversal was not authorized")
             })?;
             if plan.targets.len() != snapshot.targets.len() {
-                return Err(FlintError::new(ErrorCode::InternalError, "du traversal does not match its targets"));
+                return Err(FlintError::new(
+                    ErrorCode::InternalError,
+                    "du traversal does not match its targets",
+                ));
             }
             let mut out = String::new();
             for (target, snapshot) in plan.targets.iter().zip(&snapshot.targets) {
                 let display = target.trim_end_matches(['/', '\\']);
                 if snapshot.display != display {
-                    return Err(FlintError::new(ErrorCode::InternalError, "du traversal target changed after authorization"));
+                    return Err(FlintError::new(
+                        ErrorCode::InternalError,
+                        "du traversal target changed after authorization",
+                    ));
                 }
                 if plan.summarize || !snapshot.is_directory {
-                    let size = if plan.human_readable { human_size(snapshot.bytes) } else { snapshot.bytes.div_ceil(1024).to_string() };
+                    let size = if plan.human_readable {
+                        human_size(snapshot.bytes)
+                    } else {
+                        snapshot.bytes.div_ceil(1024).to_string()
+                    };
                     out.push_str(&format!("{size}\t{display}\n"));
                 } else {
                     for entry in &snapshot.entries_postorder {
                         if entry.is_directory {
-                            out.push_str(&format!("{}\t{}\n", entry.bytes.div_ceil(1024), entry.display));
+                            out.push_str(&format!(
+                                "{}\t{}\n",
+                                entry.bytes.div_ceil(1024),
+                                entry.display
+                            ));
                         }
                     }
                 }
             }
             Ok(output(out.into_bytes(), 0, cwd))
         }
-        "sort" => text_coreutils::sort(effects.sort_plan.as_ref().expect("sort interpretation"), filesystem, cwd, input),
-        "uniq" => text_coreutils::uniq(effects.uniq_plan.as_ref().expect("uniq interpretation"), filesystem, cwd, input),
+        "sort" => text_coreutils::sort(
+            effects.sort_plan.as_ref().expect("sort interpretation"),
+            filesystem,
+            cwd,
+            input,
+        ),
+        "uniq" => text_coreutils::uniq(
+            effects.uniq_plan.as_ref().expect("uniq interpretation"),
+            filesystem,
+            cwd,
+            input,
+        ),
         "grep" | "findstr" => {
             let plan = effects.grep_plan.as_ref().expect("grep interpretation");
             let pattern = match &plan.pattern {
@@ -3616,7 +3920,11 @@ pub(crate) fn run_builtin_interruptible(
                 // Embedded: a missing pattern is a shell result, not a
                 // refusal (`grep: missing pattern`, status 1).
                 None => {
-                    return Ok(output_with_stderr(b"grep: missing pattern\n".to_vec(), 1, cwd))
+                    return Ok(output_with_stderr(
+                        b"grep: missing pattern\n".to_vec(),
+                        1,
+                        cwd,
+                    ))
                 }
             };
             let regex = if plan.fixed {
@@ -3637,7 +3945,11 @@ pub(crate) fn run_builtin_interruptible(
                     )
                 })?)
             };
-            let fixed_needle = if plan.insensitive { pattern.to_ascii_lowercase() } else { pattern.clone() };
+            let fixed_needle = if plan.insensitive {
+                pattern.to_ascii_lowercase()
+            } else {
+                pattern.clone()
+            };
             let line_matches = |line: &[u8]| -> bool {
                 let text = String::from_utf8_lossy(line);
                 let matched = if let Some(re) = &regex {
@@ -3691,24 +4003,34 @@ pub(crate) fn run_builtin_interruptible(
                         let (label, bytes) = if path == "/dev/null" {
                             (path.as_str(), Vec::new())
                         } else {
-                            ("(standard input)", std::mem::take(&mut unread_stdin).to_vec())
+                            (
+                                "(standard input)",
+                                std::mem::take(&mut unread_stdin).to_vec(),
+                            )
                         };
                         sources.push(GrepSource {
-                            display: Some(label.into()), binary_name: label.into(),
-                            stdin: path != "/dev/null", bytes,
+                            display: Some(label.into()),
+                            binary_name: label.into(),
+                            stdin: path != "/dev/null",
+                            bytes,
                         });
                         continue;
                     }
-                    let report_failure = |failure: OperandFailure| {
-                        operand_failure("grep", path, failure, cwd)
-                    };
-                    let p = match filesystem.resolve_existing(cwd, Path::new(path), crate::filesystem::EffectKind::Read) {
+                    let report_failure =
+                        |failure: OperandFailure| operand_failure("grep", path, failure, cwd);
+                    let p = match filesystem.resolve_existing(
+                        cwd,
+                        Path::new(path),
+                        crate::filesystem::EffectKind::Read,
+                    ) {
                         Ok(p) => p,
                         Err(error) => {
                             let failure = match error.io_failure {
                                 Some(IoFailure::NotFound) => OperandFailure::Missing,
                                 Some(IoFailure::NotADirectory) => OperandFailure::NotADirectory,
-                                Some(IoFailure::PermissionDenied) => OperandFailure::PermissionDenied,
+                                Some(IoFailure::PermissionDenied) => {
+                                    OperandFailure::PermissionDenied
+                                }
                                 Some(_) => OperandFailure::Unreadable(error.message),
                                 None => return Err(error),
                             };
@@ -3722,7 +4044,9 @@ pub(crate) fn run_builtin_interruptible(
                             let failure = match error.io_failure {
                                 Some(IoFailure::NotFound) => OperandFailure::Missing,
                                 Some(IoFailure::NotADirectory) => OperandFailure::NotADirectory,
-                                Some(IoFailure::PermissionDenied) => OperandFailure::PermissionDenied,
+                                Some(IoFailure::PermissionDenied) => {
+                                    OperandFailure::PermissionDenied
+                                }
                                 Some(_) => OperandFailure::Unreadable(error.message),
                                 None => return Err(error),
                             };
@@ -3737,8 +4061,10 @@ pub(crate) fn run_builtin_interruptible(
                             );
                             if counted {
                                 sources.push(GrepSource {
-                                    display: Some(path.clone()), binary_name: path.clone(),
-                                    stdin: false, bytes: Vec::new(),
+                                    display: Some(path.clone()),
+                                    binary_name: path.clone(),
+                                    stdin: false,
+                                    bytes: Vec::new(),
                                 });
                             }
                             continue;
@@ -3746,7 +4072,12 @@ pub(crate) fn run_builtin_interruptible(
                         show_names = true;
                         let prefix = path.trim_end_matches(['/', '\\']);
                         let base = prefix.rsplit(['/', '\\']).next().unwrap_or(prefix);
-                        if !plan.implicit_directory && plan.exclude_dir.iter().any(|pattern| crate::search::wildcard(pattern, base)) {
+                        if !plan.implicit_directory
+                            && plan
+                                .exclude_dir
+                                .iter()
+                                .any(|pattern| crate::search::wildcard(pattern, base))
+                        {
                             continue;
                         }
                         // CD T01/T02/T04: a recursive operand is one source
@@ -3763,15 +4094,21 @@ pub(crate) fn run_builtin_interruptible(
                             // T05: `--include` filters by basename glob.
                             if !plan.include.is_empty() {
                                 let base = relative.rsplit('/').next().unwrap_or(&relative);
-                                if !plan.include.iter().any(|pattern| {
-                                    crate::search::wildcard(pattern, base)
-                                }) {
+                                if !plan
+                                    .include
+                                    .iter()
+                                    .any(|pattern| crate::search::wildcard(pattern, base))
+                                {
                                     continue;
                                 }
                             }
                             match read_source(&entry) {
                                 Ok(bytes) => {
-                                    let display = if plan.implicit_directory { relative } else { format!("{prefix}/{relative}") };
+                                    let display = if plan.implicit_directory {
+                                        relative
+                                    } else {
+                                        format!("{prefix}/{relative}")
+                                    };
                                     sources.push(GrepSource {
                                         display: Some(display.clone()),
                                         binary_name: display,
@@ -3793,8 +4130,7 @@ pub(crate) fn run_builtin_interruptible(
                         // by basename glob exactly like walk entries; a
                         // filtered operand produces no source and no target.
                         if !plan.include.is_empty() {
-                            let base =
-                                p.file_name().and_then(|name| name.to_str()).unwrap_or("");
+                            let base = p.file_name().and_then(|name| name.to_str()).unwrap_or("");
                             if !plan
                                 .include
                                 .iter()
@@ -3811,7 +4147,10 @@ pub(crate) fn run_builtin_interruptible(
                                 bytes,
                             }),
                             Err(error) if error.io_failure.is_some() => {
-                                grep_stderr.extend(report_failure(OperandFailure::Unreadable(error.message)).stderr);
+                                grep_stderr.extend(
+                                    report_failure(OperandFailure::Unreadable(error.message))
+                                        .stderr,
+                                );
                             }
                             Err(error) => return Err(error),
                         }
@@ -3825,9 +4164,18 @@ pub(crate) fn run_builtin_interruptible(
             let mut prev_group: Option<(usize, usize)> = None;
             let mut read_window = crate::search::GrepReadWindow::new(cancel_reason);
             for (source_index, source) in sources.iter().enumerate() {
-                let crate::search::GrepSelection { lines, selected, count, binary_match } =
-                    read_window.select(&source.bytes, source.stdin,
-                        !source.stdin || effects.stdin_is_file, plan, line_matches)?;
+                let crate::search::GrepSelection {
+                    lines,
+                    selected,
+                    count,
+                    binary_match,
+                } = read_window.select(
+                    &source.bytes,
+                    source.stdin,
+                    !source.stdin || effects.stdin_is_file,
+                    plan,
+                    line_matches,
+                )?;
                 matched_any |= count > 0;
                 if counted {
                     // CD P02/P05/P08/P11/T04: `-c` prints one count per
@@ -3848,14 +4196,20 @@ pub(crate) fn run_builtin_interruptible(
                     // named like text (c5) — and its status counts FILES
                     // (c4: no match is status 1 with no output).
                     if count > 0 {
-                        let name =
-                            source.display.as_deref().unwrap_or(source.binary_name.as_str());
+                        let name = source
+                            .display
+                            .as_deref()
+                            .unwrap_or(source.binary_name.as_str());
                         out.extend_from_slice(name.as_bytes());
                         out.push(b'\n');
                     }
                     continue;
                 }
-                let display = if show_names { source.display.as_deref() } else { None };
+                let display = if show_names {
+                    source.display.as_deref()
+                } else {
+                    None
+                };
                 let emit = |out: &mut Vec<u8>, index: usize, separator, line: &[u8]| {
                     let line = crate::search::grep_record_body(line, false);
                     let mut record = |bytes: &[u8]| {
@@ -3896,7 +4250,9 @@ pub(crate) fn run_builtin_interruptible(
                     let mut groups: Vec<(usize, usize)> = Vec::new();
                     for &index in &selected {
                         let start = index.saturating_sub(plan.before);
-                        let end = index.saturating_add(plan.after).min(lines.len().saturating_sub(1));
+                        let end = index
+                            .saturating_add(plan.after)
+                            .min(lines.len().saturating_sub(1));
                         match groups.last_mut() {
                             Some(last) if start <= last.1 + 1 => last.1 = last.1.max(end),
                             _ => groups.push((start, end)),
@@ -3918,13 +4274,19 @@ pub(crate) fn run_builtin_interruptible(
                         }
                         prev_group = Some((source_index, end));
                         for (index, line) in lines.iter().enumerate().take(end + 1).skip(start) {
-                            let separator = if selected.binary_search(&index).is_ok() { b':' } else { b'-' };
+                            let separator = if selected.binary_search(&index).is_ok() {
+                                b':'
+                            } else {
+                                b'-'
+                            };
                             emit(&mut out, index, separator, line);
                         }
                     }
                 }
                 if binary_match {
-                    out.extend_from_slice(format!("Binary file {} matches\n", source.binary_name).as_bytes());
+                    out.extend_from_slice(
+                        format!("Binary file {} matches\n", source.binary_name).as_bytes(),
+                    );
                     if plan.context_requested {
                         prev_group = Some((source_index, lines.len()));
                     }
@@ -3961,8 +4323,15 @@ pub(crate) fn run_builtin_interruptible(
             // bytes a user actually asked for depended on which operand
             // happened to fail. Continuation is the tool's contract; the
             // nonzero status is what keeps it failing closed.
-            let command = if name == "md5sum" { "md5sum" } else { "sha256sum" };
-            let plan = effects.sha256_plan.as_ref().expect("checksum interpretation");
+            let command = if name == "md5sum" {
+                "md5sum"
+            } else {
+                "sha256sum"
+            };
+            let plan = effects
+                .sha256_plan
+                .as_ref()
+                .expect("checksum interpretation");
             let mut out = Vec::new();
             let mut stderr = Vec::new();
             let mut code = 0;
@@ -3978,17 +4347,19 @@ pub(crate) fn run_builtin_interruptible(
                 let path = match source {
                     None | Some(HashInput::Stdin(_)) => {
                         out.extend_from_slice(
-                            hash_line(plan.algorithm, std::mem::take(&mut unread_stdin), source.map_or("-", HashInput::label))
-                                .as_bytes(),
+                            hash_line(
+                                plan.algorithm,
+                                std::mem::take(&mut unread_stdin),
+                                source.map_or("-", HashInput::label),
+                            )
+                            .as_bytes(),
                         );
                         continue;
                     }
                     Some(HashInput::Empty(label)) => {
                         // `/dev/null` digests the EMPTY input, which is a real
                         // digest and not an error.
-                        out.extend_from_slice(
-                            hash_line(plan.algorithm, &[], label).as_bytes(),
-                        );
+                        out.extend_from_slice(hash_line(plan.algorithm, &[], label).as_bytes());
                         continue;
                     }
                     Some(HashInput::File(path)) => path,
@@ -4000,9 +4371,9 @@ pub(crate) fn run_builtin_interruptible(
                     continue;
                 }
                 match read_path(filesystem, path, cwd) {
-                    Ok(bytes) => out.extend_from_slice(
-                        hash_line(plan.algorithm, &bytes, path).as_bytes(),
-                    ),
+                    Ok(bytes) => {
+                        out.extend_from_slice(hash_line(plan.algorithm, &bytes, path).as_bytes())
+                    }
                     Err(error) => {
                         let reported = operand_failure(
                             command,
@@ -4027,17 +4398,24 @@ pub(crate) fn run_builtin_interruptible(
             let plan = effects.mkdir_plan.as_ref().expect("mkdir interpretation");
             if name == "mkdir" && plan.paths.is_empty() {
                 return Ok(output_with_stderr(
-                    b"mkdir: missing operand\nTry 'mkdir --help' for more information.\n".to_vec(), 1, cwd,
+                    b"mkdir: missing operand\nTry 'mkdir --help' for more information.\n".to_vec(),
+                    1,
+                    cwd,
                 ));
             }
             let mut result = output(Vec::new(), 0, cwd);
             for path in &plan.paths {
                 let attempted = if path.is_empty() {
-                    Err(FlintError::new(ErrorCode::ExecutionFailed, "empty path").with_io_failure(IoFailure::NotFound))
+                    Err(FlintError::new(ErrorCode::ExecutionFailed, "empty path")
+                        .with_io_failure(IoFailure::NotFound))
                 } else {
                     filesystem.create_dir(cwd, Path::new(path), plan.parents)
                 };
-                record_mutation_operand(&mut result, attempted, &format!("mkdir: cannot create directory '{path}'"))?;
+                record_mutation_operand(
+                    &mut result,
+                    attempted,
+                    &format!("mkdir: cannot create directory '{path}'"),
+                )?;
             }
             Ok(result)
         }
@@ -4045,17 +4423,30 @@ pub(crate) fn run_builtin_interruptible(
             let plan = effects.touch_plan.as_ref().expect("touch interpretation");
             if plan.paths.is_empty() {
                 return Ok(output_with_stderr(
-                    b"touch: missing file operand\nTry 'touch --help' for more information.\n".to_vec(), 1, cwd,
+                    b"touch: missing file operand\nTry 'touch --help' for more information.\n"
+                        .to_vec(),
+                    1,
+                    cwd,
                 ));
             }
             let stamp = match plan.timestamp.as_deref().map(parse_touch_stamp).transpose() {
                 Ok(stamp) => stamp,
-                Err(error) => return Ok(output_with_stderr(format!("{}\n", error.message).into_bytes(), 1, cwd)),
+                Err(error) => {
+                    return Ok(output_with_stderr(
+                        format!("{}\n", error.message).into_bytes(),
+                        1,
+                        cwd,
+                    ))
+                }
             };
             let mut result = output(Vec::new(), 0, cwd);
             for path in &plan.paths {
                 let attempted = filesystem.touch(cwd, Path::new(path), stamp);
-                record_mutation_operand(&mut result, attempted, &format!("touch: cannot touch '{path}'"))?;
+                record_mutation_operand(
+                    &mut result,
+                    attempted,
+                    &format!("touch: cannot touch '{path}'"),
+                )?;
             }
             Ok(result)
         }
@@ -4063,32 +4454,51 @@ pub(crate) fn run_builtin_interruptible(
             let plan = effects.rm_plan.as_ref().expect("rm interpretation");
             if plan.paths.is_empty() && !plan.force {
                 return Ok(output_with_stderr(
-                    b"rm: missing operand\nTry 'rm --help' for more information.\n".to_vec(), 1, cwd,
+                    b"rm: missing operand\nTry 'rm --help' for more information.\n".to_vec(),
+                    1,
+                    cwd,
                 ));
             }
             let mut result = output(Vec::new(), 0, cwd);
             for (index, path) in plan.paths.iter().enumerate() {
                 let operand = PathBuf::from(path);
-                let targets = plan.recursive_targets.get(index).map_or(std::slice::from_ref(&operand), Vec::as_slice);
+                let targets = plan
+                    .recursive_targets
+                    .get(index)
+                    .map_or(std::slice::from_ref(&operand), Vec::as_slice);
                 for target in targets.iter().rev() {
                     let attempted = if path.is_empty() {
-                        Err(FlintError::new(ErrorCode::ExecutionFailed, "empty path").with_io_failure(IoFailure::NotFound))
+                        Err(FlintError::new(ErrorCode::ExecutionFailed, "empty path")
+                            .with_io_failure(IoFailure::NotFound))
                     } else {
                         filesystem.remove_operand(cwd, target, plan.recursive)
                     };
-                    if plan.force && attempted.as_ref().is_err_and(|error| {
-                        error.code == ErrorCode::ExecutionFailed && matches!(error.io_failure, Some(IoFailure::NotFound | IoFailure::NotADirectory))
-                    }) {
+                    if plan.force
+                        && attempted.as_ref().is_err_and(|error| {
+                            error.code == ErrorCode::ExecutionFailed
+                                && matches!(
+                                    error.io_failure,
+                                    Some(IoFailure::NotFound | IoFailure::NotADirectory)
+                                )
+                        })
+                    {
                         continue;
                     }
-                    record_mutation_operand(&mut result, attempted, &format!("rm: cannot remove '{path}'"))?;
+                    record_mutation_operand(
+                        &mut result,
+                        attempted,
+                        &format!("rm: cannot remove '{path}'"),
+                    )?;
                 }
             }
             Ok(result)
         }
         "cp" | "mv" => run_transfer(
             name,
-            effects.transfer_plan.as_ref().expect("transfer interpretation"),
+            effects
+                .transfer_plan
+                .as_ref()
+                .expect("transfer interpretation"),
             cwd,
             filesystem,
         ),
@@ -4104,7 +4514,9 @@ pub(crate) fn run_builtin_interruptible(
                 ));
             };
             let mutations = filesystem.rename(cwd, Path::new(source), Path::new(destination))?;
-            let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
+            let mut result = output(Vec::new(), 0, cwd);
+            result.mutations = mutations;
+            Ok(result)
         }
         // C56: `copy` executes cp's non-recursive path, but a missing source
         // is reported as CD's read-entry failure with the absolute path (f3).
@@ -4119,9 +4531,11 @@ pub(crate) fn run_builtin_interruptible(
                     cwd,
                 ));
             };
-            if let Err(error) =
-                filesystem.resolve_entry(cwd, Path::new(source), crate::filesystem::EffectKind::Read)
-            {
+            if let Err(error) = filesystem.resolve_entry(
+                cwd,
+                Path::new(source),
+                crate::filesystem::EffectKind::Read,
+            ) {
                 let target = crate::filesystem::absolute(cwd, Path::new(source));
                 return Err(FlintError::new(
                     ErrorCode::ExecutionFailed,
@@ -4132,8 +4546,11 @@ pub(crate) fn run_builtin_interruptible(
                     ),
                 ));
             }
-            let mutations = filesystem.copy(cwd, Path::new(source), Path::new(destination), false)?;
-            let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
+            let mutations =
+                filesystem.copy(cwd, Path::new(source), Path::new(destination), false)?;
+            let mut result = output(Vec::new(), 0, cwd);
+            result.mutations = mutations;
+            Ok(result)
         }
         // C56: `del`/`erase` remove through the filesystem layer with the
         // alias's own force/recursive flags; failures carry CD's io wording
@@ -4153,16 +4570,14 @@ pub(crate) fn run_builtin_interruptible(
                         };
                         return Err(FlintError::new(
                             ErrorCode::ExecutionFailed,
-                            format!(
-                                "Flint could not remove {}: {}",
-                                target.display(),
-                                detail
-                            ),
+                            format!("Flint could not remove {}: {}", target.display(), detail),
                         ));
                     }
                 }
             }
-            let mut result = output(Vec::new(), 0, cwd); result.mutations = mutations; Ok(result)
+            let mut result = output(Vec::new(), 0, cwd);
+            result.mutations = mutations;
+            Ok(result)
         }
         "find" => {
             let validated = effects.find_plan.as_ref().expect("find interpretation");
@@ -4174,9 +4589,40 @@ pub(crate) fn run_builtin_interruptible(
         "test" | "[" => {
             let plan = effects.test_plan.as_ref().expect("test interpretation");
             let success = match plan {
-                TestPlan::File { operator, path } => match filesystem.metadata(cwd, Path::new(path)) { Ok(metadata) => match operator.as_str() { "-e" => true, "-f" => metadata.is_file(), "-d" => metadata.is_dir(), "-s" => metadata.len() > 0, _ => false }, Err(_) => false },
-                TestPlan::String { left, operator, right } => match operator.as_str() { "=" | "==" => left == right, "!=" => left != right, _ => false },
-                TestPlan::Numeric { left, operator, right } => match operator.as_str() { "-eq" => left == right, "-ne" => left != right, "-lt" => left < right, "-le" => left <= right, "-gt" => left > right, "-ge" => left >= right, _ => false },
+                TestPlan::File { operator, path } => {
+                    match filesystem.metadata(cwd, Path::new(path)) {
+                        Ok(metadata) => match operator.as_str() {
+                            "-e" => true,
+                            "-f" => metadata.is_file(),
+                            "-d" => metadata.is_dir(),
+                            "-s" => metadata.len() > 0,
+                            _ => false,
+                        },
+                        Err(_) => false,
+                    }
+                }
+                TestPlan::String {
+                    left,
+                    operator,
+                    right,
+                } => match operator.as_str() {
+                    "=" | "==" => left == right,
+                    "!=" => left != right,
+                    _ => false,
+                },
+                TestPlan::Numeric {
+                    left,
+                    operator,
+                    right,
+                } => match operator.as_str() {
+                    "-eq" => left == right,
+                    "-ne" => left != right,
+                    "-lt" => left < right,
+                    "-le" => left <= right,
+                    "-gt" => left > right,
+                    "-ge" => left >= right,
+                    _ => false,
+                },
                 // C30: no operand is false; one operand is a nonempty test.
                 TestPlan::NoArgs => false,
                 TestPlan::Single(value) => !value.is_empty(),
@@ -4185,14 +4631,10 @@ pub(crate) fn run_builtin_interruptible(
         }
         // C30. Both are pure string operations over the operand as written --
         // no filesystem access, so nothing is declared or authorized. The
-        // algorithms are the executed reference's: std Path semantics.
+        // explicit Windows spellings use portable lexical parsing.
         "basename" => {
             let name = args.first().map(String::as_str).unwrap_or("");
-            let base = Path::new(name)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+            let base = lexical_basename(name).to_owned();
             let text = match args.get(1).map(String::as_str).filter(|s| !s.is_empty()) {
                 None => base,
                 Some(suffix) => base
@@ -4203,9 +4645,7 @@ pub(crate) fn run_builtin_interruptible(
             };
             Ok(output(format!("{text}\n").into_bytes(), 0, cwd))
         }
-        "dirname" => {
-            dirname(args, cwd)
-        }
+        "dirname" => dirname(args, cwd),
         "df" => {
             let mut human = false;
             let mut options = true;
@@ -4231,22 +4671,36 @@ pub(crate) fn run_builtin_interruptible(
             };
             for operand in operands {
                 let target = cwd.join(operand);
-                let failure = || FlintError::new(
-                    ErrorCode::ExecutionFailed,
-                    format!("df: could not query disk space for {}", target.display()),
-                );
-                if !filesystem.contains(&filesystem.lexical(cwd, Path::new(operand))) {
+                let failure = || {
+                    FlintError::new(
+                        ErrorCode::ExecutionFailed,
+                        format!("df: could not query disk space for {}", target.display()),
+                    )
+                };
+                let resolved = filesystem
+                    .resolve_existing(cwd, Path::new(operand), crate::filesystem::EffectKind::Read)
+                    .map_err(|_| failure())?;
+                if !filesystem.contains(&resolved) {
                     return Err(failure());
                 }
-                let (total, used, available) = crate::process::disk_space_kib(&target)
-                    .map_err(|_| failure())?;
+                let (total, used, available) =
+                    crate::process::disk_space_kib(&resolved).map_err(|_| failure())?;
                 let percent = used.saturating_mul(100).checked_div(total).unwrap_or(0);
                 let render = |kib: u64| {
-                    if human { human_size(kib.saturating_mul(1024)) } else { kib.to_string() }
+                    if human {
+                        human_size(kib.saturating_mul(1024))
+                    } else {
+                        kib.to_string()
+                    }
                 };
                 stdout.push_str(&format!(
                     "{:<14} {:>9} {:>10} {:>10} {:>3}% {}\n",
-                    "volume", render(total), render(used), render(available), percent, target.display(),
+                    "volume",
+                    render(total),
+                    render(used),
+                    render(available),
+                    percent,
+                    target.display(),
                 ));
             }
             Ok(output(stdout.into_bytes(), 0, cwd))
@@ -4258,23 +4712,28 @@ pub(crate) fn run_builtin_interruptible(
             // shape). A missing operand is the operational open failure.
             let mut stdout = Vec::new();
             for operand in args {
-                let canonical =
-                    match filesystem.resolve_existing(cwd, Path::new(operand), crate::filesystem::EffectKind::Read)
-                    {
-                        Ok(canonical) => canonical,
-                        // CD's open-failure form embeds the absolute path and
-                        // the host's own wording (FLINT-CD-003); the io
-                        // failure kind rides along.
-                        Err(error) => {
-                            let lexical = filesystem.lexical(cwd, Path::new(operand));
-                            let mut refusal =
-                                text_coreutils::open_failure(&lexical, &error.message);
-                            refusal.io_failure = error.io_failure;
-                            return Err(refusal);
-                        }
-                    };
+                let canonical = match filesystem.resolve_existing(
+                    cwd,
+                    Path::new(operand),
+                    crate::filesystem::EffectKind::Read,
+                ) {
+                    Ok(canonical) => canonical,
+                    // CD's open-failure form embeds the absolute path and
+                    // the host's own wording (FLINT-CD-003); the io
+                    // failure kind rides along.
+                    Err(error) => {
+                        let lexical = filesystem.lexical(cwd, Path::new(operand));
+                        let mut refusal = text_coreutils::open_failure(&lexical, &error.message);
+                        refusal.io_failure = error.io_failure;
+                        return Err(refusal);
+                    }
+                };
                 stdout.extend_from_slice(
-                    format!("{}\n", crate::process::host_execution_form(&canonical).display()).as_bytes(),
+                    format!(
+                        "{}\n",
+                        crate::process::host_execution_form(&canonical).display()
+                    )
+                    .as_bytes(),
                 );
             }
             Ok(output(stdout, 0, cwd))
@@ -4287,12 +4746,22 @@ pub(crate) fn run_builtin_interruptible(
             // apply to this builtin's own boundary). A regular file is
             // status 1 with no diagnostic; a link prints its target.
             let Some(first) = args.first() else {
-                return Ok(output_with_stderr(b"readlink: missing operand\n".to_vec(), 1, cwd));
+                return Ok(output_with_stderr(
+                    b"readlink: missing operand\n".to_vec(),
+                    1,
+                    cwd,
+                ));
             };
             let (flag_form, target) = if first == "-f" {
                 match args.get(1) {
                     Some(next) => (true, next.clone()),
-                    None => return Ok(output_with_stderr(b"readlink: missing operand\n".to_vec(), 1, cwd)),
+                    None => {
+                        return Ok(output_with_stderr(
+                            b"readlink: missing operand\n".to_vec(),
+                            1,
+                            cwd,
+                        ))
+                    }
                 }
             } else {
                 (false, first.clone())
@@ -4306,7 +4775,11 @@ pub(crate) fn run_builtin_interruptible(
                     crate::filesystem::EffectKind::Read,
                 )?;
                 return Ok(output(
-                    format!("{}\n", crate::process::host_execution_form(&canonical).display()).into_bytes(),
+                    format!(
+                        "{}\n",
+                        crate::process::host_execution_form(&canonical).display()
+                    )
+                    .into_bytes(),
                     0,
                     cwd,
                 ));
@@ -4329,18 +4802,23 @@ pub(crate) fn run_builtin_interruptible(
             }
             if effects.reads.is_empty() {
                 return Ok(output_with_stderr(
-                    b"stat: missing operand\nTry 'stat --help' for more information.\n".to_vec(), 1, cwd,
+                    b"stat: missing operand\nTry 'stat --help' for more information.\n".to_vec(),
+                    1,
+                    cwd,
                 ));
             }
             let mut result = output(Vec::new(), 0, cwd);
             for operand in &effects.reads {
                 match filesystem.metadata(cwd, Path::new(operand)) {
-                    Ok(metadata) => result.stdout.extend_from_slice(render_stat(operand, &metadata).as_bytes()),
+                    Ok(metadata) => result
+                        .stdout
+                        .extend_from_slice(render_stat(operand, &metadata).as_bytes()),
                     Err(error) => {
                         let failure = OperandFailure::from_metadata_error(error)?;
                         result.code = 1;
                         result.stderr.extend_from_slice(
-                            format!("stat: cannot stat '{operand}': {}\n", failure.reason()).as_bytes()
+                            format!("stat: cannot stat '{operand}': {}\n", failure.reason())
+                                .as_bytes(),
                         );
                     }
                 }
@@ -4366,7 +4844,11 @@ pub(crate) fn run_builtin_interruptible(
             // wording and the foreign process is left untouched, and a
             // registered child is terminated (status 0).
             let Some(raw) = args.first() else {
-                return Ok(output_with_stderr(b"kill: missing pid operand\n".to_vec(), 1, cwd));
+                return Ok(output_with_stderr(
+                    b"kill: missing pid operand\n".to_vec(),
+                    1,
+                    cwd,
+                ));
             };
             let Ok(pid) = raw.parse::<u32>() else {
                 return Ok(output_with_stderr(
@@ -4394,25 +4876,41 @@ pub(crate) fn run_builtin_interruptible(
             // "can't read" form; everything else runs the plan.
             let invocation = effects.sed_plan.as_ref().expect("sed interpretation");
             if !invocation.has_program {
-                return Ok(output_with_stderr(b"sed: missing expression\n".to_vec(), 1, cwd));
+                return Ok(output_with_stderr(
+                    b"sed: missing expression\n".to_vec(),
+                    1,
+                    cwd,
+                ));
             }
             if invocation.plan.in_place && invocation.file.is_none() {
-                return Ok(output_with_stderr(b"sed: -i requires a file operand\n".to_vec(), 1, cwd));
+                return Ok(output_with_stderr(
+                    b"sed: -i requires a file operand\n".to_vec(),
+                    1,
+                    cwd,
+                ));
             }
             let input_bytes = match text_coreutils::read_input(
-                filesystem, cwd, invocation.file.as_deref(), input,
+                filesystem,
+                cwd,
+                invocation.file.as_deref(),
+                input,
             )? {
                 Ok(bytes) => bytes,
                 Err(OperandFailure::IsDirectory) if invocation.plan.in_place => {
                     let file = invocation.file.as_deref().expect("in-place file");
                     return Ok(output_with_stderr(
-                        format!("sed: couldn't edit {file}: not a regular file\n").into_bytes(), 4, cwd,
+                        format!("sed: couldn't edit {file}: not a regular file\n").into_bytes(),
+                        4,
+                        cwd,
                     ));
                 }
                 Err(failure) => {
                     let file = invocation.file.as_deref().unwrap_or("-");
                     let (action, status) = if matches!(
-                        failure, OperandFailure::Missing | OperandFailure::NotADirectory | OperandFailure::PermissionDenied
+                        failure,
+                        OperandFailure::Missing
+                            | OperandFailure::NotADirectory
+                            | OperandFailure::PermissionDenied
                     ) {
                         ("can't read", 2)
                     } else {
@@ -4420,7 +4918,8 @@ pub(crate) fn run_builtin_interruptible(
                     };
                     return Ok(output_with_stderr(
                         format!("sed: {action} {file}: {}\n", failure.reason()).into_bytes(),
-                        status, cwd,
+                        status,
+                        cwd,
                     ));
                 }
             };
@@ -4430,7 +4929,12 @@ pub(crate) fn run_builtin_interruptible(
                 let mut mutations = Vec::new();
                 if !invocation.plan.backup_suffix.is_empty() {
                     let backup = format!("{file}{}", invocation.plan.backup_suffix);
-                    mutations.push(filesystem.write(cwd, Path::new(&backup), &input_bytes, false)?);
+                    mutations.push(filesystem.write(
+                        cwd,
+                        Path::new(&backup),
+                        &input_bytes,
+                        false,
+                    )?);
                 }
                 match filesystem.write(cwd, Path::new(file), &result, false) {
                     Ok(path) => mutations.push(path),
@@ -4456,7 +4960,11 @@ pub(crate) fn run_builtin_interruptible(
             // operand as written, or `-` for stdin.
             let invocation = effects.awk_plan.as_ref().expect("awk interpretation");
             if !invocation.has_program {
-                return Ok(output_with_stderr(b"awk: missing program\n".to_vec(), 1, cwd));
+                return Ok(output_with_stderr(
+                    b"awk: missing program\n".to_vec(),
+                    1,
+                    cwd,
+                ));
             }
             let (input_bytes, filename): (Vec<u8>, String) = match &invocation.file {
                 Some(file) => match filesystem.read(cwd, Path::new(file)) {
@@ -4473,7 +4981,8 @@ pub(crate) fn run_builtin_interruptible(
                 None => (input.to_vec(), "-".to_string()),
             };
             let input = String::from_utf8_lossy(&input_bytes).into_owned();
-            let result = sed_awk::run_awk(&invocation.rules, &input, &filename, invocation.separator);
+            let result =
+                sed_awk::run_awk(&invocation.rules, &input, &filename, invocation.separator);
             Ok(output(result.into_bytes(), 0, cwd))
         }
         "which" | "type" => Ok(lookup_command(name, args, cwd, |_| None)),
@@ -4557,7 +5066,9 @@ pub(crate) fn run_builtin_interruptible(
                     filesystem,
                     &effects,
                 )?;
-                combined.stdout.extend(result.stdout); combined.stderr.extend(result.stderr); combined.mutations.extend(result.mutations);
+                combined.stdout.extend(result.stdout);
+                combined.stderr.extend(result.stderr);
+                combined.mutations.extend(result.mutations);
                 // Keep dispatching after a failing child, then report the one
                 // aggregate status the reference uses.
                 any_child_failed |= result.code != 0;
@@ -4566,7 +5077,11 @@ pub(crate) fn run_builtin_interruptible(
                 combined.stderr.extend_from_slice(error.as_bytes());
                 combined.code = 1;
             } else {
-                combined.code = if any_child_failed { XARGS_CHILD_FAILURE_STATUS } else { 0 };
+                combined.code = if any_child_failed {
+                    XARGS_CHILD_FAILURE_STATUS
+                } else {
+                    0
+                };
             }
             Ok(combined)
         }
@@ -4607,7 +5122,9 @@ pub(crate) fn lookup_command(
             all = true;
         } else if options && arg.starts_with('-') && arg != "-" {
             return output_with_stderr(
-                format!("{command}: unsupported option: {arg}\n").into_bytes(), 2, cwd,
+                format!("{command}: unsupported option: {arg}\n").into_bytes(),
+                2,
+                cwd,
             );
         } else {
             operands.push(arg);
@@ -4626,23 +5143,35 @@ pub(crate) fn lookup_command(
         let builtin = FOUNDATION_BUILTINS.contains(&canonical.as_str());
         if command == "which" {
             if let Some(path) = approved(&canonical) {
-                result.stdout.extend_from_slice(format!("{}\n", path.display()).as_bytes());
+                result
+                    .stdout
+                    .extend_from_slice(format!("{}\n", path.display()).as_bytes());
             } else if builtin {
-                result.stderr.extend_from_slice(format!("which: {name} is a Flint builtin, not a file\n").as_bytes());
+                result.stderr.extend_from_slice(
+                    format!("which: {name} is a Flint builtin, not a file\n").as_bytes(),
+                );
             } else {
                 result.code = (result.code + 1).min(255);
-                result.stderr.extend_from_slice(format!("which: {name}: not found in Flint manifest\n").as_bytes());
+                result.stderr.extend_from_slice(
+                    format!("which: {name}: not found in Flint manifest\n").as_bytes(),
+                );
             }
         } else {
             if builtin {
-                result.stdout.extend_from_slice(format!("{name} is a Flint builtin\n").as_bytes());
+                result
+                    .stdout
+                    .extend_from_slice(format!("{name} is a Flint builtin\n").as_bytes());
             }
             if !builtin || all {
                 if let Some(path) = approved(&canonical) {
-                    result.stdout.extend_from_slice(format!("{name} is {}\n", path.display()).as_bytes());
+                    result
+                        .stdout
+                        .extend_from_slice(format!("{name} is {}\n", path.display()).as_bytes());
                 } else if !builtin {
                     result.code = 1;
-                    result.stdout.extend_from_slice(format!("{name}: not found\n").as_bytes());
+                    result
+                        .stdout
+                        .extend_from_slice(format!("{name}: not found\n").as_bytes());
                 }
             }
         }
@@ -4667,7 +5196,13 @@ pub(crate) fn run_sleep(
     deadline: Option<std::time::Instant>,
     cwd: &Path,
 ) -> Result<BuiltinOutput, FlintError> {
-    run_sleep_with_clock(args, deadline, cwd, std::time::Instant::now, std::thread::sleep)
+    run_sleep_with_clock(
+        args,
+        deadline,
+        cwd,
+        std::time::Instant::now,
+        std::thread::sleep,
+    )
 }
 
 fn run_sleep_with_clock(
@@ -4682,19 +5217,27 @@ fn run_sleep_with_clock(
     const LIMIT: Duration = Duration::from_secs(300);
 
     if args.is_empty() {
-        return Ok(output_with_stderr(format!("sleep: missing operand\n{USAGE}").into_bytes(), 1, cwd));
+        return Ok(output_with_stderr(
+            format!("sleep: missing operand\n{USAGE}").into_bytes(),
+            1,
+            cwd,
+        ));
     }
     let mut seconds = 0.0;
     for raw in args {
         if raw.starts_with('-') {
             let option = raw.chars().nth(1).unwrap_or('-');
             return Ok(output_with_stderr(
-                format!("sleep: unknown option -- {option}\n{USAGE}").into_bytes(), 1, cwd,
+                format!("sleep: unknown option -- {option}\n{USAGE}").into_bytes(),
+                1,
+                cwd,
             ));
         }
         let Some(value) = duration_seconds(raw) else {
             return Ok(output_with_stderr(
-                format!("sleep: invalid time interval '{raw}'\n{USAGE}").into_bytes(), 1, cwd,
+                format!("sleep: invalid time interval '{raw}'\n{USAGE}").into_bytes(),
+                1,
+                cwd,
             ));
         };
         seconds += value;
@@ -4703,7 +5246,9 @@ fn run_sleep_with_clock(
     let requested = if seconds > LIMIT.as_secs_f64() {
         if !deadline.is_some_and(|deadline| deadline.saturating_duration_since(start) <= LIMIT) {
             return Ok(output_with_stderr(
-                b"sleep: requested duration exceeds Flint's 300-second maximum\n".to_vec(), 1, cwd,
+                b"sleep: requested duration exceeds Flint's 300-second maximum\n".to_vec(),
+                1,
+                cwd,
             ));
         }
         LIMIT
@@ -4773,8 +5318,8 @@ fn translate_strftime(format: &str, tool: &str) -> Result<Vec<StrftimePiece>, Fl
         }
         let spec = chars.next().unwrap_or('%');
         match spec {
-            'Y' | 'y' | 'm' | 'd' | 'e' | 'H' | 'M' | 'S' | 's' | 'j' | 'a' | 'A'
-            | 'b' | 'B' | 'T' | 'D' | 'F' | 'R' | 'z' | 'Z' | 'u' => {
+            'Y' | 'y' | 'm' | 'd' | 'e' | 'H' | 'M' | 'S' | 's' | 'j' | 'a' | 'A' | 'b' | 'B'
+            | 'T' | 'D' | 'F' | 'R' | 'z' | 'Z' | 'u' => {
                 pieces.push(StrftimePiece::Chrono(format!("%{spec}")));
             }
             ':' => match chars.next() {
@@ -4956,7 +5501,12 @@ fn parse_ls_args(args: &[String]) -> Result<(LsOptions, Vec<String>), FlintError
             options.time_sort = true;
             continue;
         }
-        if options_enabled && matches!(arg.as_str(), "--all" | "--almost-all" | "--directory" | "--long") {
+        if options_enabled
+            && matches!(
+                arg.as_str(),
+                "--all" | "--almost-all" | "--directory" | "--long"
+            )
+        {
             match arg.as_str() {
                 "--all" => options.all = true,
                 "--almost-all" => options.almost_all = true,
@@ -5012,7 +5562,10 @@ fn run_ls(
             Ok(metadata) => files.push((target, Some(metadata))),
             Err(error) => {
                 let failure = OperandFailure::from_metadata_error(error)?;
-                stderr.push(format!("ls: cannot access '{target}': {}", failure.reason()));
+                stderr.push(format!(
+                    "ls: cannot access '{target}': {}",
+                    failure.reason()
+                ));
             }
         }
     }
@@ -5047,10 +5600,12 @@ fn run_ls(
         let mut entries: Vec<(String, Option<std::fs::Metadata>)> = filesystem
             .read_dir(cwd, Path::new(&directory))?
             .into_iter()
-            .filter_map(|entry| entry.file_name().map(|name| name.to_string_lossy().into_owned()))
-            .filter(|name| {
-                options.all || options.almost_all || !name.starts_with('.')
+            .filter_map(|entry| {
+                entry
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
             })
+            .filter(|name| options.all || options.almost_all || !name.starts_with('.'))
             .map(|name| {
                 let path = Path::new(&directory).join(&name);
                 let metadata = filesystem.metadata(cwd, &path).ok();
@@ -5059,7 +5614,9 @@ fn run_ls(
             .collect();
         if options.all {
             let dot = filesystem.metadata(cwd, Path::new(&directory)).ok();
-            let parent = filesystem.metadata(cwd, &Path::new(&directory).join("..")).ok();
+            let parent = filesystem
+                .metadata(cwd, &Path::new(&directory).join(".."))
+                .ok();
             entries.push((".".into(), dot.clone()));
             entries.push(("..".into(), parent.or(dot)));
         }
@@ -5111,7 +5668,11 @@ fn render_ls_entry(
     let is_dir = metadata.is_dir();
     let executable = !is_dir && executable_by_extension(name);
     let type_char = if is_dir { 'd' } else { '-' };
-    let write = if metadata.permissions().readonly() { '-' } else { 'w' };
+    let write = if metadata.permissions().readonly() {
+        '-'
+    } else {
+        'w'
+    };
     let execute = if is_dir || executable { 'x' } else { '-' };
     let size = if is_dir { 0 } else { metadata.len() };
     let modified = metadata
@@ -5120,15 +5681,20 @@ fn render_ls_entry(
     let rendered = match &options.time_style {
         None => {
             const HALF_YEAR_SECONDS: u64 = 15_778_476;
-            let recent = std::time::SystemTime::now().duration_since(modified)
+            let recent = std::time::SystemTime::now()
+                .duration_since(modified)
                 .is_ok_and(|age| age.as_secs() < HALF_YEAR_SECONDS);
             let format = if recent { "%b %e %H:%M" } else { "%b %e  %Y" };
             render_strftime(modified, format, "ls", false)?
         }
-        Some(LsTimeStyle::FullIso) => render_strftime(modified, "%Y-%m-%d %H:%M:%S%.9f %z", "ls", false)?,
+        Some(LsTimeStyle::FullIso) => {
+            render_strftime(modified, "%Y-%m-%d %H:%M:%S%.9f %z", "ls", false)?
+        }
         Some(LsTimeStyle::Format(spec)) => render_strftime(modified, spec, "ls", false)?,
     };
-    Ok(format!("{type_char}r{write}{execute}?????? ? ? ? {size} {rendered} {name}"))
+    Ok(format!(
+        "{type_char}r{write}{execute}?????? ? ? ? {size} {rendered} {name}"
+    ))
 }
 
 /// Windows executable extensions, matched case-insensitively: the observed
@@ -5171,14 +5737,20 @@ mod tests {
             let clock = Cell::new(start);
             let deadline = deadline_secs.map(|seconds| start + Duration::from_secs(seconds));
             let result = super::run_sleep_with_clock(
-                &[raw.into()], deadline, Path::new("."),
+                &[raw.into()],
+                deadline,
+                Path::new("."),
                 || clock.get(),
                 |duration| {
                     assert!(duration > Duration::ZERO && duration <= Duration::from_millis(50));
                     clock.set(clock.get() + duration);
                 },
-            ).unwrap();
-            assert_eq!(result.code, expected_code, "{raw}, deadline {deadline_secs:?}");
+            )
+            .unwrap();
+            assert_eq!(
+                result.code, expected_code,
+                "{raw}, deadline {deadline_secs:?}"
+            );
             assert_eq!(clock.get().duration_since(start), expected_elapsed, "{raw}");
             assert!(result.stdout.is_empty());
             assert_eq!(result.stderr.is_empty(), expected_code != 1);
@@ -5193,13 +5765,23 @@ mod tests {
         // C34: multiple operands are refused, but only after BOTH operands
         // are declared as reads, so an authorization denial still outranks
         // the refusal. The refusal is deferred to execution (D-17).
-        let effects = interpret_builtin_effects("head", &["denied.txt".into(), "allowed.txt".into()]).unwrap();
+        let effects =
+            interpret_builtin_effects("head", &["denied.txt".into(), "allowed.txt".into()])
+                .unwrap();
         assert_eq!(effects.reads, vec!["denied.txt", "allowed.txt"]);
         assert_eq!(
-            effects.head_tail_plan.as_ref().and_then(|plan| plan.refusal.as_deref()),
+            effects
+                .head_tail_plan
+                .as_ref()
+                .and_then(|plan| plan.refusal.as_deref()),
             Some("head/tail with multiple files")
         );
-        assert_eq!(interpret_builtin_effects("wc", &["denied.txt".into(), "allowed.txt".into()]).unwrap().reads, vec!["denied.txt", "allowed.txt"]);
+        assert_eq!(
+            interpret_builtin_effects("wc", &["denied.txt".into(), "allowed.txt".into()])
+                .unwrap()
+                .reads,
+            vec!["denied.txt", "allowed.txt"]
+        );
         assert_eq!(
             interpret_builtin_effects("test", &["-s".into(), "empty-or-not.txt".into()])
                 .unwrap()
@@ -5246,15 +5828,9 @@ mod tests {
         });
 
         let changed = ["-sh".into(), "broader.bin".into()];
-        let result = run_builtin_with_effects(
-            "du",
-            &changed,
-            &[],
-            workspace.path(),
-            &filesystem,
-            &effects,
-        )
-        .unwrap();
+        let result =
+            run_builtin_with_effects("du", &changed, &[], workspace.path(), &filesystem, &effects)
+                .unwrap();
 
         assert_eq!(result.stdout, b"1.5K\tauthorized.bin\n");
     }
@@ -5264,11 +5840,8 @@ mod tests {
         let default = interpret_builtin_effects("du", &[]).unwrap();
         assert_eq!(default.reads, vec!["."]);
 
-        let multiple = interpret_builtin_effects(
-            "du",
-            &["-s".into(), "Alpha".into(), "Beta".into()],
-        )
-        .unwrap();
+        let multiple =
+            interpret_builtin_effects("du", &["-s".into(), "Alpha".into(), "Beta".into()]).unwrap();
         assert_eq!(multiple.reads, vec!["Alpha", "Beta"]);
         let plan = multiple.du_plan.unwrap();
         assert!(plan.summarize);
@@ -5277,13 +5850,15 @@ mod tests {
     }
 
     /// Whether an argument is one of `comm`'s bundled column selectors (`-1`, `-12`).
-fn is_column_selector(arg: &str) -> bool {
-    arg.len() > 1
-        && arg.starts_with('-')
-        && arg[1..].bytes().all(|byte| matches!(byte, b'1' | b'2' | b'3'))
-}
+    fn is_column_selector(arg: &str) -> bool {
+        arg.len() > 1
+            && arg.starts_with('-')
+            && arg[1..]
+                .bytes()
+                .all(|byte| matches!(byte, b'1' | b'2' | b'3'))
+    }
 
-#[test]
+    #[test]
     fn c44_text_utilities_match_the_pinned_gnu_fixture() {
         // The same fixture drives the Code Dweller implementation, so both
         // sides are held to one set of captured expectations.
@@ -5318,10 +5893,14 @@ fn is_column_selector(arg: &str) -> bool {
             stderr: String,
         }
 
-        let fixture: Fixture =
-            serde_json::from_str(include_str!("../../../corpus/convergence/c44-cases-v1.json"))
-                .expect("C44 fixture parses");
-        assert!(fixture.cases.len() + fixture.refusals.len() >= 40, "fixture lost cases");
+        let fixture: Fixture = serde_json::from_str(include_str!(
+            "../../../corpus/convergence/c44-cases-v1.json"
+        ))
+        .expect("C44 fixture parses");
+        assert!(
+            fixture.cases.len() + fixture.refusals.len() >= 40,
+            "fixture lost cases"
+        );
 
         // Authorization is derived separately from dispatch here, so this checks
         // the two agree: the declared reads are exactly the file operands, and a
@@ -5331,7 +5910,10 @@ fn is_column_selector(arg: &str) -> bool {
             .iter()
             .map(|case| (case.builtin.as_str(), &case.args))
             .chain(
-                fixture.refusals.iter().map(|item| (item.builtin.as_str(), &item.args)),
+                fixture
+                    .refusals
+                    .iter()
+                    .map(|item| (item.builtin.as_str(), &item.args)),
             )
             .collect();
         for (builtin, args) in invocations {
@@ -5411,9 +5993,15 @@ fn is_column_selector(arg: &str) -> bool {
                 workspace.path(),
                 &filesystem,
             )
-            .unwrap_or_else(|error| panic!("{} ({}) returned error: {error:?}", case.id, case.builtin));
+            .unwrap_or_else(|error| {
+                panic!("{} ({}) returned error: {error:?}", case.id, case.builtin)
+            });
 
-            assert_eq!(result.code, case.expected.status, "{}: status mismatch", case.id);
+            assert_eq!(
+                result.code, case.expected.status,
+                "{}: status mismatch",
+                case.id
+            );
             assert_eq!(
                 String::from_utf8_lossy(&result.stdout),
                 case.expected.stdout,
@@ -5453,7 +6041,12 @@ fn is_column_selector(arg: &str) -> bool {
             // A refusal must be a shell failure -- status 1, empty stdout -- not
             // a silent success and not a runtime error.
             assert_eq!(result.code, 1, "{}: refusal must set status 1", refusal.id);
-            assert_eq!(result.stdout.len(), 0, "{}: refusal must not write stdout", refusal.id);
+            assert_eq!(
+                result.stdout.len(),
+                0,
+                "{}: refusal must not write stdout",
+                refusal.id
+            );
             let want = refusal.stderr.clone().unwrap_or_default();
             if !want.is_empty() {
                 assert_eq!(

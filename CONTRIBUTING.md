@@ -46,8 +46,31 @@ reviewer approval.
 4. Open a pull request targeting `main`. Describe what changed, why, the
    verification performed and its results, and any known limitations or
    outstanding work. Use the pull request template.
-5. Review the changes and verification results, then merge the pull request
-   when ready.
+5. Review the changes and verification results. The DCO, changed-file Rust
+   formatting, and all three Tier 1 workspace test jobs must pass before
+   merging. No separate reviewer approval is required for maintainers.
+
+## Continuous integration
+
+Every pull request targeting `main` runs the existing Rust workspace tests
+with `cargo test --workspace --locked` on Windows x64, Linux x64, and macOS
+ARM64. These jobs also compile the workspace. They use the same pinned Rust
+toolchain, and any platform failure blocks merging. The tests include the
+existing independence and relocation checks; intentionally ignored manual
+probes retain their existing behavior.
+
+Rust formatting is checked on new or modified `.rs` files, not the entire
+legacy workspace. Format affected files with `rustfmt --edition 2021 --config
+skip_children=true <file>` using the CI toolchain. This avoids a blanket
+rewrite of the historical foundation while requiring formatted changes.
+
+The separate **Standalone qualification** workflow is manually dispatched
+from GitHub Actions. It runs the repository-local foundation build, test,
+Clippy and CLI checks plus the curated Bash differential audit. Review the
+reported differential findings; a successful audit process alone does not
+establish parity. The larger private Phase 1 qualification corpus and
+clean-machine installer acceptance are not part of this hosted workflow.
+Neither the optional audit nor installer qualification is a routine PR gate.
 
 ## What to submit
 

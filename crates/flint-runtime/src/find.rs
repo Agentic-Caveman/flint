@@ -46,8 +46,14 @@ pub enum FindExpr {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FindPredicate {
-    Name { pattern: String, insensitive: bool },
-    Path { pattern: String, insensitive: bool },
+    Name {
+        pattern: String,
+        insensitive: bool,
+    },
+    Path {
+        pattern: String,
+        insensitive: bool,
+    },
     Type(char),
     Mtime(std::cmp::Ordering, u64),
     Mmin(std::cmp::Ordering, u64),
@@ -188,7 +194,11 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 #[cfg(not(windows))]
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let shifted = days + 719_468;
-    let era = if shifted >= 0 { shifted } else { shifted - 146_096 } / 146_097;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
     let day_of_era = shifted - era * 146_097;
     let year_of_era =
         (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
@@ -295,7 +305,12 @@ fn local_naive_to_epoch(naive_seconds: i64, _year: i64) -> Option<i64> {
         seconds_of_day % 60,
     ];
     let candidates = crate::process::clock::local_epoch_candidates(
-        year, month, day, requested[3], requested[4], requested[5],
+        year,
+        month,
+        day,
+        requested[3],
+        requested[4],
+        requested[5],
     );
     match resolve_wall_instant(requested, &candidates) {
         WallResolution::Single(epoch) => Some(epoch),
@@ -428,7 +443,10 @@ fn windows_time_zone_rules(year: i64) -> Option<WallClockRules> {
 /// date, and otherwise the field is a "nth weekday of month" rule for the
 /// queried year (nth 5 = last, falling back to the 4th occurrence).
 #[cfg(windows)]
-fn transition_instant(stamp: windows_sys::Win32::Foundation::SYSTEMTIME, year: i64) -> Option<Option<i64>> {
+fn transition_instant(
+    stamp: windows_sys::Win32::Foundation::SYSTEMTIME,
+    year: i64,
+) -> Option<Option<i64>> {
     if stamp.wYear == 0 && stamp.wMonth == 0 {
         return Some(None);
     }
@@ -439,10 +457,11 @@ fn transition_instant(stamp: windows_sys::Win32::Foundation::SYSTEMTIME, year: i
         if !(1..=12).contains(&month) || day < 1 || day > days_in_month(stamp_year, month) {
             return None;
         }
-        return Some(Some(days_from_civil(stamp_year, month, day) * 86_400 + seconds_of_day));
+        return Some(Some(
+            days_from_civil(stamp_year, month, day) * 86_400 + seconds_of_day,
+        ));
     }
-    if !(1..=12).contains(&stamp.wMonth) || stamp.wDayOfWeek > 6 || !(1..=5).contains(&stamp.wDay)
-    {
+    if !(1..=12).contains(&stamp.wMonth) || stamp.wDayOfWeek > 6 || !(1..=5).contains(&stamp.wDay) {
         return None;
     }
     let month = stamp.wMonth as i64;
@@ -463,7 +482,9 @@ fn transition_instant(stamp: windows_sys::Win32::Foundation::SYSTEMTIME, year: i
     if day < 1 || day > month_length {
         return None;
     }
-    Some(Some(days_from_civil(year, month, day) * 86_400 + seconds_of_day))
+    Some(Some(
+        days_from_civil(year, month, day) * 86_400 + seconds_of_day,
+    ))
 }
 
 fn begins_expression(word: &str) -> bool {
@@ -523,12 +544,7 @@ impl<'a> FindParser<'a> {
         let expr = if self.peek().is_none() {
             FindExpr::True
         } else {
-            parse_or(
-                &mut self,
-                &mut max_depth,
-                &mut saw_action,
-                false,
-            )?
+            parse_or(&mut self, &mut max_depth, &mut saw_action, false)?
         };
         if let Some(trailing) = self.peek() {
             let message = if trailing.starts_with('-') || trailing == ")" {
@@ -753,6 +769,7 @@ struct FindEntry<'a> {
     display: &'a str,
     file_name: &'a str,
     is_dir: bool,
+    is_file: bool,
     len: u64,
     modified: Option<SystemTime>,
 }
@@ -790,14 +807,23 @@ impl FindEval<'_> {
 
     fn predicate(&mut self, predicate: &FindPredicate) -> bool {
         match predicate {
-            FindPredicate::Name { pattern, insensitive } => {
+            FindPredicate::Name {
+                pattern,
+                insensitive,
+            } => {
                 if *insensitive {
-                    glob_match(&pattern.to_lowercase(), &self.entry.file_name.to_lowercase())
+                    glob_match(
+                        &pattern.to_lowercase(),
+                        &self.entry.file_name.to_lowercase(),
+                    )
                 } else {
                     glob_match(pattern, self.entry.file_name)
                 }
             }
-            FindPredicate::Path { pattern, insensitive } => {
+            FindPredicate::Path {
+                pattern,
+                insensitive,
+            } => {
                 let display = self.entry.display.replace('\\', "/");
                 if *insensitive {
                     glob_match(&pattern.to_lowercase(), &display.to_lowercase())
@@ -806,24 +832,20 @@ impl FindEval<'_> {
                 }
             }
             FindPredicate::Type(kind) => match kind {
-                'f' => !self.entry.is_dir,
+                'f' => self.entry.is_file,
                 _ => self.entry.is_dir,
             },
             // Days truncate before comparing (the classic contract); a file
             // modified 2.7 days ago counts as 2 days old.
-            FindPredicate::Mtime(ordering, days) => {
-                age_in(self.entry.modified, self.now, 86_400)
-                    .is_some_and(|age| age.cmp(&i128::from(*days)) == *ordering)
-            }
+            FindPredicate::Mtime(ordering, days) => age_in(self.entry.modified, self.now, 86_400)
+                .is_some_and(|age| age.cmp(&i128::from(*days)) == *ordering),
             FindPredicate::Mmin(ordering, minutes) => {
                 const NANOS_PER_MINUTE: i128 = 60_000_000_000;
                 let upper = i128::from(*minutes) * NANOS_PER_MINUTE;
-                signed_age_nanos(self.entry.modified, self.now).is_some_and(|age| {
-                    match ordering {
-                        std::cmp::Ordering::Greater => age > upper,
-                        std::cmp::Ordering::Less => age < upper,
-                        std::cmp::Ordering::Equal => (upper - NANOS_PER_MINUTE..upper).contains(&age),
-                    }
+                signed_age_nanos(self.entry.modified, self.now).is_some_and(|age| match ordering {
+                    std::cmp::Ordering::Greater => age > upper,
+                    std::cmp::Ordering::Less => age < upper,
+                    std::cmp::Ordering::Equal => (upper - NANOS_PER_MINUTE..upper).contains(&age),
                 })
             }
             FindPredicate::Size(ordering, count, unit_bytes) => {
@@ -839,22 +861,24 @@ impl FindEval<'_> {
             // STRICTLY newer: a file stamped at the exact threshold instant is
             // not selected, matching the reference on the boundary. An entry
             // whose modification time is unknowable selects nothing.
-            FindPredicate::NewerMt(threshold) => {
-                self.entry.modified.is_some_and(|modified| modified > *threshold)
-            }
+            FindPredicate::NewerMt(threshold) => self
+                .entry
+                .modified
+                .is_some_and(|modified| modified > *threshold),
         }
     }
 }
 
 fn age_in(modified: Option<SystemTime>, now: SystemTime, unit_secs: u64) -> Option<i128> {
-    signed_age_nanos(modified, now)
-        .map(|age| age.div_euclid(i128::from(unit_secs) * 1_000_000_000))
+    signed_age_nanos(modified, now).map(|age| age.div_euclid(i128::from(unit_secs) * 1_000_000_000))
 }
 
 fn signed_age_nanos(modified: Option<SystemTime>, now: SystemTime) -> Option<i128> {
     match now.duration_since(modified?) {
         Ok(age) => i128::try_from(age.as_nanos()).ok(),
-        Err(error) => i128::try_from(error.duration().as_nanos()).ok().map(|age| -age),
+        Err(error) => i128::try_from(error.duration().as_nanos())
+            .ok()
+            .map(|age| -age),
     }
 }
 
@@ -880,8 +904,7 @@ fn glob_match(pattern: &str, value: &str) -> bool {
                         .map(|offset| offset + pattern_index + 1);
                     match close {
                         Some(close) => {
-                            let set: Vec<char> =
-                                pattern[pattern_index + 1..close].to_vec();
+                            let set: Vec<char> = pattern[pattern_index + 1..close].to_vec();
                             (
                                 close - pattern_index + 1,
                                 Box::new(move |ch| char_set_matches(&set, ch)),
@@ -897,9 +920,7 @@ fn glob_match(pattern: &str, value: &str) -> bool {
             table[row][column] = if star {
                 table[row - 1][column] || (column > 0 && table[row][column - 1])
             } else {
-                column > 0
-                    && table[row - 1][column - 1]
-                    && matcher(value[column - 1])
+                column > 0 && table[row - 1][column - 1] && matcher(value[column - 1])
             };
         }
         pattern_index += token_width;
@@ -970,7 +991,7 @@ fn walk_starts(
     let now = SystemTime::now();
     let mut out = Vec::new();
     for start in &validated.starts {
-        let metadata = match fs.metadata(cwd, Path::new(start)) {
+        let metadata = match find_entry_metadata(fs, cwd, start) {
             Ok(metadata) => metadata,
             Err(error) => {
                 start_error(start, error)?;
@@ -980,6 +1001,21 @@ fn walk_starts(
         walk(fs, cwd, start, metadata, 0, validated, now, &mut out)?;
     }
     Ok(out)
+}
+
+fn find_entry_metadata(
+    fs: &FileSystem,
+    cwd: &Path,
+    display: &str,
+) -> Result<std::fs::Metadata, FlintError> {
+    let path = Path::new(display);
+    let entry = fs.entry_metadata(cwd, path)?;
+    if crate::filesystem::is_reparse_point(&entry) {
+        // Maintain the existing fail-closed check for an escaping redirect,
+        // but do not enumerate the target of an in-root link.
+        fs.resolve_existing(cwd, path, crate::filesystem::EffectKind::Read)?;
+    }
+    Ok(entry)
 }
 
 fn walk(
@@ -992,7 +1028,8 @@ fn walk(
     now: SystemTime,
     out: &mut Vec<u8>,
 ) -> Result<(), FlintError> {
-    let is_dir = metadata.is_dir();
+    let reparse = crate::filesystem::is_reparse_point(&metadata);
+    let is_dir = metadata.is_dir() && !reparse;
     let owned_name = Path::new(display)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -1002,6 +1039,7 @@ fn walk(
             display,
             file_name: &owned_name,
             is_dir,
+            is_file: metadata.is_file() && !reparse,
             len: metadata.len(),
             modified: metadata.modified().ok(),
         },
@@ -1034,10 +1072,23 @@ fn walk(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let separator = if display.ends_with(['/', '\\']) { "" } else { "/" };
+        let separator = if display.ends_with(['/', '\\']) {
+            ""
+        } else {
+            "/"
+        };
         let child_display = format!("{display}{separator}{name}");
-        let metadata = fs.metadata(cwd, Path::new(&child_display))?;
-        walk(fs, cwd, &child_display, metadata, depth + 1, validated, now, out)?;
+        let metadata = find_entry_metadata(fs, cwd, &child_display)?;
+        walk(
+            fs,
+            cwd,
+            &child_display,
+            metadata,
+            depth + 1,
+            validated,
+            now,
+            out,
+        )?;
     }
     Ok(())
 }
@@ -1077,6 +1128,7 @@ mod newermt_tests {
                     display: "f",
                     file_name: "f",
                     is_dir: false,
+                    is_file: true,
                     len: 1,
                     modified: Some(modified),
                 },
@@ -1116,18 +1168,8 @@ mod newermt_tests {
             std::cmp::Ordering::Equal,
             1
         ));
-        assert!(matches(
-            now,
-            exact_minute_ago,
-            std::cmp::Ordering::Equal,
-            2
-        ));
-        assert!(matches(
-            now,
-            one_second_future,
-            std::cmp::Ordering::Less,
-            0
-        ));
+        assert!(matches(now, exact_minute_ago, std::cmp::Ordering::Equal, 2));
+        assert!(matches(now, one_second_future, std::cmp::Ordering::Less, 0));
         assert!(matches(
             now,
             one_second_future,
@@ -1152,7 +1194,10 @@ mod newermt_tests {
     #[test]
     fn newermt_accepts_exactly_the_observed_timestamp_forms() {
         for form in ["2026-08-04", "2026-08-04 13:20", "2026-08-04 13:20:30"] {
-            assert!(parse(&[".", "-newermt", form]).is_ok(), "{form} is observed demand");
+            assert!(
+                parse(&[".", "-newermt", form]).is_ok(),
+                "{form} is observed demand"
+            );
         }
         // Surrounding whitespace is trimmed, as the reference trims it.
         assert!(parse(&[".", "-newermt", "  2026-08-04 13:20 "]).is_ok());
@@ -1320,18 +1365,28 @@ mod newermt_tests {
             Some(wall(2026, 3, 29, 2, 0)),
             "the fifth Sunday rule falls back to the fourth when March ends first"
         );
-        let first_sunday = SYSTEMTIME { wDay: 1, ..last_sunday_of_march };
+        let first_sunday = SYSTEMTIME {
+            wDay: 1,
+            ..last_sunday_of_march
+        };
         assert_eq!(
             transition_instant(first_sunday, 2026).unwrap(),
             Some(wall(2026, 3, 1, 2, 0))
         );
-        let fourth_sunday = SYSTEMTIME { wDay: 4, ..last_sunday_of_march };
+        let fourth_sunday = SYSTEMTIME {
+            wDay: 4,
+            ..last_sunday_of_march
+        };
         assert_eq!(
             transition_instant(fourth_sunday, 2026).unwrap(),
             Some(wall(2026, 3, 22, 2, 0))
         );
         // A zero year AND month disables the transition.
-        let none = SYSTEMTIME { wYear: 0, wMonth: 0, ..last_sunday_of_march };
+        let none = SYSTEMTIME {
+            wYear: 0,
+            wMonth: 0,
+            ..last_sunday_of_march
+        };
         assert_eq!(transition_instant(none, 2026).unwrap(), None);
     }
 
@@ -1368,7 +1423,10 @@ mod newermt_tests {
             (base + 27_000, reading(2026, 3, 8, 3, 30, 0)),
             (base + 23_400, reading(2026, 3, 8, 1, 30, 0)),
         ];
-        assert_eq!(resolve_wall_instant(requested, &candidates), WallResolution::Missing);
+        assert_eq!(
+            resolve_wall_instant(requested, &candidates),
+            WallResolution::Missing
+        );
     }
 
     #[test]
@@ -1383,7 +1441,9 @@ mod newermt_tests {
         ];
         assert_eq!(
             resolve_wall_instant(requested, &candidates),
-            WallResolution::Fold { earlier: base + 19_800 }
+            WallResolution::Fold {
+                earlier: base + 19_800
+            }
         );
     }
 
@@ -1414,7 +1474,10 @@ mod newermt_tests {
         // A failed probe also surfaces as -1, but its rendering names a
         // different wall time, so the round trip discards it.
         let failed = [(-1, reading(2026, 8, 4, 12, 0, 0))];
-        assert_eq!(resolve_wall_instant(reading(1969, 12, 31, 23, 59, 59), &failed), WallResolution::Missing);
+        assert_eq!(
+            resolve_wall_instant(reading(1969, 12, 31, 23, 59, 59), &failed),
+            WallResolution::Missing
+        );
         // And a -1 candidate is not special when folded: two distinct valid
         // instants around it still take the earlier one.
         let folded = [
@@ -1434,7 +1497,10 @@ mod newermt_tests {
         // probes into (March 2nd) renders back as a different reading.
         let requested = reading(2026, 2, 30, 0, 0, 0);
         let candidates = [(0, reading(2026, 3, 2, 0, 0, 0))];
-        assert_eq!(resolve_wall_instant(requested, &candidates), WallResolution::Missing);
+        assert_eq!(
+            resolve_wall_instant(requested, &candidates),
+            WallResolution::Missing
+        );
     }
 
     #[test]

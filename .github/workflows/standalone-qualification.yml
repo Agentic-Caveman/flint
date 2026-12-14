@@ -1,0 +1,61 @@
+name: Standalone qualification
+
+# Deliberately separate from routine pull-request CI.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: '1.98.0'
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  qualification:
+    name: Qualification (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows x64
+            runner: windows-2025
+          - platform: Linux x64
+            runner: ubuntu-24.04
+          - platform: macOS ARM64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+      - name: Verify workspace metadata
+        shell: bash
+        run: rustup run "$RUST_TOOLCHAIN" cargo metadata --locked --no-deps --format-version 1
+      - name: Build standalone workspace
+        shell: bash
+        run: rustup run "$RUST_TOOLCHAIN" cargo build --workspace --locked
+      - name: Run workspace tests, including independence and relocation
+        shell: bash
+        run: rustup run "$RUST_TOOLCHAIN" cargo test --workspace --locked
+      - name: Enforce foundation lint gate
+        shell: bash
+        run: rustup run "$RUST_TOOLCHAIN" cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Smoke-test standalone CLI
+        shell: bash
+        run: |
+          rustup run "$RUST_TOOLCHAIN" cargo run --locked -p flint-cli -- version
+          rustup run "$RUST_TOOLCHAIN" cargo run --locked -p flint-cli -- --json check 'find src -name *.rs | xargs grep -n Flint'
+      - name: Run curated Bash differential audit
+        shell: bash
+        run: rustup run "$RUST_TOOLCHAIN" cargo test --locked -p flint-testkit --test false_success_audit real_corpus_false_success_audit -- --ignored --exact --nocapture
+      - name: Verify tracked workspace remained unchanged
+        shell: bash
+        run: |
+          git diff --exit-code
+          git diff --cached --exit-code

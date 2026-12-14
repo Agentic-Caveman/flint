@@ -20,12 +20,17 @@ use flint_runtime::{
     ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions,
 };
 use std::collections::BTreeMap;
+use std::path::Path;
 
 async fn run(script: &str) -> flint_runtime::ExecutionResult {
     let workspace = tempfile::tempdir().unwrap();
+    run_in(script, workspace.path()).await
+}
+
+async fn run_in(script: &str, workspace: &Path) -> flint_runtime::ExecutionResult {
     let state = tempfile::tempdir().unwrap();
     let host = LocalHost::open_contained(LocalHostOptions {
-        workspace_root: workspace.path().into(),
+        workspace_root: workspace.into(),
         state_root: state.path().into(),
         noninteractive: true,
     })
@@ -34,7 +39,7 @@ async fn run(script: &str) -> flint_runtime::ExecutionResult {
     host.runtime()
         .execute(ExecutionRequest {
             script: script.into(),
-            cwd: workspace.path().into(),
+            cwd: workspace.into(),
             state_root: state.path().into(),
             environment: BTreeMap::new(),
             limits: ExecutionLimits {
@@ -62,18 +67,33 @@ async fn pwd_reads_no_operands_and_no_options() {
     // Every spelling prints the directory and succeeds: `pwd extra`,
     // `pwd -L`, `pwd --`, even `pwd -`. Before C27 this side refused each of
     // them, which was its invention, not the reference's.
-    let result = run(
+    let workspace = tempfile::tempdir().unwrap();
+    let result = run_in(
         "mkdir sub; cd sub; pwd; pwd extra; pwd a b; pwd -L; pwd -P; pwd --; pwd -; pwd -x; pwd -L extra",
+        workspace.path(),
     )
     .await;
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
-    assert_eq!(result.shell_exit_code, Some(0), "stderr: {:?}", stderr(&result));
+    assert_eq!(
+        result.shell_exit_code,
+        Some(0),
+        "stderr: {:?}",
+        stderr(&result)
+    );
     let rendered = stdout(&result);
     let lines = rendered.lines().collect::<Vec<_>>();
     assert_eq!(lines.len(), 9, "stdout: {:?}", rendered);
     assert!(!lines[0].is_empty());
-    for line in &lines {
-        assert_eq!(*line, lines[0], "every pwd spelling prints the same directory");
+    for (index, line) in lines.iter().enumerate() {
+        if index == 4 {
+            // Physical pwd may expand an alias; the directory must still agree.
+            assert_eq!(
+                Path::new(line).canonicalize().unwrap(),
+                Path::new(lines[0]).canonicalize().unwrap()
+            );
+        } else {
+            assert_eq!(*line, lines[0], "logical pwd spellings must agree");
+        }
     }
     assert_eq!(stderr(&result), "");
 }
@@ -88,7 +108,11 @@ async fn cd_refuses_excess_operands_and_keeps_literal_single_operands() {
         assert_eq!(result.shell_exit_code, Some(2), "{script}");
         assert_eq!(stderr(&result), "cd: too many arguments\n", "{script}");
     }
-    for (script, named) in [("cd --", "--"), ("cd nope", "nope"), ("cd ./sub2", "./sub2")] {
+    for (script, named) in [
+        ("cd --", "--"),
+        ("cd nope", "nope"),
+        ("cd ./sub2", "./sub2"),
+    ] {
         let result = run(script).await;
         assert_eq!(result.outcome, ExecutionOutcome::Completed, "{script}");
         assert_eq!(
@@ -102,7 +126,6 @@ async fn cd_refuses_excess_operands_and_keeps_literal_single_operands() {
             "{script}"
         );
     }
-
 }
 
 #[tokio::test]
@@ -152,7 +175,10 @@ async fn cd_dash_reuses_the_previous_directory() {
     let rows: Vec<_> = output.lines().collect();
     assert_eq!(rows.len(), 5, "{output:?}");
     let normalize_path = |path: &str| {
-        path.strip_prefix(r"\\?\").unwrap_or(path).trim_end_matches('\\').to_owned()
+        path.strip_prefix(r"\\?\")
+            .unwrap_or(path)
+            .trim_end_matches('\\')
+            .to_owned()
     };
     assert_eq!(normalize_path(rows[0]), normalize_path(rows[1]));
     assert_eq!(normalize_path(rows[1]), normalize_path(rows[2]));
@@ -168,7 +194,9 @@ async fn dev_targets_are_undeclared_read_denials() {
     let error = dev.runtime_error.as_ref().expect("structured refusal");
     assert_eq!(error.code, flint_core::ErrorCode::IoDenied);
     assert!(
-        error.message.contains("FlintIo rejected an undeclared Read effect on")
+        error
+            .message
+            .contains("FlintIo rejected an undeclared Read effect on")
             && error.message.contains("dev"),
         "message: {:?}",
         error.message
@@ -176,10 +204,7 @@ async fn dev_targets_are_undeclared_read_denials() {
     // `./-` is not the sentinel: it is an ordinary missing directory.
     let spelled = run("cd ./-").await;
     assert_eq!(spelled.shell_exit_code, Some(1));
-    assert_eq!(
-        stderr(&spelled),
-        "cd: ./-: No such file or directory\n"
-    );
+    assert_eq!(stderr(&spelled), "cd: ./-: No such file or directory\n");
 }
 
 // --- Errors are classified, not flattened, and confinement stays fatal. ---
@@ -217,7 +242,12 @@ async fn confinement_denies_leaving_the_workspace() {
 async fn tilde_expansion_follows_the_shell_home() {
     // With HOME in the shell, `cd ~` enters it.
     let followed = run("export HOME=\"$(pwd)/sub\"; mkdir sub; cd ~; pwd").await;
-    assert_eq!(followed.shell_exit_code, Some(0), "stderr: {:?}", stderr(&followed));
+    assert_eq!(
+        followed.shell_exit_code,
+        Some(0),
+        "stderr: {:?}",
+        stderr(&followed)
+    );
     assert!(
         stdout(&followed).trim_end().ends_with("sub"),
         "stdout: {:?}",

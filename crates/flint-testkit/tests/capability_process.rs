@@ -57,8 +57,14 @@ async fn registry_is_explicit_and_never_falls_through_to_path() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let host = host(workspace.path(), state.path()).await;
-    let mut execution = request("definitely-not-a-flint-command", workspace.path(), state.path());
-    execution.environment.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
+    let mut execution = request(
+        "definitely-not-a-flint-command",
+        workspace.path(),
+        state.path(),
+    );
+    execution
+        .environment
+        .insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
 
     let result = host.runtime().execute(execution).await.unwrap();
 
@@ -90,7 +96,10 @@ async fn pinned_capability_preserves_exit_and_bounded_output() {
     assert_eq!(output.stdout.retained, b"abcab");
     assert_eq!(output.stdout.observed_bytes, 30);
     assert!(output.stdout.truncated);
-    assert_eq!(output.stdout.sha256, format!("{:x}", Sha256::digest(b"abc".repeat(10))));
+    assert_eq!(
+        output.stdout.sha256,
+        format!("{:x}", Sha256::digest(b"abc".repeat(10)))
+    );
 }
 
 #[tokio::test]
@@ -98,7 +107,11 @@ async fn digest_drift_fails_before_spawn() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let source = flint_testkit::fixture_child!();
-    let executable = state.path().join(if cfg!(windows) { "fixture.exe" } else { "fixture" });
+    let executable = state.path().join(if cfg!(windows) {
+        "fixture.exe"
+    } else {
+        "fixture"
+    });
     std::fs::copy(&source, &executable).unwrap();
     install_capability(state.path(), &executable, &digest(&executable));
     let host = host(workspace.path(), state.path()).await;
@@ -108,12 +121,19 @@ async fn digest_drift_fails_before_spawn() {
 
     let result = host
         .runtime()
-        .execute(request("fixture echo no > never-opened", workspace.path(), state.path()))
+        .execute(request(
+            "fixture echo no > never-opened",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
 
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
-    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::CapabilityDrift);
+    assert_eq!(
+        result.runtime_error.unwrap().code,
+        ErrorCode::CapabilityDrift
+    );
     assert!(!workspace.path().join("never-opened").exists());
 }
 
@@ -273,7 +293,10 @@ async fn process_count_and_timeout_are_enforced_after_cleanup() {
     limited.limits.process_count = 1;
     let result = host.runtime().execute(limited).await.unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
-    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::CapabilitySpawnFailed);
+    assert_eq!(
+        result.runtime_error.unwrap().code,
+        ErrorCode::CapabilitySpawnFailed
+    );
 
     let mut timed = request("fixture sleep-ms 60000", workspace.path(), state.path());
     timed.limits.timeout = Duration::from_millis(100);
@@ -301,7 +324,10 @@ async fn process_count_and_timeout_are_enforced_after_cleanup() {
     xargs_limited.limits.process_count = 1;
     let result = host.runtime().execute(xargs_limited).await.unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
-    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::CapabilitySpawnFailed);
+    assert_eq!(
+        result.runtime_error.unwrap().code,
+        ErrorCode::CapabilitySpawnFailed
+    );
 }
 
 #[tokio::test]
@@ -322,7 +348,10 @@ async fn cancellation_and_ordered_descriptor_duplication_are_owned() {
         .await
         .unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
-    assert_eq!(std::fs::read(workspace.path().join("combined.txt")).unwrap(), b"error\n");
+    assert_eq!(
+        std::fs::read(workspace.path().join("combined.txt")).unwrap(),
+        b"error\n"
+    );
 
     let result = host
         .runtime()
@@ -334,7 +363,10 @@ async fn cancellation_and_ordered_descriptor_duplication_are_owned() {
         .await
         .unwrap();
     assert_eq!(result.stdout.retained, b"captured\n");
-    assert_eq!(std::fs::read(workspace.path().join("stdout.txt")).unwrap(), b"");
+    assert_eq!(
+        std::fs::read(workspace.path().join("stdout.txt")).unwrap(),
+        b""
+    );
 
     let handle = host
         .runtime()
@@ -348,7 +380,7 @@ async fn cancellation_and_ordered_descriptor_duplication_are_owned() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     handle.cancel();
     let result = handle.wait().await.unwrap();
-    assert_eq!(result.outcome, ExecutionOutcome::Cancelled);
+    assert_eq!(result.outcome, ExecutionOutcome::Cancelled, "{result:?}");
     assert_eq!(result.runtime_error.unwrap().cleanup_complete, Some(true));
 }
 
@@ -396,11 +428,8 @@ async fn real_installed_external_capabilities() {
     }
 
     for (name, executable) in [("ruff", ruff), ("pip", pip)] {
-        let mut flint_request = request(
-            &format!("{name} --version"),
-            workspace.path(),
-            state.path(),
-        );
+        let mut flint_request =
+            request(&format!("{name} --version"), workspace.path(), state.path());
         flint_request.environment = environment.clone();
         let flint = host
             .runtime()
@@ -469,10 +498,7 @@ async fn process_count_is_shared_across_command_substitutions() {
     // Two nested spawns against a request-wide budget of exactly two: allowed.
     let result = host
         .runtime()
-        .execute(make(
-            "echo $(fixture repeat a 1) $(fixture repeat a 1)",
-            2,
-        ))
+        .execute(make("echo $(fixture repeat a 1) $(fixture repeat a 1)", 2))
         .await
         .unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Completed);

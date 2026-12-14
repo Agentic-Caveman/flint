@@ -2614,7 +2614,16 @@ Required scenarios include:
 
 ### 27.6 Cross-platform CI
 
-Every pull request runs the relevant matrix across supported Windows, Linux, and macOS architectures available to CI.
+Every pull request targeting `main` runs the existing locked workspace test
+suite on the Tier 1 hosts (Windows x86-64, Linux x86-64, macOS ARM64).
+All three jobs, changed-file Rust formatting, and the DCO check are mandatory
+merge checks. The historical foundation formatting exception in FND-002 is
+retained as a record of that milestone, not a prohibition on formatting
+new or modified Rust files. Routine CI does not reformat the legacy tree.
+Repository-local foundation qualification and the optional curated Bash
+comparison are separately available through manual workflow dispatch.
+Private qualification corpora and clean-machine installer acceptance remain
+separate release evidence.
 
 Stable release candidates run on actual platform hosts, not only cross-compilation.
 

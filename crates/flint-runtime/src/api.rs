@@ -1,9 +1,8 @@
 use crate::builtins::{
-    interpret_builtin_effects_with_home, interpret_builtin_effects_with_shell, parse_timeout_plan, plan_exit, plan_xargs,
-    run_builtin_interruptible, run_builtin_with_effects, run_sleep, BuiltinEffects, BuiltinOutput,
-    DuEntrySnapshot, DuPlan,
-    DuTargetSnapshot, DuTraversalSnapshot, ExitPlan, FOUNDATION_BUILTINS,
-    XARGS_CHILD_FAILURE_STATUS,
+    interpret_builtin_effects_with_home, interpret_builtin_effects_with_shell, parse_timeout_plan,
+    plan_exit, plan_xargs, run_builtin_interruptible, run_builtin_with_effects, run_sleep,
+    BuiltinEffects, BuiltinOutput, DuEntrySnapshot, DuPlan, DuTargetSnapshot, DuTraversalSnapshot,
+    ExitPlan, FOUNDATION_BUILTINS, XARGS_CHILD_FAILURE_STATUS,
 };
 use crate::evidence::{EvidenceEvent, OperationIdentity};
 use crate::host::{
@@ -13,9 +12,8 @@ use crate::host::{
 };
 use async_trait::async_trait;
 use flint_core::{
-    assignment_name, check, expand_word_with, parse,
-    CommandSubstitution, ErrorCode, ExpansionContext, ExpansionStatus, FlintError, RedirectionKind,
-    Steer, SubstitutionResult,
+    assignment_name, check, expand_word_with, parse, CommandSubstitution, ErrorCode,
+    ExpansionContext, ExpansionStatus, FlintError, RedirectionKind, Steer, SubstitutionResult,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -345,16 +343,12 @@ impl FlintRuntime {
             if result.outcome != ExecutionOutcome::Completed {
                 let (partial_stdout, partial_stderr) = budget.output_snapshot();
                 if result.stdout.observed_bytes == 0 && !partial_stdout.is_empty() {
-                    result.stdout = OutputDescriptor::from_bytes(
-                        &partial_stdout,
-                        limits.stdout_retained_bytes,
-                    );
+                    result.stdout =
+                        OutputDescriptor::from_bytes(&partial_stdout, limits.stdout_retained_bytes);
                 }
                 if result.stderr.observed_bytes == 0 && !partial_stderr.is_empty() {
-                    result.stderr = OutputDescriptor::from_bytes(
-                        &partial_stderr,
-                        limits.stderr_retained_bytes,
-                    );
+                    result.stderr =
+                        OutputDescriptor::from_bytes(&partial_stderr, limits.stderr_retained_bytes);
                 }
                 if let Some(error) = result.runtime_error.take() {
                     // An operation that already recorded its own cleanup
@@ -372,7 +366,10 @@ impl FlintRuntime {
                 let terminal = EvidenceEvent {
                     execution_id: task_id.clone(),
                     sequence: 0,
-                    kind: if matches!(result.outcome, ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut) {
+                    kind: if matches!(
+                        result.outcome,
+                        ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut
+                    ) {
                         "execution_cancelled"
                     } else if result.outcome == ExecutionOutcome::Denied {
                         "execution_denied"
@@ -381,13 +378,45 @@ impl FlintRuntime {
                     }
                     .into(),
                     fields: BTreeMap::from([
-                        ("outcome".into(), serde_json::to_value(&result.outcome).unwrap_or_default()),
-                        ("errorCode".into(), serde_json::to_value(result.runtime_error.as_ref().map(|error| &error.code)).unwrap_or_default()),
-                        ("cleanupComplete".into(), serde_json::json!(result.runtime_error.as_ref().and_then(|error| error.cleanup_complete).unwrap_or(true))),
-                        ("shellExitCode".into(), serde_json::json!(result.shell_exit_code)),
-                        ("partialMutations".into(), serde_json::json!(result.runtime_error.as_ref().map(|error| error.partial_mutations.as_slice()).unwrap_or_default())),
-                        ("stdout".into(), serde_json::to_value(&result.stdout).unwrap_or_default()),
-                        ("stderr".into(), serde_json::to_value(&result.stderr).unwrap_or_default()),
+                        (
+                            "outcome".into(),
+                            serde_json::to_value(&result.outcome).unwrap_or_default(),
+                        ),
+                        (
+                            "errorCode".into(),
+                            serde_json::to_value(
+                                result.runtime_error.as_ref().map(|error| &error.code),
+                            )
+                            .unwrap_or_default(),
+                        ),
+                        (
+                            "cleanupComplete".into(),
+                            serde_json::json!(result
+                                .runtime_error
+                                .as_ref()
+                                .and_then(|error| error.cleanup_complete)
+                                .unwrap_or(true)),
+                        ),
+                        (
+                            "shellExitCode".into(),
+                            serde_json::json!(result.shell_exit_code),
+                        ),
+                        (
+                            "partialMutations".into(),
+                            serde_json::json!(result
+                                .runtime_error
+                                .as_ref()
+                                .map(|error| error.partial_mutations.as_slice())
+                                .unwrap_or_default()),
+                        ),
+                        (
+                            "stdout".into(),
+                            serde_json::to_value(&result.stdout).unwrap_or_default(),
+                        ),
+                        (
+                            "stderr".into(),
+                            serde_json::to_value(&result.stderr).unwrap_or_default(),
+                        ),
                     ]),
                 };
                 let terminal_operation = budget
@@ -405,7 +434,14 @@ impl FlintRuntime {
                 {
                     result.outcome = ExecutionOutcome::Failed;
                     result.shell_exit_code = None;
-                    result.runtime_error = Some(error.cleanup(true));
+                    // Failure to publish terminal evidence must not erase a
+                    // failure to establish cleanup of the execution itself.
+                    if !result.runtime_error.as_ref().is_some_and(|primary| {
+                        primary.code == ErrorCode::CleanupFailed
+                            || primary.cleanup_complete == Some(false)
+                    }) {
+                        result.runtime_error = Some(error.cleanup(true));
+                    }
                 }
             }
 
@@ -559,9 +595,7 @@ struct InternalExecutionOutcome {
 
 impl From<ExecutionResult> for InternalExecutionOutcome {
     fn from(result: ExecutionResult) -> Self {
-        Self {
-            result,
-        }
+        Self { result }
     }
 }
 
@@ -574,10 +608,7 @@ impl From<ExecutionResult> for InternalExecutionOutcome {
 /// embedded implementation -- same token grammar (ASCII alphanumeric plus
 /// underscore), same "host defines a non-empty value" oracle, same one-notice-
 /// per-name dedup for the whole script.
-fn filtered_names_referenced(
-    script: &str,
-    env: &BTreeMap<String, String>,
-) -> Vec<String> {
+fn filtered_names_referenced(script: &str, env: &BTreeMap<String, String>) -> Vec<String> {
     let bytes = script.as_bytes();
     let mut names: Vec<String> = Vec::new();
     let mut index = 0usize;
@@ -630,7 +661,8 @@ async fn execute_request(
     inherited_logical_cwd: Option<PathBuf>,
 ) -> Result<InternalExecutionOutcome, FlintError> {
     let ast = parse(&request.script)?;
-    let filesystem = crate::filesystem::FileSystem::for_execution(&request.cwd, &request.state_root)?;
+    let filesystem =
+        crate::filesystem::FileSystem::for_execution(&request.cwd, &request.state_root)?;
     // Parent variables seed each pipeline. Only a one-command pipeline
     // commits its command-local mutations; multi-stage members stay isolated.
     // FLINT-ENV-001: the filter marker is part of the shell's own environment
@@ -638,10 +670,7 @@ async fn execute_request(
     // sees is the whole truth. It is seeded BEFORE the request's additions so
     // an explicit request value still wins, exactly as embedded orders
     // seed -> marker -> additions.
-    let mut variables = BTreeMap::from([(
-        String::from("FLINT_ENV_FILTERED"),
-        String::from("1"),
-    )]);
+    let mut variables = BTreeMap::from([(String::from("FLINT_ENV_FILTERED"), String::from("1"))]);
     variables.extend(
         request
             .environment
@@ -663,10 +692,20 @@ async fn execute_request(
     if parent_operation_id.is_none() {
         if let Some(serde_json::Value::Object(metadata)) = services.policy.policy_metadata() {
             let operation = OperationIdentity::new(operation_prefix.clone(), None);
-            record_evidence(&services, &events, &mut evidence, budget, &operation, EvidenceEvent {
-                execution_id: id.clone(), sequence: 0, kind: "effective_policy".into(),
-                fields: metadata.into_iter().collect(),
-            }).await?;
+            record_evidence(
+                &services,
+                &events,
+                &mut evidence,
+                budget,
+                &operation,
+                EvidenceEvent {
+                    execution_id: id.clone(),
+                    sequence: 0,
+                    kind: "effective_policy".into(),
+                    fields: metadata.into_iter().collect(),
+                },
+            )
+            .await?;
         }
     }
 
@@ -688,7 +727,14 @@ async fn execute_request(
             }
             if cancel.try_recv().is_ok() {
                 return Ok(InternalExecutionOutcome {
-                    result: cancellation_result(id, &request.limits, &cancel_reason, Vec::new(), Vec::new(), evidence),
+                    result: cancellation_result(
+                        id,
+                        &request.limits,
+                        &cancel_reason,
+                        Vec::new(),
+                        Vec::new(),
+                        evidence,
+                    ),
                 });
             }
             let mut pipeline_input = Vec::new();
@@ -713,7 +759,9 @@ async fn execute_request(
                 let mut substitution_operation_ids = Vec::new();
                 let mut forwarded_stderr_operation_ids = Vec::new();
                 let mut words: Vec<String> = Vec::new();
-                let assignment_count = command.words.iter()
+                let assignment_count = command
+                    .words
+                    .iter()
                     .take_while(|word| assignment_name(&word.raw).is_some())
                     .count();
                 let assignment_only = assignment_count == command.words.len();
@@ -724,7 +772,10 @@ async fn execute_request(
                         && words.first().is_some_and(|head| {
                             head.eq_ignore_ascii_case("export")
                                 || (head.eq_ignore_ascii_case("env")
-                                    && words.iter().skip(1).all(|word| assignment_name(word).is_some()))
+                                    && words
+                                        .iter()
+                                        .skip(1)
+                                        .all(|word| assignment_name(word).is_some()))
                         });
                     let mut substitution = RuntimeSubstitution {
                         id: &id,
@@ -750,37 +801,87 @@ async fn execute_request(
                         home: None,
                     };
                     let expansion = expand_word_with(
-                        word, &mut context, assignment_prefix || declaration, &mut expansion_status,
+                        word,
+                        &mut context,
+                        assignment_prefix || declaration,
+                        &mut expansion_status,
                         &mut substitution,
-                    ).await;
+                    )
+                    .await;
                     let failure = substitution.failure;
                     let expanded = match expansion {
                         Ok(expanded) => expanded,
                         Err(error) => {
                             stderr.extend(substitution_stderr);
-                            if matches!(failure, Some(ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut)) {
-                                return Ok(cancellation_result(id, &request.limits, &cancel_reason, stdout, stderr, evidence).into());
+                            if error.code == ErrorCode::CleanupFailed
+                                || error.cleanup_complete == Some(false)
+                            {
+                                return Ok(failed_result_with_output_evidence(
+                                    id,
+                                    ExecutionOutcome::Failed,
+                                    error.cleanup(false),
+                                    &request.limits,
+                                    stdout,
+                                    stderr,
+                                    evidence,
+                                )
+                                .into());
+                            }
+                            if matches!(
+                                failure,
+                                Some(ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut)
+                            ) {
+                                return Ok(cancellation_result(
+                                    id,
+                                    &request.limits,
+                                    &cancel_reason,
+                                    stdout,
+                                    stderr,
+                                    evidence,
+                                )
+                                .into());
                             }
                             if is_required_parameter_error(&error) {
-                                stderr.extend_from_slice(format!("flint: {}\n", error.message).as_bytes());
+                                stderr.extend_from_slice(
+                                    format!("flint: {}\n", error.message).as_bytes(),
+                                );
                                 if pipeline.commands.len() > 1 {
                                     pipeline_input.clear();
                                     pipeline_code = 1;
                                     continue 'stages;
                                 }
                                 return Ok(required_parameter_result(
-                                    id, error, &request.limits, stdout, stderr, evidence, budget,
-                                ).into());
+                                    id,
+                                    error,
+                                    &request.limits,
+                                    stdout,
+                                    stderr,
+                                    evidence,
+                                    budget,
+                                )
+                                .into());
                             }
                             return Ok(failed_result_with_output_evidence(
-                                id, failure.unwrap_or(ExecutionOutcome::Failed), error.cleanup(true),
-                                &request.limits, stdout, stderr, evidence,
-                            ).into());
+                                id,
+                                failure.unwrap_or(ExecutionOutcome::Failed),
+                                error.cleanup(true),
+                                &request.limits,
+                                stdout,
+                                stderr,
+                                evidence,
+                            )
+                            .into());
                         }
                     };
                     if assignment_prefix {
-                        let (key, value) = expanded.fields[0].split_once('=').expect("expanded assignment");
-                        let target = if assignment_only { &mut command_variables } else { &mut prefix_variables };
+                        let (key, value) = expanded.fields[0]
+                            .split_once('=')
+                            .expect("expanded assignment");
+                        let target = if assignment_only {
+                            &mut command_variables
+                        } else {
+                            &mut prefix_variables
+                        };
                         target.insert(key.to_owned(), value.to_owned());
                         continue;
                     }
@@ -790,10 +891,8 @@ async fn execute_request(
                         .zip(expanded.glob_masks)
                         .zip(expanded.backslash_separator_masks)
                     {
-                        let field_requests_glob = field
-                            .chars()
-                            .enumerate()
-                            .any(|(index, character)| {
+                        let field_requests_glob =
+                            field.chars().enumerate().any(|(index, character)| {
                                 glob_mask.get(index).copied().unwrap_or(false)
                                     && matches!(character, '*' | '?' | '[')
                             });
@@ -818,16 +917,53 @@ async fn execute_request(
                                 })
                                 .await
                                 .map_err(host_error)?;
-                            record_evidence(&services, &events, &mut evidence, budget, &operation, EvidenceEvent {
-                                execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
-                                fields: BTreeMap::from([("command".into(), serde_json::Value::String(words[0].clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into())), ("effect".into(), serde_json::Value::String("glob".into()))]),
-                            }).await?;
-                            if let PolicyDecision::Deny { code, reason, steer } = decision {
+                            record_evidence(
+                                &services,
+                                &events,
+                                &mut evidence,
+                                budget,
+                                &operation,
+                                EvidenceEvent {
+                                    execution_id: id.clone(),
+                                    sequence: 0,
+                                    kind: "authorization_decision".into(),
+                                    fields: BTreeMap::from([
+                                        (
+                                            "command".into(),
+                                            serde_json::Value::String(words[0].clone()),
+                                        ),
+                                        (
+                                            "decision".into(),
+                                            serde_json::Value::String(
+                                                policy_decision_name(&decision).into(),
+                                            ),
+                                        ),
+                                        ("effect".into(), serde_json::Value::String("glob".into())),
+                                    ]),
+                                },
+                            )
+                            .await?;
+                            if let PolicyDecision::Deny {
+                                code,
+                                reason,
+                                steer,
+                            } = decision
+                            {
                                 let mut error = FlintError::new(code, reason).construct("glob");
-                                if let Some(steer) = steer { error = error.with_steer(steer); }
-                                return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
+                                if let Some(steer) = steer {
+                                    error = error.with_steer(steer);
+                                }
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    ExecutionOutcome::Denied,
+                                    error,
+                                    &request.limits,
+                                    evidence,
+                                )
+                                .into());
                             }
-                            filesystem.permit_effect(crate::filesystem::EffectKind::Read, &glob_parent);
+                            filesystem
+                                .permit_effect(crate::filesystem::EffectKind::Read, &glob_parent);
                             words.extend(filesystem.glob_with_masks(
                                 &pipeline_cwd,
                                 &field,
@@ -844,8 +980,13 @@ async fn execute_request(
                 // CANONICAL head drives registry/dispatch/capability paths;
                 // the RAW spelling drives the compatibility refusals, whose
                 // observed messages preserve the user's spelling (h1-h5).
-                let raw_head = words.first().map(String::as_str).unwrap_or_default().to_string();
-                let name = canonical_fetch_head(words.first().map(String::as_str).unwrap_or_default());
+                let raw_head = words
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let name =
+                    canonical_fetch_head(words.first().map(String::as_str).unwrap_or_default());
                 let args = words.into_iter().skip(1).collect::<Vec<_>>();
                 let external_grant = if !name.is_empty()
                     && !FOUNDATION_BUILTINS.contains(&name.as_str())
@@ -949,9 +1090,7 @@ async fn execute_request(
                                 format!("{name} requires a capability grant"),
                             )
                             .construct("command")
-                            .with_steer(
-                                Steer::new("request_capability").detail("command", &name),
-                            );
+                            .with_steer(Steer::new("request_capability").detail("command", &name));
                             return Ok(failed_result_with_evidence(
                                 id,
                                 ExecutionOutcome::Denied,
@@ -1037,7 +1176,9 @@ async fn execute_request(
                     &pipeline_cwd,
                     &filesystem,
                     &expansion_status,
-                ).await {
+                )
+                .await
+                {
                     Ok(redirections) => redirections,
                     Err(error) if is_required_parameter_error(&error) => {
                         stderr.extend(substitution_stderr);
@@ -1048,8 +1189,15 @@ async fn execute_request(
                             continue 'stages;
                         }
                         return Ok(required_parameter_result(
-                            id, error, &request.limits, stdout, stderr, evidence, budget,
-                        ).into());
+                            id,
+                            error,
+                            &request.limits,
+                            stdout,
+                            stderr,
+                            evidence,
+                            budget,
+                        )
+                        .into());
                     }
                     Err(error) if error.shell_exit_code == Some(1) => {
                         stderr.extend(substitution_stderr);
@@ -1070,14 +1218,51 @@ async fn execute_request(
                 }
                 for authorization in redirection_authorizations(&id, &redirections) {
                     let permitted = permitted_effect(&authorization);
-                    let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
-                    record_evidence(&services, &events, &mut evidence, budget, &operation, EvidenceEvent {
-                        execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
-                        fields: BTreeMap::from([("command".into(), serde_json::Value::String(name.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
-                    }).await?;
-                    if let PolicyDecision::Deny { code, reason, steer } = decision {
-                        let mut error = FlintError::new(code, reason).construct("redirection"); if let Some(steer) = steer { error = error.with_steer(steer); }
-                        return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
+                    let decision = services
+                        .policy
+                        .evaluate(authorization)
+                        .await
+                        .map_err(host_error)?;
+                    record_evidence(
+                        &services,
+                        &events,
+                        &mut evidence,
+                        budget,
+                        &operation,
+                        EvidenceEvent {
+                            execution_id: id.clone(),
+                            sequence: 0,
+                            kind: "authorization_decision".into(),
+                            fields: BTreeMap::from([
+                                ("command".into(), serde_json::Value::String(name.clone())),
+                                (
+                                    "decision".into(),
+                                    serde_json::Value::String(
+                                        policy_decision_name(&decision).into(),
+                                    ),
+                                ),
+                            ]),
+                        },
+                    )
+                    .await?;
+                    if let PolicyDecision::Deny {
+                        code,
+                        reason,
+                        steer,
+                    } = decision
+                    {
+                        let mut error = FlintError::new(code, reason).construct("redirection");
+                        if let Some(steer) = steer {
+                            error = error.with_steer(steer);
+                        }
+                        return Ok(failed_result_with_evidence(
+                            id,
+                            ExecutionOutcome::Denied,
+                            error,
+                            &request.limits,
+                            evidence,
+                        )
+                        .into());
                     }
                     // The host allowed this redirection target. Record the exact
                     // effect so a later filesystem check outside the workspace
@@ -1087,7 +1272,12 @@ async fn execute_request(
                         filesystem.permit_effect(kind, &path);
                     }
                 }
-                let (command_input, mut routes) = match apply_input_redirections(&pipeline_input, &redirections, &filesystem, &pipeline_cwd) {
+                let (command_input, mut routes) = match apply_input_redirections(
+                    &pipeline_input,
+                    &redirections,
+                    &filesystem,
+                    &pipeline_cwd,
+                ) {
                     Ok(prepared) => prepared,
                     Err(error) if error.shell_exit_code == Some(1) => {
                         stderr.extend(substitution_stderr);
@@ -1098,7 +1288,8 @@ async fn execute_request(
                     }
                     Err(error) => return Err(error),
                 };
-                let exported_environment: BTreeMap<String, String> = command_variables.iter()
+                let exported_environment: BTreeMap<String, String> = command_variables
+                    .iter()
                     .filter(|(key, _)| command_exports.contains(*key))
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect();
@@ -1127,7 +1318,10 @@ async fn execute_request(
                             sequence: 0,
                             kind: "command_finished".into(),
                             fields: BTreeMap::from([
-                                ("command".into(), serde_json::Value::String("assignment".into())),
+                                (
+                                    "command".into(),
+                                    serde_json::Value::String("assignment".into()),
+                                ),
                                 ("kind".into(), serde_json::Value::String("builtin".into())),
                                 ("exitCode".into(), serde_json::Value::from(status)),
                             ]),
@@ -1197,7 +1391,8 @@ async fn execute_request(
                                 error,
                                 &request.limits,
                                 evidence,
-                            ).into());
+                            )
+                            .into());
                         }
                     }
                     if let Err(error) = verify_capability_digest(&grant) {
@@ -1207,9 +1402,11 @@ async fn execute_request(
                             error,
                             &request.limits,
                             evidence,
-                        ).into());
+                        )
+                        .into());
                     }
-                    let environment = external_process_environment(&exported_environment, &grant.environment);
+                    let environment =
+                        external_process_environment(&exported_environment, &grant.environment);
                     // Debit the REQUEST-wide budget: nested substitutions
                     // draw on the same allowance as flat commands.
                     if budget.processes.load(Ordering::Relaxed) >= request.limits.process_count {
@@ -1218,12 +1415,16 @@ async fn execute_request(
                             ExecutionOutcome::Failed,
                             FlintError::new(
                                 ErrorCode::CapabilitySpawnFailed,
-                                format!("process count limit exceeded: {}", request.limits.process_count),
+                                format!(
+                                    "process count limit exceeded: {}",
+                                    request.limits.process_count
+                                ),
                             )
                             .construct("process_count"),
                             &request.limits,
                             evidence,
-                        ).into());
+                        )
+                        .into());
                     }
                     budget.processes.fetch_add(1, Ordering::Relaxed);
                     routes.open_native_redirects(&filesystem, &pipeline_cwd)?;
@@ -1252,7 +1453,8 @@ async fn execute_request(
                                 error,
                                 &request.limits,
                                 evidence,
-                            ).into())
+                            )
+                            .into())
                         }
                     };
                     if process.cancelled {
@@ -1263,7 +1465,8 @@ async fn execute_request(
                             process.stdout,
                             process.stderr,
                             evidence,
-                        ).into());
+                        )
+                        .into());
                     }
                     if process.output_limit_exceeded {
                         return Ok(failed_result_with_output_evidence(
@@ -1277,7 +1480,8 @@ async fn execute_request(
                             process.stdout,
                             process.stderr,
                             evidence,
-                        ).into());
+                        )
+                        .into());
                     }
                     (
                         BuiltinOutput {
@@ -1291,14 +1495,20 @@ async fn execute_request(
                     )
                 } else {
                     let filesystem = filesystem.with_redirected_reads(
-                        routes.files.iter().filter(|file| file.truncate)
+                        routes
+                            .files
+                            .iter()
+                            .filter(|file| file.truncate)
                             .map(|file| file.target.path.clone()),
                     );
                     let fetch_plan = if is_fetch_command(&name) {
                         match parse_fetch_args(&name, &args) {
                             Ok(plan) => Some(plan),
                             Err(error) => {
-                                let outcome = if matches!(error.code, ErrorCode::NetworkDenied | ErrorCode::PolicyDenied) {
+                                let outcome = if matches!(
+                                    error.code,
+                                    ErrorCode::NetworkDenied | ErrorCode::PolicyDenied
+                                ) {
                                     ExecutionOutcome::Denied
                                 } else {
                                     ExecutionOutcome::Failed
@@ -1309,7 +1519,8 @@ async fn execute_request(
                                     error,
                                     &request.limits,
                                     evidence,
-                                ).into());
+                                )
+                                .into());
                             }
                         }
                     } else {
@@ -1324,7 +1535,8 @@ async fn execute_request(
                                 error,
                                 &request.limits,
                                 evidence,
-                            ).into());
+                            )
+                            .into());
                         }
                     };
                     let mut effects = match interpret_builtin_effects_with_shell(
@@ -1341,7 +1553,8 @@ async fn execute_request(
                                 error,
                                 &request.limits,
                                 evidence,
-                            ).into());
+                            )
+                            .into());
                         }
                     };
                     if name == "cd" {
@@ -1370,13 +1583,16 @@ async fn execute_request(
                     effects.stdin_is_file = routes.stdin_is_file;
                     if let Some(plan) = &fetch_plan {
                         effects.writes.extend(plan.output_path.iter().cloned());
-                        effects.writes.extend(plan.dump_header.iter().filter(|path| path.as_str() != "-").cloned());
+                        effects.writes.extend(
+                            plan.dump_header
+                                .iter()
+                                .filter(|path| path.as_str() != "-")
+                                .cloned(),
+                        );
                     }
-                    if let Err(error) = prepare_recursive_remove_effects(
-                        &mut effects,
-                        &pipeline_cwd,
-                        &filesystem,
-                    ) {
+                    if let Err(error) =
+                        prepare_recursive_remove_effects(&mut effects, &pipeline_cwd, &filesystem)
+                    {
                         return Ok(failed_result_with_evidence(
                             id,
                             ExecutionOutcome::Failed,
@@ -1386,17 +1602,55 @@ async fn execute_request(
                         )
                         .into());
                     }
-                    for authorization in builtin_authorizations(&id, &name, &effects, &pipeline_cwd, &filesystem)? {
+                    for authorization in
+                        builtin_authorizations(&id, &name, &effects, &pipeline_cwd, &filesystem)?
+                    {
                         let permitted = permitted_effect(&authorization);
-                        let decision = services.policy.evaluate(authorization).await.map_err(host_error)?;
-                        record_evidence(&services, &events, &mut evidence, budget, &operation, EvidenceEvent {
-                            execution_id: id.clone(), sequence: 0, kind: "authorization_decision".into(),
-                            fields: BTreeMap::from([("command".into(), serde_json::Value::String(name.clone())), ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into()))]),
-                        }).await?;
-                        if let PolicyDecision::Deny { code, reason, steer } = decision {
+                        let decision = services
+                            .policy
+                            .evaluate(authorization)
+                            .await
+                            .map_err(host_error)?;
+                        record_evidence(
+                            &services,
+                            &events,
+                            &mut evidence,
+                            budget,
+                            &operation,
+                            EvidenceEvent {
+                                execution_id: id.clone(),
+                                sequence: 0,
+                                kind: "authorization_decision".into(),
+                                fields: BTreeMap::from([
+                                    ("command".into(), serde_json::Value::String(name.clone())),
+                                    (
+                                        "decision".into(),
+                                        serde_json::Value::String(
+                                            policy_decision_name(&decision).into(),
+                                        ),
+                                    ),
+                                ]),
+                            },
+                        )
+                        .await?;
+                        if let PolicyDecision::Deny {
+                            code,
+                            reason,
+                            steer,
+                        } = decision
+                        {
                             let mut error = FlintError::new(code, reason).construct("builtin");
-                            if let Some(steer) = steer { error = error.with_steer(steer); }
-                            return Ok(failed_result_with_evidence(id, ExecutionOutcome::Denied, error, &request.limits, evidence).into());
+                            if let Some(steer) = steer {
+                                error = error.with_steer(steer);
+                            }
+                            return Ok(failed_result_with_evidence(
+                                id,
+                                ExecutionOutcome::Denied,
+                                error,
+                                &request.limits,
+                                evidence,
+                            )
+                            .into());
                         }
                         // The host allowed this declared effect: record the
                         // exact granted path so out-of-root operands execute
@@ -1406,13 +1660,30 @@ async fn execute_request(
                         }
                     }
                     if let Err(refusal) = prepare_transfer_paths(
-                        &name, &mut effects, &pipeline_cwd, &filesystem,
-                        ChildContext { id: &id, request: &request, services: &services,
-                            events: &events, evidence: &mut evidence, budget, operation: &operation },
-                    ).await {
+                        &name,
+                        &mut effects,
+                        &pipeline_cwd,
+                        &filesystem,
+                        ChildContext {
+                            id: &id,
+                            request: &request,
+                            services: &services,
+                            events: &events,
+                            evidence: &mut evidence,
+                            budget,
+                            operation: &operation,
+                        },
+                    )
+                    .await
+                    {
                         return Ok(failed_result_with_evidence(
-                            id, refusal.outcome, refusal.error, &request.limits, evidence,
-                        ).into());
+                            id,
+                            refusal.outcome,
+                            refusal.error,
+                            &request.limits,
+                            evidence,
+                        )
+                        .into());
                     }
                     let archive_sources = match archive_plan.as_ref() {
                         Some(ArchivePlan::ZipCreate { sources, .. })
@@ -1489,14 +1760,33 @@ async fn execute_request(
                     }
                     let directory_diff = if let Some(plan) = &effects.diff_plan {
                         match compare_directories(
-                            plan, &pipeline_cwd, &filesystem, &command_input,
-                            ChildContext { id: &id, request: &request, services: &services,
-                                events: &events, evidence: &mut evidence, budget, operation: &operation },
-                        ).await {
+                            plan,
+                            &pipeline_cwd,
+                            &filesystem,
+                            &command_input,
+                            ChildContext {
+                                id: &id,
+                                request: &request,
+                                services: &services,
+                                events: &events,
+                                evidence: &mut evidence,
+                                budget,
+                                operation: &operation,
+                            },
+                        )
+                        .await
+                        {
                             Ok(result) => result,
-                            Err(refusal) => return Ok(failed_result_with_evidence(
-                                id, refusal.outcome, refusal.error, &request.limits, evidence,
-                            ).into()),
+                            Err(refusal) => {
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    refusal.outcome,
+                                    refusal.error,
+                                    &request.limits,
+                                    evidence,
+                                )
+                                .into())
+                            }
                         }
                     } else {
                         None
@@ -1507,7 +1797,9 @@ async fn execute_request(
                         crate::builtins::lookup_command(&name, &args, &pipeline_cwd, |command| {
                             services.capabilities.approved_executable_path(command)
                         })
-                    } else if is_fetch_command(&name) && fetch_plan.as_ref().is_some_and(|plan| plan.url.is_none()) {
+                    } else if is_fetch_command(&name)
+                        && fetch_plan.as_ref().is_some_and(|plan| plan.url.is_none())
+                    {
                         BuiltinOutput {
                             stdout: Vec::new(),
                             stderr: format!("{name}: missing URL\n").into_bytes(),
@@ -1552,9 +1844,18 @@ async fn execute_request(
                                             sequence: 0,
                                             kind: "authorization_decision".into(),
                                             fields: BTreeMap::from([
-                                                ("command".into(), serde_json::Value::String(name.clone())),
-                                                ("decision".into(), serde_json::Value::String("allow".into())),
-                                                ("url".into(), serde_json::Value::String(url.clone())),
+                                                (
+                                                    "command".into(),
+                                                    serde_json::Value::String(name.clone()),
+                                                ),
+                                                (
+                                                    "decision".into(),
+                                                    serde_json::Value::String("allow".into()),
+                                                ),
+                                                (
+                                                    "url".into(),
+                                                    serde_json::Value::String(url.clone()),
+                                                ),
                                             ]),
                                         },
                                     )
@@ -1576,10 +1877,22 @@ async fn execute_request(
                                             ("host".into(), serde_json::json!(response.host)),
                                             ("status".into(), serde_json::json!(response.status)),
                                             ("headers".into(), serde_json::json!(response.headers)),
-                                            ("responseBytes".into(), serde_json::json!(response.bytes.len())),
-                                            ("finalUrl".into(), serde_json::json!(response.final_url)),
-                                            ("hops".into(), serde_json::json!(response.authorized_urls)),
-                                            ("truncated".into(), serde_json::json!(response.truncated)),
+                                            (
+                                                "responseBytes".into(),
+                                                serde_json::json!(response.bytes.len()),
+                                            ),
+                                            (
+                                                "finalUrl".into(),
+                                                serde_json::json!(response.final_url),
+                                            ),
+                                            (
+                                                "hops".into(),
+                                                serde_json::json!(response.authorized_urls),
+                                            ),
+                                            (
+                                                "truncated".into(),
+                                                serde_json::json!(response.truncated),
+                                            ),
                                         ]),
                                     },
                                 )
@@ -1587,14 +1900,35 @@ async fn execute_request(
                                 result
                             }
                             Ok((result, None)) => result,
-                            Err(error) if error.code == ErrorCode::ExecutionFailed && error.construct.as_deref() == Some("fetch") => BuiltinOutput {
-                                stdout: Vec::new(),
-                                stderr: format!("{}\n", error.message).into_bytes(),
-                                code: 7,
-                                cwd: pipeline_cwd.clone(),
-                                mutations: Vec::new(),
-                            },
-                            Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied | ErrorCode::NetworkDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence).into()),
+                            Err(error)
+                                if error.code == ErrorCode::ExecutionFailed
+                                    && error.construct.as_deref() == Some("fetch") =>
+                            {
+                                BuiltinOutput {
+                                    stdout: Vec::new(),
+                                    stderr: format!("{}\n", error.message).into_bytes(),
+                                    code: 7,
+                                    cwd: pipeline_cwd.clone(),
+                                    mutations: Vec::new(),
+                                }
+                            }
+                            Err(error) => {
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    if matches!(
+                                        error.code,
+                                        ErrorCode::PolicyDenied | ErrorCode::NetworkDenied
+                                    ) {
+                                        ExecutionOutcome::Denied
+                                    } else {
+                                        ExecutionOutcome::Failed
+                                    },
+                                    error,
+                                    &request.limits,
+                                    evidence,
+                                )
+                                .into())
+                            }
                         }
                     } else if let Some(plan) = archive_plan.as_ref() {
                         match run_archive_builtin(
@@ -1605,22 +1939,53 @@ async fn execute_request(
                             archive_collection.as_ref(),
                         ) {
                             Ok(result) => result,
-                            Err(error) => return Ok(failed_result_with_evidence(id, if matches!(error.code, ErrorCode::PolicyDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed }, error, &request.limits, evidence).into()),
+                            Err(error) => {
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    if matches!(error.code, ErrorCode::PolicyDenied) {
+                                        ExecutionOutcome::Denied
+                                    } else {
+                                        ExecutionOutcome::Failed
+                                    },
+                                    error,
+                                    &request.limits,
+                                    evidence,
+                                )
+                                .into())
+                            }
                         }
                     } else if name == "xargs" {
                         let plan = match plan_xargs(&args, &command_input) {
                             Ok(plan) => plan,
-                            Err(error) => return Ok(failed_result_with_evidence(id, ExecutionOutcome::Failed, error, &request.limits, evidence).into()),
+                            Err(error) => {
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    ExecutionOutcome::Failed,
+                                    error,
+                                    &request.limits,
+                                    evidence,
+                                )
+                                .into())
+                            }
                         };
                         // C56 supplement: the xargs child head lowercases for
                         // the registry lookup and builtin dispatch (CD
                         // executor.rs:2702); the plan keeps the raw spelling.
                         let xargs_head = plan.command.to_ascii_lowercase();
                         if FOUNDATION_BUILTINS.contains(&xargs_head.as_str()) {
-                            let mut combined = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
+                            let mut combined = BuiltinOutput {
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                code: 0,
+                                cwd: pipeline_cwd.clone(),
+                                mutations: Vec::new(),
+                            };
                             let mut any_child_failed = false;
-                            for (batch_index, invocation) in plan.invocations.into_iter().enumerate() {
-                                let invocation_operation = operation.child(format!("xargs:{batch_index}"));
+                            for (batch_index, invocation) in
+                                plan.invocations.into_iter().enumerate()
+                            {
+                                let invocation_operation =
+                                    operation.child(format!("xargs:{batch_index}"));
                                 let result = match run_builtin_child(
                                     &xargs_head,
                                     &invocation,
@@ -1638,11 +2003,20 @@ async fn execute_request(
                                         budget,
                                         operation: &invocation_operation,
                                     },
-                                ).await {
+                                )
+                                .await
+                                {
                                     Ok(result) => result,
-                                    Err(refusal) => return Ok(failed_result_with_evidence(
-                                        id, refusal.outcome, refusal.error, &request.limits, evidence,
-                                    ).into()),
+                                    Err(refusal) => {
+                                        return Ok(failed_result_with_evidence(
+                                            id,
+                                            refusal.outcome,
+                                            refusal.error,
+                                            &request.limits,
+                                            evidence,
+                                        )
+                                        .into())
+                                    }
                                 };
                                 combined.stdout.extend(result.stdout);
                                 combined.stderr.extend(result.stderr);
@@ -1655,14 +2029,27 @@ async fn execute_request(
                                 combined.stderr.extend_from_slice(error.as_bytes());
                                 combined.code = 1;
                             } else {
-                                combined.code = if any_child_failed { XARGS_CHILD_FAILURE_STATUS } else { 0 };
+                                combined.code = if any_child_failed {
+                                    XARGS_CHILD_FAILURE_STATUS
+                                } else {
+                                    0
+                                };
                             }
                             combined
                         } else {
-                            let mut combined = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
+                            let mut combined = BuiltinOutput {
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                code: 0,
+                                cwd: pipeline_cwd.clone(),
+                                mutations: Vec::new(),
+                            };
                             let mut any_child_failed = false;
-                            for (batch_index, invocation) in plan.invocations.into_iter().enumerate() {
-                                let invocation_operation = operation.child(format!("xargs:{batch_index}"));
+                            for (batch_index, invocation) in
+                                plan.invocations.into_iter().enumerate()
+                            {
+                                let invocation_operation =
+                                    operation.child(format!("xargs:{batch_index}"));
                                 let result = match run_xargs_capability(
                                     &plan.command,
                                     &invocation,
@@ -1670,18 +2057,44 @@ async fn execute_request(
                                     &exported_environment,
                                     &mut cancel,
                                     &cancel_reason,
-                                    ChildContext { id: &id, request: &request, services: &services,
-                                        events: &events, evidence: &mut evidence, budget,
-                                        operation: &invocation_operation },
-    (&filesystem, &mut routes),
-                                ).await {
+                                    None,
+                                    ChildContext {
+                                        id: &id,
+                                        request: &request,
+                                        services: &services,
+                                        events: &events,
+                                        evidence: &mut evidence,
+                                        budget,
+                                        operation: &invocation_operation,
+                                    },
+                                    (&filesystem, &mut routes),
+                                )
+                                .await
+                                {
                                     Ok(result) => result,
                                     Err(error) => {
-                                        let outcome = if matches!(error.code, ErrorCode::CapabilityRequired | ErrorCode::CapabilityUnknown | ErrorCode::PolicyDenied) { ExecutionOutcome::Denied }
-                                            else if error.code == ErrorCode::TimedOut { ExecutionOutcome::TimedOut }
-                                            else if error.code == ErrorCode::Cancelled { ExecutionOutcome::Cancelled }
-                                            else { ExecutionOutcome::Failed };
-                                        return Ok(failed_result_with_evidence(id, outcome, error, &request.limits, evidence).into());
+                                        let outcome = if matches!(
+                                            error.code,
+                                            ErrorCode::CapabilityRequired
+                                                | ErrorCode::CapabilityUnknown
+                                                | ErrorCode::PolicyDenied
+                                        ) {
+                                            ExecutionOutcome::Denied
+                                        } else if error.code == ErrorCode::TimedOut {
+                                            ExecutionOutcome::TimedOut
+                                        } else if error.code == ErrorCode::Cancelled {
+                                            ExecutionOutcome::Cancelled
+                                        } else {
+                                            ExecutionOutcome::Failed
+                                        };
+                                        return Ok(failed_result_with_evidence(
+                                            id,
+                                            outcome,
+                                            error,
+                                            &request.limits,
+                                            evidence,
+                                        )
+                                        .into());
                                     }
                                 };
 
@@ -1695,7 +2108,11 @@ async fn execute_request(
                                 combined.stderr.extend_from_slice(error.as_bytes());
                                 combined.code = 1;
                             } else {
-                                combined.code = if any_child_failed { XARGS_CHILD_FAILURE_STATUS } else { 0 };
+                                combined.code = if any_child_failed {
+                                    XARGS_CHILD_FAILURE_STATUS
+                                } else {
+                                    0
+                                };
                             }
                             combined
                         }
@@ -1724,16 +2141,28 @@ async fn execute_request(
                             mutations: Vec::new(),
                         }
                     } else if name == "env" {
-                        let mut plan = effects.env_plan.as_ref().expect("env interpretation").clone();
+                        let mut plan = effects
+                            .env_plan
+                            .as_ref()
+                            .expect("env interpretation")
+                            .clone();
                         let mut overlay = exported_environment;
                         let mut operation = operation.child("env:child");
                         loop {
                             overlay.extend(std::mem::take(&mut plan.assignments));
-                            let Some((head, child_args)) = &plan.child else { break; };
-                            if !head.eq_ignore_ascii_case("env") { break; }
+                            let Some((head, child_args)) = &plan.child else {
+                                break;
+                            };
+                            if !head.eq_ignore_ascii_case("env") {
+                                break;
+                            }
                             plan = interpret_builtin_effects_with_home(
-                                "env", child_args, overlay.get("HOME").map(String::as_str),
-                            )?.env_plan.expect("env interpretation");
+                                "env",
+                                child_args,
+                                overlay.get("HOME").map(String::as_str),
+                            )?
+                            .env_plan
+                            .expect("env interpretation");
                             operation = operation.child("env:child");
                         }
                         if plan.policy {
@@ -1757,7 +2186,8 @@ async fn execute_request(
                                     error,
                                     &request.limits,
                                     evidence,
-                                ).into());
+                                )
+                                .into());
                             }
                             // C56 supplement: the child head lowercases for
                             // the registry lookup and dispatch (CD
@@ -1773,15 +2203,32 @@ async fn execute_request(
                                     &filesystem,
                                     &command_input,
                                     None,
-                                    ChildContext { id: &id, request: &request, services: &services,
-                                        events: &events, evidence: &mut evidence, budget,
-                                        operation: &operation },
-                                ).await {
+                                    ChildContext {
+                                        id: &id,
+                                        request: &request,
+                                        services: &services,
+                                        events: &events,
+                                        evidence: &mut evidence,
+                                        budget,
+                                        operation: &operation,
+                                    },
+                                )
+                                .await
+                                {
                                     Ok(mut result) => {
                                         result.cwd = pipeline_cwd.clone();
                                         result
                                     }
-                                    Err(refusal) => return Ok(failed_result_with_evidence(id, refusal.outcome, refusal.error, &request.limits, evidence).into()),
+                                    Err(refusal) => {
+                                        return Ok(failed_result_with_evidence(
+                                            id,
+                                            refusal.outcome,
+                                            refusal.error,
+                                            &request.limits,
+                                            evidence,
+                                        )
+                                        .into())
+                                    }
                                 }
                             } else {
                                 // The overlay reaches external children through
@@ -1793,15 +2240,41 @@ async fn execute_request(
                                     &overlay,
                                     &mut cancel,
                                     &cancel_reason,
-                                    ChildContext { id: &id, request: &request, services: &services,
-                                        events: &events, evidence: &mut evidence, budget,
-                                        operation: &operation },
-    (&filesystem, &mut routes),
-                                ).await {
+                                    None,
+                                    ChildContext {
+                                        id: &id,
+                                        request: &request,
+                                        services: &services,
+                                        events: &events,
+                                        evidence: &mut evidence,
+                                        budget,
+                                        operation: &operation,
+                                    },
+                                    (&filesystem, &mut routes),
+                                )
+                                .await
+                                {
                                     Ok(result) => result,
                                     Err(error) => {
-                                        let outcome = if matches!(error.code, ErrorCode::CapabilityRequired | ErrorCode::CapabilityUnknown | ErrorCode::CapabilityDenied | ErrorCode::PolicyDenied) { ExecutionOutcome::Denied } else { ExecutionOutcome::Failed };
-                                        return Ok(failed_result_with_evidence(id, outcome, error, &request.limits, evidence).into());
+                                        let outcome = if matches!(
+                                            error.code,
+                                            ErrorCode::CapabilityRequired
+                                                | ErrorCode::CapabilityUnknown
+                                                | ErrorCode::CapabilityDenied
+                                                | ErrorCode::PolicyDenied
+                                        ) {
+                                            ExecutionOutcome::Denied
+                                        } else {
+                                            ExecutionOutcome::Failed
+                                        };
+                                        return Ok(failed_result_with_evidence(
+                                            id,
+                                            outcome,
+                                            error,
+                                            &request.limits,
+                                            evidence,
+                                        )
+                                        .into());
                                     }
                                 }
                             }
@@ -1810,19 +2283,41 @@ async fn execute_request(
                             for (key, value) in &overlay {
                                 stdout.extend_from_slice(format!("{key}={value}\n").as_bytes());
                             }
-                            BuiltinOutput { stdout, stderr: Vec::new(), code: 0, cwd: pipeline_cwd.clone(), mutations: Vec::new() }
+                            BuiltinOutput {
+                                stdout,
+                                stderr: Vec::new(),
+                                code: 0,
+                                cwd: pipeline_cwd.clone(),
+                                mutations: Vec::new(),
+                            }
                         }
                     } else if name == "timeout" {
-                        let plan = effects.timeout_plan.as_ref().expect("timeout interpretation").clone();
+                        let plan = effects
+                            .timeout_plan
+                            .as_ref()
+                            .expect("timeout interpretation")
+                            .clone();
                         if plan.seconds_raw.is_empty() {
                             // C47 matrix shapes: no operands at all is a
                             // missing DURATION; a duration with no command is
                             // a missing COMMAND. Both are shell results.
-                            let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 1, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
+                            let mut result = BuiltinOutput {
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                code: 1,
+                                cwd: pipeline_cwd.clone(),
+                                mutations: Vec::new(),
+                            };
                             result.stderr = b"timeout: missing duration operand\n".to_vec();
                             result
                         } else if plan.child_head.is_empty() {
-                            let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 1, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
+                            let mut result = BuiltinOutput {
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                code: 1,
+                                cwd: pipeline_cwd.clone(),
+                                mutations: Vec::new(),
+                            };
                             result.stderr = b"timeout: missing command operand\n".to_vec();
                             result
                         } else {
@@ -1836,8 +2331,13 @@ async fn execute_request(
                                     head = String::new();
                                     break;
                                 }
-                                if let Some(inner_deadline) = timeout_deadline(&inner.seconds_raw, started)? {
-                                    effective = Some(effective.map_or(inner_deadline, |outer| outer.min(inner_deadline)));
+                                if let Some(inner_deadline) =
+                                    timeout_deadline(&inner.seconds_raw, started)?
+                                {
+                                    effective =
+                                        Some(effective.map_or(inner_deadline, |outer| {
+                                            outer.min(inner_deadline)
+                                        }));
                                 }
                                 head = inner.child_head;
                                 child_args = inner.child_args;
@@ -1847,7 +2347,13 @@ async fn execute_request(
                             // executor.rs:2702).
                             let head_canonical = head.to_ascii_lowercase();
                             if head.is_empty() {
-                                let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 1, cwd: pipeline_cwd.clone(), mutations: Vec::new() };
+                                let mut result = BuiltinOutput {
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    code: 1,
+                                    cwd: pipeline_cwd.clone(),
+                                    mutations: Vec::new(),
+                                };
                                 result.stderr = b"timeout: missing command operand\n".to_vec();
                                 result
                             } else if FOUNDATION_BUILTINS.contains(&head_canonical.as_str()) {
@@ -1859,17 +2365,34 @@ async fn execute_request(
                                     &filesystem,
                                     &command_input,
                                     effective,
-                                    ChildContext { id: &id, request: &request, services: &services,
-                                        events: &events, evidence: &mut evidence, budget,
-                                        operation: &operation.child("timeout:child") },
-                                ).await {
+                                    ChildContext {
+                                        id: &id,
+                                        request: &request,
+                                        services: &services,
+                                        events: &events,
+                                        evidence: &mut evidence,
+                                        budget,
+                                        operation: &operation.child("timeout:child"),
+                                    },
+                                )
+                                .await
+                                {
                                     Ok(mut result) => {
                                         // A timeout child is a wrapper process;
                                         // its builtin cwd cannot mutate the parent shell.
                                         result.cwd = pipeline_cwd.clone();
                                         result
                                     }
-                                    Err(refusal) => return Ok(failed_result_with_evidence(id, refusal.outcome, refusal.error, &request.limits, evidence).into()),
+                                    Err(refusal) => {
+                                        return Ok(failed_result_with_evidence(
+                                            id,
+                                            refusal.outcome,
+                                            refusal.error,
+                                            &request.limits,
+                                            evidence,
+                                        )
+                                        .into())
+                                    }
                                 }
                             } else {
                                 let child_operation = operation.child("timeout:child");
@@ -1880,26 +2403,45 @@ async fn execute_request(
                                     &exported_environment,
                                     &mut cancel,
                                     &cancel_reason,
-                                    ChildContext { id: &id, request: &request, services: &services,
-                                        events: &events, evidence: &mut evidence, budget,
-                                        operation: &child_operation },
-    (&filesystem, &mut routes),
+                                    effective,
+                                    ChildContext {
+                                        id: &id,
+                                        request: &request,
+                                        services: &services,
+                                        events: &events,
+                                        evidence: &mut evidence,
+                                        budget,
+                                        operation: &child_operation,
+                                    },
+                                    (&filesystem, &mut routes),
                                 );
-                                let outcome = if let Some(deadline) = effective {
-                                    tokio::time::timeout_at(deadline.into(), child).await
-                                } else {
-                                    Ok(child.await)
-                                };
-                                match outcome {
-                                    Ok(Ok(result)) => result,
-                                    Ok(Err(error)) => {
-                                        let outcome = if matches!(error.code, ErrorCode::CapabilityRequired | ErrorCode::CapabilityUnknown | ErrorCode::CapabilityDenied | ErrorCode::PolicyDenied) { ExecutionOutcome::Denied }
-                                            else if error.code == ErrorCode::TimedOut { ExecutionOutcome::TimedOut }
-                                            else if error.code == ErrorCode::Cancelled { ExecutionOutcome::Cancelled }
-                                            else { ExecutionOutcome::Failed };
-                                        return Ok(failed_result_with_evidence(id, outcome, error, &request.limits, evidence).into());
+                                match child.await {
+                                    Ok(result) => result,
+                                    Err(error) => {
+                                        let outcome = if matches!(
+                                            error.code,
+                                            ErrorCode::CapabilityRequired
+                                                | ErrorCode::CapabilityUnknown
+                                                | ErrorCode::CapabilityDenied
+                                                | ErrorCode::PolicyDenied
+                                        ) {
+                                            ExecutionOutcome::Denied
+                                        } else if error.code == ErrorCode::TimedOut {
+                                            ExecutionOutcome::TimedOut
+                                        } else if error.code == ErrorCode::Cancelled {
+                                            ExecutionOutcome::Cancelled
+                                        } else {
+                                            ExecutionOutcome::Failed
+                                        };
+                                        return Ok(failed_result_with_evidence(
+                                            id,
+                                            outcome,
+                                            error,
+                                            &request.limits,
+                                            evidence,
+                                        )
+                                        .into());
                                     }
-                                    Err(_elapsed) => BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 124, cwd: pipeline_cwd.clone(), mutations: Vec::new() },
                                 }
                             }
                         }
@@ -1931,37 +2473,59 @@ async fn execute_request(
                             cwd: pipeline_cwd.clone(),
                             mutations: Vec::new(),
                         }
-                    } else { match run_builtin_interruptible(
-                        &name, &args, &command_input, &pipeline_cwd, &filesystem, &effects, Some(&cancel_reason),
-                    ) {
-                        Ok(result) => result,
-                        Err(error) if matches!(error.code, ErrorCode::Cancelled | ErrorCode::TimedOut) => {
-                            return Ok(cancellation_result(id, &request.limits, &cancel_reason, stdout, stderr, evidence).into());
+                    } else {
+                        match run_builtin_interruptible(
+                            &name,
+                            &args,
+                            &command_input,
+                            &pipeline_cwd,
+                            &filesystem,
+                            &effects,
+                            Some(&cancel_reason),
+                        ) {
+                            Ok(result) => result,
+                            Err(error)
+                                if matches!(
+                                    error.code,
+                                    ErrorCode::Cancelled | ErrorCode::TimedOut
+                                ) =>
+                            {
+                                return Ok(cancellation_result(
+                                    id,
+                                    &request.limits,
+                                    &cancel_reason,
+                                    stdout,
+                                    stderr,
+                                    evidence,
+                                )
+                                .into());
+                            }
+                            Err(error) => {
+                                // A builtin's own refusal keeps its class: the
+                                // undeclared-Read denial (cd's sentinel and /dev/
+                                // targets, refused exactly as the effect layer
+                                // refuses an undeclared read) is a denial with the
+                                // same code and outcome embedded reports. Nothing
+                                // else changes: an authorization-phase PolicyDenied
+                                // (Denied) is a different moment from a builtin-
+                                // internal one (Failed), and find's fail-closed
+                                // walk pins exactly that distinction.
+                                let outcome = if error.code == ErrorCode::IoDenied {
+                                    ExecutionOutcome::Denied
+                                } else {
+                                    ExecutionOutcome::Failed
+                                };
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    outcome,
+                                    error,
+                                    &request.limits,
+                                    evidence,
+                                )
+                                .into());
+                            }
                         }
-                        Err(error) => {
-                            // A builtin's own refusal keeps its class: the
-                            // undeclared-Read denial (cd's sentinel and /dev/
-                            // targets, refused exactly as the effect layer
-                            // refuses an undeclared read) is a denial with the
-                            // same code and outcome embedded reports. Nothing
-                            // else changes: an authorization-phase PolicyDenied
-                            // (Denied) is a different moment from a builtin-
-                            // internal one (Failed), and find's fail-closed
-                            // walk pins exactly that distinction.
-                            let outcome = if error.code == ErrorCode::IoDenied {
-                                ExecutionOutcome::Denied
-                            } else {
-                                ExecutionOutcome::Failed
-                            };
-                            return Ok(failed_result_with_evidence(
-                                id,
-                                outcome,
-                                error,
-                                &request.limits,
-                                evidence,
-                            ).into())
-                        }
-                    }};
+                    };
                     (result, "builtin")
                 };
                 let mut result = result;
@@ -1981,22 +2545,20 @@ async fn execute_request(
                     } else {
                         command_variables.remove("OLDPWD");
                     }
-                    let logical = command_cd_logical
-                        .unwrap_or_else(|| result.cwd.clone());
-                    command_variables.insert(
-                        String::from("PWD"),
-                        logical.to_string_lossy().into_owned(),
-                    );
+                    let logical = command_cd_logical.unwrap_or_else(|| result.cwd.clone());
+                    command_variables
+                        .insert(String::from("PWD"), logical.to_string_lossy().into_owned());
                     logical_cwd_after_command = Some(logical);
                 }
                 for (key, (previous, was_exported)) in temporary_previous {
-                    let changed_by_builtin = result.code == 0 && match name.as_str() {
-                        "cd" => matches!(key.as_str(), "PWD" | "OLDPWD"),
-                        "export" | "unset" => args.iter().any(|arg| {
-                            arg.split_once('=').map_or(arg.as_str(), |(name, _)| name) == key
-                        }),
-                        _ => false,
-                    };
+                    let changed_by_builtin = result.code == 0
+                        && match name.as_str() {
+                            "cd" => matches!(key.as_str(), "PWD" | "OLDPWD"),
+                            "export" | "unset" => args.iter().any(|arg| {
+                                arg.split_once('=').map_or(arg.as_str(), |(name, _)| name) == key
+                            }),
+                            _ => false,
+                        };
                     if !changed_by_builtin {
                         if !was_exported {
                             command_exports.remove(&key);
@@ -2013,7 +2575,13 @@ async fn execute_request(
                     combined.extend(result.stderr);
                     result.stderr = combined;
                 }
-                let (routed_stdout, routed_stderr, redirected_paths) = match route_outputs(result.stdout, result.stderr, routes, &filesystem, &pipeline_cwd) {
+                let (routed_stdout, routed_stderr, redirected_paths) = match route_outputs(
+                    result.stdout,
+                    result.stderr,
+                    routes,
+                    &filesystem,
+                    &pipeline_cwd,
+                ) {
                     Ok(outputs) => outputs,
                     Err(error) => {
                         let mut mutations = result.mutations;
@@ -2022,7 +2590,9 @@ async fn execute_request(
                         return Err(error.partial_mutations(mutations).cleanup(cleanup_complete));
                     }
                 };
-                result.stdout = routed_stdout; result.stderr = routed_stderr; result.mutations.extend(redirected_paths);
+                result.stdout = routed_stdout;
+                result.stderr = routed_stderr;
+                result.mutations.extend(redirected_paths);
                 record_evidence(
                     &services,
                     &events,
@@ -2047,26 +2617,59 @@ async fn execute_request(
                                 serde_json::Value::String(command_kind.into()),
                             ),
                             ("exitCode".into(), serde_json::Value::from(result.code)),
-                            ("stdoutBytes".into(), serde_json::Value::from(result.stdout.len())),
-                            ("stdoutSha256".into(), serde_json::Value::String(format!("{:x}", Sha256::digest(&result.stdout)))),
-                            ("stderrBytes".into(), serde_json::Value::from(result.stderr.len())),
-                            ("stderrSha256".into(), serde_json::Value::String(format!("{:x}", Sha256::digest(&result.stderr)))),
-                            ("consumedSubstitutionOperationIds".into(), serde_json::json!(substitution_operation_ids)),
-                            ("forwardedStderrOperationIds".into(), serde_json::json!(forwarded_stderr_operation_ids)),
+                            (
+                                "stdoutBytes".into(),
+                                serde_json::Value::from(result.stdout.len()),
+                            ),
+                            (
+                                "stdoutSha256".into(),
+                                serde_json::Value::String(format!(
+                                    "{:x}",
+                                    Sha256::digest(&result.stdout)
+                                )),
+                            ),
+                            (
+                                "stderrBytes".into(),
+                                serde_json::Value::from(result.stderr.len()),
+                            ),
+                            (
+                                "stderrSha256".into(),
+                                serde_json::Value::String(format!(
+                                    "{:x}",
+                                    Sha256::digest(&result.stderr)
+                                )),
+                            ),
+                            (
+                                "consumedSubstitutionOperationIds".into(),
+                                serde_json::json!(substitution_operation_ids),
+                            ),
+                            (
+                                "forwardedStderrOperationIds".into(),
+                                serde_json::json!(forwarded_stderr_operation_ids),
+                            ),
                         ]),
                     },
                 )
                 .await?;
-                result.mutations.retain(|path| !crate::filesystem::is_null(path));
+                result
+                    .mutations
+                    .retain(|path| !crate::filesystem::is_null(path));
                 if !result.mutations.is_empty() {
                     // Epochs are request-wide and monotonic: a mutation inside
                     // a substitution must never reuse an outer epoch or
                     // operation id.
                     let epoch = budget.mutations.fetch_add(1, Ordering::Relaxed) + 1;
-                    services.mutations.append(crate::host::WorkspaceMutationEvent {
-                        project_root: filesystem.root().to_path_buf(), epoch,
-                        operation_id: format!("{id}:{}:mutation:{epoch}", operation.id), paths: result.mutations.clone(), complete: true,
-                    }).await.map_err(host_error)?;
+                    services
+                        .mutations
+                        .append(crate::host::WorkspaceMutationEvent {
+                            project_root: filesystem.root().to_path_buf(),
+                            epoch,
+                            operation_id: format!("{id}:{}:mutation:{epoch}", operation.id),
+                            paths: result.mutations.clone(),
+                            complete: true,
+                        })
+                        .await
+                        .map_err(host_error)?;
                 }
                 pipeline_input = result.stdout;
                 stderr.extend(result.stderr);
@@ -2082,7 +2685,11 @@ async fn execute_request(
             }
             stdout.extend(pipeline_input);
             last_code = if pipeline.negated {
-                if pipeline_code == 0 { 1 } else { 0 }
+                if pipeline_code == 0 {
+                    1
+                } else {
+                    0
+                }
             } else {
                 pipeline_code
             };
@@ -2163,9 +2770,7 @@ async fn execute_request(
             bytes: result.stderr.retained.clone(),
         })
         .await;
-    Ok(InternalExecutionOutcome {
-        result,
-    })
+    Ok(InternalExecutionOutcome { result })
 }
 
 /// One output struct per `$(...)` body: the splice payload (captured stdout
@@ -2427,7 +3032,11 @@ async fn run_command_substitution(
                 operation_id: nested_operation_prefix,
             })
         }
-        ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut => {
+        ExecutionOutcome::Cancelled | ExecutionOutcome::TimedOut
+            if !outcome.result.runtime_error.as_ref().is_some_and(|error| {
+                error.code == ErrorCode::CleanupFailed || error.cleanup_complete == Some(false)
+            }) =>
+        {
             let partial_stderr = outcome.result.stderr.retained.clone();
             let error = outcome.result.runtime_error.clone().unwrap_or_else(|| {
                 FlintError::new(ErrorCode::Cancelled, "nested execution cancelled")
@@ -2479,6 +3088,13 @@ async fn run_command_substitution(
                     "nested command substitution failed",
                 )
             });
+            let cleanup_failed =
+                error.code == ErrorCode::CleanupFailed || error.cleanup_complete == Some(false);
+            let res_outcome = if cleanup_failed {
+                ExecutionOutcome::Failed
+            } else {
+                res_outcome
+            };
             let terminal =
                 OperationIdentity::new(nested_operation_prefix, Some(operation.id.clone()));
             record_evidence(
@@ -2500,7 +3116,15 @@ async fn run_command_substitution(
                             "errorCode".into(),
                             serde_json::to_value(&error.code).unwrap_or_default(),
                         ),
-                        ("cleanupComplete".into(), serde_json::Value::Bool(true)),
+                        (
+                            "cleanupComplete".into(),
+                            serde_json::Value::Bool(
+                                !cleanup_failed
+                                    && error
+                                        .cleanup_complete
+                                        .unwrap_or(error.partial_mutations.is_empty()),
+                            ),
+                        ),
                         (
                             "stdout".into(),
                             serde_json::to_value(&outcome.result.stdout).unwrap_or_default(),
@@ -2513,9 +3137,13 @@ async fn run_command_substitution(
                 },
             )
             .await
-            .map_err(|error| SubstitutionFailure::Execution {
+            .map_err(|evidence_error| SubstitutionFailure::Execution {
                 outcome: ExecutionOutcome::Failed,
-                error,
+                error: if cleanup_failed {
+                    error.clone()
+                } else {
+                    evidence_error
+                },
                 stderr: partial_stderr.clone(),
             })?;
             Err(SubstitutionFailure::Execution {
@@ -2750,12 +3378,15 @@ fn capability_name_error(command: &str) -> Option<FlintError> {
 fn head_refusal(command: &str) -> Option<FlintError> {
     if command == "[[" {
         return Some(
-            FlintError::new(ErrorCode::UnsupportedConstruct, "Flint does not support shell conditional expressions")
-                .construct("command")
-                .with_steer(
-                    Steer::new("unsupported_construct")
-                        .detail("supportedAlternative", "rewrite using Flint's supported shell subset"),
-                ),
+            FlintError::new(
+                ErrorCode::UnsupportedConstruct,
+                "Flint does not support shell conditional expressions",
+            )
+            .construct("command")
+            .with_steer(Steer::new("unsupported_construct").detail(
+                "supportedAlternative",
+                "rewrite using Flint's supported shell subset",
+            )),
         );
     }
     capability_name_error(command)
@@ -2946,10 +3577,7 @@ const PREFERENCE_STEERS: &[AliasSteer] = &[
 /// The probe is SIDE-EFFECT FREE: it calls `probe`, never `resolve`, so it
 /// never records a capability request and never fabricates the grant the agent
 /// would have to earn by running the destination.
-fn preference_destination_is_actionable(
-    head: &str,
-    capabilities: &dyn CapabilityResolver,
-) -> bool {
+fn preference_destination_is_actionable(head: &str, capabilities: &dyn CapabilityResolver) -> bool {
     crate::builtins::FOUNDATION_BUILTINS.contains(&head)
         || matches!(
             capabilities.probe(head),
@@ -2973,9 +3601,11 @@ fn alias_redirect_error(command: &str) -> Option<FlintError> {
     // a `cmd.exe` invocation). Canonicalize here so the message matches while
     // the resolver request payload keeps the raw head (the C15 pin).
     let canonical = canonical_command_name(command);
-    let row = ALIAS_STEERS
-        .iter()
-        .find(|row| row.commands.iter().any(|name| name.eq_ignore_ascii_case(&canonical)))?;
+    let row = ALIAS_STEERS.iter().find(|row| {
+        row.commands
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&canonical))
+    })?;
     Some(compatibility_steer_error(&canonical, row, "builtin_alias"))
 }
 
@@ -3010,10 +3640,16 @@ fn preference_redirect_error(
             return None;
         }
     }
-    let row = PREFERENCE_STEERS
-        .iter()
-        .find(|row| row.commands.iter().any(|name| name.eq_ignore_ascii_case(command)))?;
-    let head = row.use_instead.split_whitespace().next().unwrap_or(row.use_instead);
+    let row = PREFERENCE_STEERS.iter().find(|row| {
+        row.commands
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(command))
+    })?;
+    let head = row
+        .use_instead
+        .split_whitespace()
+        .next()
+        .unwrap_or(row.use_instead);
     if !preference_destination_is_actionable(head, capabilities) {
         return None;
     }
@@ -3037,11 +3673,7 @@ fn preference_redirect_error(
     )
 }
 
-fn compatibility_steer_error(
-    command: &str,
-    row: &AliasSteer,
-    kind: &str,
-) -> FlintError {
+fn compatibility_steer_error(command: &str, row: &AliasSteer, kind: &str) -> FlintError {
     let mut steer = Steer::new(kind)
         .detail("command", command)
         .detail("use", row.use_instead)
@@ -3134,7 +3766,11 @@ impl ArchivePlan {
                 effects.writes.push(archive.clone());
                 effects.reads.extend(sources.iter().cloned());
             }
-            Self::Unzip { source, destination, list } => {
+            Self::Unzip {
+                source,
+                destination,
+                list,
+            } => {
                 effects.reads.push(source.clone());
                 if !list {
                     effects.writes.push(destination.clone());
@@ -3173,8 +3809,7 @@ fn parse_archive_plan(name: &str, args: &[String]) -> Result<Option<ArchivePlan>
                 }
                 if options && arg.starts_with('-') && arg != "-" {
                     let cluster = arg.strip_prefix('-').unwrap_or_default();
-                    if !cluster.is_empty()
-                        && cluster.chars().all(|flag| matches!(flag, 'q' | 'r'))
+                    if !cluster.is_empty() && cluster.chars().all(|flag| matches!(flag, 'q' | 'r'))
                     {
                         continue;
                     }
@@ -3192,7 +3827,10 @@ fn parse_archive_plan(name: &str, args: &[String]) -> Result<Option<ArchivePlan>
                 ));
             }
             if operands.iter().any(String::is_empty) {
-                return Err(FlintError::new(ErrorCode::ParseError, "zip operands must not be empty"));
+                return Err(FlintError::new(
+                    ErrorCode::ParseError,
+                    "zip operands must not be empty",
+                ));
             }
             Ok(Some(ArchivePlan::ZipCreate {
                 archive: operands[0].clone(),
@@ -3223,7 +3861,10 @@ fn parse_archive_plan(name: &str, args: &[String]) -> Result<Option<ArchivePlan>
                 let arg = &args[index];
                 if expect_file {
                     if arg.is_empty() || (arg.starts_with('-') && arg != "-") {
-                        return Err(FlintError::new(ErrorCode::ParseError, "tar -f requires an archive name"));
+                        return Err(FlintError::new(
+                            ErrorCode::ParseError,
+                            "tar -f requires an archive name",
+                        ));
                     }
                     file = Some(arg.clone());
                     expect_file = false;
@@ -3232,10 +3873,16 @@ fn parse_archive_plan(name: &str, args: &[String]) -> Result<Option<ArchivePlan>
                 }
                 if expect_directory {
                     if arg.is_empty() || (arg.starts_with('-') && arg != "-") {
-                        return Err(FlintError::new(ErrorCode::ParseError, "tar -C requires a directory"));
+                        return Err(FlintError::new(
+                            ErrorCode::ParseError,
+                            "tar -C requires a directory",
+                        ));
                     }
                     if directory.replace(arg.clone()).is_some() {
-                        return Err(FlintError::new(ErrorCode::ParseError, "tar accepts one -C directory"));
+                        return Err(FlintError::new(
+                            ErrorCode::ParseError,
+                            "tar accepts one -C directory",
+                        ));
                     }
                     expect_directory = false;
                     index += 1;
@@ -3248,14 +3895,20 @@ fn parse_archive_plan(name: &str, args: &[String]) -> Result<Option<ArchivePlan>
                 }
                 if options && arg == "-C" {
                     if directory.is_some() {
-                        return Err(FlintError::new(ErrorCode::ParseError, "tar accepts one -C directory"));
+                        return Err(FlintError::new(
+                            ErrorCode::ParseError,
+                            "tar accepts one -C directory",
+                        ));
                     }
                     expect_directory = true;
                     index += 1;
                     continue;
                 }
                 let cluster = arg.strip_prefix('-').unwrap_or(arg);
-                if options && !cluster.is_empty() && cluster.chars().all(|flag| "cxtzfv".contains(flag)) {
+                if options
+                    && !cluster.is_empty()
+                    && cluster.chars().all(|flag| "cxtzfv".contains(flag))
+                {
                     for flag in cluster.chars() {
                         match flag {
                             'c' => create = true,
@@ -3265,7 +3918,10 @@ fn parse_archive_plan(name: &str, args: &[String]) -> Result<Option<ArchivePlan>
                             'v' => {}
                             'f' => {
                                 if file.is_some() || expect_file {
-                                    return Err(FlintError::new(ErrorCode::ParseError, "tar accepts one -f archive"));
+                                    return Err(FlintError::new(
+                                        ErrorCode::ParseError,
+                                        "tar accepts one -f archive",
+                                    ));
                                 }
                                 expect_file = true;
                             }
@@ -3276,40 +3932,81 @@ fn parse_archive_plan(name: &str, args: &[String]) -> Result<Option<ArchivePlan>
                     continue;
                 }
                 if options && arg.starts_with('-') && arg != "-" {
-                    return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {arg}")));
+                    return Err(FlintError::new(
+                        ErrorCode::UnsupportedOption,
+                        format!("unsupported option: {arg}"),
+                    ));
                 }
                 members.push(arg.clone());
                 index += 1;
             }
             if expect_file {
-                return Err(FlintError::new(ErrorCode::ParseError, "tar -f requires an archive name"));
+                return Err(FlintError::new(
+                    ErrorCode::ParseError,
+                    "tar -f requires an archive name",
+                ));
             }
             if expect_directory {
-                return Err(FlintError::new(ErrorCode::ParseError, "tar -C requires a directory"));
+                return Err(FlintError::new(
+                    ErrorCode::ParseError,
+                    "tar -C requires a directory",
+                ));
             }
-            if [create, extract, list].into_iter().filter(|mode| *mode).count() != 1 {
-                return Err(FlintError::new(ErrorCode::ParseError, "tar requires exactly one of -c, -x, -t"));
+            if [create, extract, list]
+                .into_iter()
+                .filter(|mode| *mode)
+                .count()
+                != 1
+            {
+                return Err(FlintError::new(
+                    ErrorCode::ParseError,
+                    "tar requires exactly one of -c, -x, -t",
+                ));
             }
-            let archive = file.ok_or_else(|| FlintError::new(ErrorCode::ParseError, "tar requires -f and an archive"))?;
+            let archive = file.ok_or_else(|| {
+                FlintError::new(ErrorCode::ParseError, "tar requires -f and an archive")
+            })?;
             if archive.is_empty() || members.iter().any(String::is_empty) {
-                return Err(FlintError::new(ErrorCode::ParseError, "tar operands must not be empty"));
+                return Err(FlintError::new(
+                    ErrorCode::ParseError,
+                    "tar operands must not be empty",
+                ));
             }
             if create {
                 if members.is_empty() {
-                    return Err(FlintError::new(ErrorCode::ParseError, "tar creation requires paths"));
+                    return Err(FlintError::new(
+                        ErrorCode::ParseError,
+                        "tar creation requires paths",
+                    ));
                 }
                 if directory.is_some() {
-                    return Err(FlintError::new(ErrorCode::UnsupportedOption, "tar -C is supported for extraction only"));
+                    return Err(FlintError::new(
+                        ErrorCode::UnsupportedOption,
+                        "tar -C is supported for extraction only",
+                    ));
                 }
-                Ok(Some(ArchivePlan::TarCreate { archive, sources: members, gzip }))
+                Ok(Some(ArchivePlan::TarCreate {
+                    archive,
+                    sources: members,
+                    gzip,
+                }))
             } else if list {
                 if !members.is_empty() || directory.is_some() {
-                    return Err(FlintError::new(ErrorCode::ParseError, "tar listing accepts only an archive"));
+                    return Err(FlintError::new(
+                        ErrorCode::ParseError,
+                        "tar listing accepts only an archive",
+                    ));
                 }
-                Ok(Some(ArchivePlan::TarList { source: archive, gzip }))
+                Ok(Some(ArchivePlan::TarList {
+                    source: archive,
+                    gzip,
+                }))
             } else {
                 if !members.is_empty() {
-                    return Err(FlintError::new(ErrorCode::ParseError, "tar extraction accepts no member operands"));
+                    return Err(FlintError::new(
+                        ErrorCode::ParseError,
+                        "tar extraction accepts no member operands",
+                    ));
                 }
                 Ok(Some(ArchivePlan::TarExtract {
                     source: archive,
@@ -3483,7 +4180,12 @@ async fn authorize_descendant_read(
         },
     )
     .await?;
-    if let PolicyDecision::Deny { code, reason, steer } = decision {
+    if let PolicyDecision::Deny {
+        code,
+        reason,
+        steer,
+    } = decision
+    {
         let mut error = FlintError::new(code, reason).construct("builtin");
         if let Some(steer) = steer {
             error = error.with_steer(steer);
@@ -3750,7 +4452,11 @@ async fn collect_authorized_archive_entries(
         if name.file_name().is_none() {
             return Err(crate::archive::unsafe_entry(raw));
         }
-        let source = filesystem.resolve_existing(cwd, Path::new(raw), crate::filesystem::EffectKind::Read)?;
+        let source = filesystem.resolve_existing(
+            cwd,
+            Path::new(raw),
+            crate::filesystem::EffectKind::Read,
+        )?;
         pending.push((source, name, true));
     }
 
@@ -3788,9 +4494,8 @@ async fn collect_authorized_archive_entries(
                     .file_name()
                     .map(PathBuf::from)
                     .ok_or_else(|| crate::archive::unsafe_entry(&child.to_string_lossy()))?;
-                let child_name = crate::archive::safe_path(
-                    &name.join(child_name).to_string_lossy(),
-                )?;
+                let child_name =
+                    crate::archive::safe_path(&name.join(child_name).to_string_lossy())?;
                 pending.push((child, child_name, false));
             }
         } else if metadata.is_file() {
@@ -3899,7 +4604,9 @@ async fn collect_authorized_du_traversal(
                     let name = child
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
-                        .ok_or_else(|| FlintError::new(ErrorCode::IoDenied, "du encountered an unnamed entry"))?;
+                        .ok_or_else(|| {
+                            FlintError::new(ErrorCode::IoDenied, "du encountered an unnamed entry")
+                        })?;
                     Some((child, format!("{}/{}", frame.display, name)))
                 } else {
                     None
@@ -3930,7 +4637,9 @@ async fn collect_authorized_du_traversal(
             }
             if let Some(parent) = frames.last_mut() {
                 parent.bytes = parent.bytes.saturating_add(finished.bytes);
-                parent.entries_postorder.append(&mut finished.entries_postorder);
+                parent
+                    .entries_postorder
+                    .append(&mut finished.entries_postorder);
             } else {
                 snapshot.targets.push(DuTargetSnapshot {
                     display: display.clone(),
@@ -4007,9 +4716,16 @@ fn canonical_fetch_head(name: &str) -> String {
 
 fn fetch_remote_name(url: &str) -> Result<String, FlintError> {
     let without_query = url.split(['?', '#']).next().unwrap_or(url);
-    let name = without_query.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    let name = without_query
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
     if name.is_empty() || name.contains(':') || matches!(name, "." | "..") {
-        return Err(FlintError::new(ErrorCode::ExecutionFailed, format!("curl -O cannot derive a filename from {url}; use -o <file>")));
+        return Err(FlintError::new(
+            ErrorCode::ExecutionFailed,
+            format!("curl -O cannot derive a filename from {url}; use -o <file>"),
+        ));
     }
     Ok(name.to_string())
 }
@@ -4055,14 +4771,27 @@ impl Default for FetchPlan {
     }
 }
 
-fn fetch_value(args: &[String], index: &mut usize, flag: &str, name: &str) -> Result<String, FlintError> {
+fn fetch_value(
+    args: &[String],
+    index: &mut usize,
+    flag: &str,
+    name: &str,
+) -> Result<String, FlintError> {
     *index += 1;
-    args.get(*index).cloned().ok_or_else(|| FlintError::new(ErrorCode::ExecutionFailed, format!("{name}: {flag} requires a value")))
+    args.get(*index).cloned().ok_or_else(|| {
+        FlintError::new(
+            ErrorCode::ExecutionFailed,
+            format!("{name}: {flag} requires a value"),
+        )
+    })
 }
 
 fn reject_unspendable_fetch_handle(value: &str) -> Result<(), FlintError> {
     if value.contains("{{secret:") {
-        Err(FlintError::new(ErrorCode::PolicyDenied, "standalone fetch cannot spend secret handles in headers, bodies, or URLs"))
+        Err(FlintError::new(
+            ErrorCode::PolicyDenied,
+            "standalone fetch cannot spend secret handles in headers, bodies, or URLs",
+        ))
     } else {
         Ok(())
     }
@@ -4070,16 +4799,25 @@ fn reject_unspendable_fetch_handle(value: &str) -> Result<(), FlintError> {
 
 fn unsupported_fetch_flag(name: &str, flag: &str) -> FlintError {
     if name == "fetch" {
-        return FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {flag}"));
+        return FlintError::new(
+            ErrorCode::UnsupportedOption,
+            format!("unsupported option: {flag}"),
+        );
     }
     let supported = if name == "curl" {
         "-s -S -f -L -o <file> -O -D <file|-> -H <header> -X <method> -d <data> -m <secs> -I -i -w <format>"
     } else {
         "-q -O <file> -H <header> -X <method> -d <data> -m <secs> -i -I -f -L"
     };
-    FlintError::new(ErrorCode::UnsupportedConstruct, format!("{name} does not support {flag} in Flint"))
-        .construct("option")
-        .with_steer(Steer::new("flag_subset").detail("use", format!("the supported {name} subset: {supported}")))
+    FlintError::new(
+        ErrorCode::UnsupportedConstruct,
+        format!("{name} does not support {flag} in Flint"),
+    )
+    .construct("option")
+    .with_steer(
+        Steer::new("flag_subset")
+            .detail("use", format!("the supported {name} subset: {supported}")),
+    )
 }
 
 /// Expand curl short option clusters without interpreting option values
@@ -4474,8 +5212,10 @@ async fn run_fetch_builtin(
             let stderr = if report_transfer_errors {
                 let detail = if code == 18 {
                     if let Some(length) = report.content_length {
-                        format!("end of response with {} bytes missing",
-                            length.saturating_sub(report.size as u64))
+                        format!(
+                            "end of response with {} bytes missing",
+                            length.saturating_sub(report.size as u64)
+                        )
                     } else {
                         error.message
                     }
@@ -4489,7 +5229,11 @@ async fn run_fetch_builtin(
             return Ok((
                 BuiltinOutput {
                     stdout: render_write_out(
-                        &plan.write_out, report.status, report.size, &report.content_type, text_mode,
+                        &plan.write_out,
+                        report.status,
+                        report.size,
+                        &report.content_type,
+                        text_mode,
                     ),
                     stderr,
                     code,
@@ -4533,11 +5277,16 @@ async fn run_fetch_builtin(
         if report_transfer_errors {
             if command == "curl" {
                 result.stderr.extend(curl_diagnostic(
-                    22, &format!("The requested URL returned error: {}", response.status),
+                    22,
+                    &format!("The requested URL returned error: {}", response.status),
                 ));
             } else {
                 result.stderr.extend_from_slice(
-                    format!("{command}: the requested URL returned error: {}\n", response.status).as_bytes()
+                    format!(
+                        "{command}: the requested URL returned error: {}\n",
+                        response.status
+                    )
+                    .as_bytes(),
                 );
             }
         }
@@ -4555,20 +5304,25 @@ async fn run_fetch_builtin(
             let written = filesystem.write(cwd, Path::new(path), &body, false);
             match written {
                 Ok(path) => result.mutations.push(path),
-                Err(error) if command == "curl"
-                    && plan.dump_header.is_none()
-                    && error.code == ErrorCode::ExecutionFailed
-                    && error.partial_mutations.is_empty()
-                    && matches!(error.io_failure, Some(
-                        flint_core::IoFailure::NotFound
-                        | flint_core::IoFailure::NotADirectory
-                        | flint_core::IoFailure::IsDirectory
-                    )) =>
+                Err(error)
+                    if command == "curl"
+                        && plan.dump_header.is_none()
+                        && error.code == ErrorCode::ExecutionFailed
+                        && error.partial_mutations.is_empty()
+                        && matches!(
+                            error.io_failure,
+                            Some(
+                                flint_core::IoFailure::NotFound
+                                    | flint_core::IoFailure::NotADirectory
+                                    | flint_core::IoFailure::IsDirectory
+                            )
+                        ) =>
                 {
                     result.code = 23;
                     if report_transfer_errors {
                         result.stderr.extend(curl_diagnostic(
-                            23, &format!("client returned ERROR on write of {} bytes", body.len()),
+                            23,
+                            &format!("client returned ERROR on write of {} bytes", body.len()),
                         ));
                     }
                 }
@@ -4590,7 +5344,11 @@ async fn run_fetch_builtin(
     result.stdout.extend(render_write_out(
         &plan.write_out,
         response.status,
-        if result.code != 0 { 0 } else { response.bytes.len() },
+        if result.code != 0 {
+            0
+        } else {
+            response.bytes.len()
+        },
         content_type,
         text_mode,
     ));
@@ -4618,13 +5376,19 @@ fn parse_unzip_args(args: &[String]) -> Result<(&str, &str, bool), FlintError> {
         }
         if options && arg == "-d" {
             if saw_destination {
-                return Err(FlintError::new(ErrorCode::ParseError, "unzip accepts one -d directory"));
+                return Err(FlintError::new(
+                    ErrorCode::ParseError,
+                    "unzip accepts one -d directory",
+                ));
             }
             destination = args.get(index + 1).ok_or_else(|| {
                 FlintError::new(ErrorCode::ParseError, "unzip -d requires a directory")
             })?;
             if destination.is_empty() || (destination.starts_with('-') && destination != "-") {
-                return Err(FlintError::new(ErrorCode::ParseError, "unzip -d requires a directory"));
+                return Err(FlintError::new(
+                    ErrorCode::ParseError,
+                    "unzip -d requires a directory",
+                ));
             }
             saw_destination = true;
             index += 2;
@@ -4632,8 +5396,15 @@ fn parse_unzip_args(args: &[String]) -> Result<(&str, &str, bool), FlintError> {
         }
         if options && arg.starts_with('-') && arg != "-" {
             let cluster = arg.strip_prefix('-').unwrap_or_default();
-            if cluster.is_empty() || !cluster.chars().all(|flag| matches!(flag, 'l' | 'v' | 'q' | 'o')) {
-                return Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported option: {arg}")));
+            if cluster.is_empty()
+                || !cluster
+                    .chars()
+                    .all(|flag| matches!(flag, 'l' | 'v' | 'q' | 'o'))
+            {
+                return Err(FlintError::new(
+                    ErrorCode::UnsupportedOption,
+                    format!("unsupported option: {arg}"),
+                ));
             }
             list |= cluster.contains('l') || cluster.contains('v');
             index += 1;
@@ -4643,10 +5414,16 @@ fn parse_unzip_args(args: &[String]) -> Result<(&str, &str, bool), FlintError> {
         index += 1;
     }
     if operands.len() != 1 {
-        return Err(FlintError::new(ErrorCode::ParseError, "unzip requires exactly one archive"));
+        return Err(FlintError::new(
+            ErrorCode::ParseError,
+            "unzip requires exactly one archive",
+        ));
     }
     if operands[0].is_empty() {
-        return Err(FlintError::new(ErrorCode::ParseError, "unzip requires an archive"));
+        return Err(FlintError::new(
+            ErrorCode::ParseError,
+            "unzip requires an archive",
+        ));
     }
     Ok((operands[0], destination, list))
 }
@@ -4658,18 +5435,36 @@ fn run_archive_builtin(
     filesystem: &crate::filesystem::FileSystem,
     authorized_sources: Option<&AuthorizedArchiveCollection>,
 ) -> Result<BuiltinOutput, FlintError> {
-    let mut result = BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code: 0, cwd: cwd.to_path_buf(), mutations: Vec::new() };
+    let mut result = BuiltinOutput {
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        code: 0,
+        cwd: cwd.to_path_buf(),
+        mutations: Vec::new(),
+    };
     match plan {
         ArchivePlan::ZipCreate { archive, .. } => {
             let authorized_sources = authorized_sources.ok_or_else(|| {
-                FlintError::new(ErrorCode::InternalError, "archive inputs were not authorized")
+                FlintError::new(
+                    ErrorCode::InternalError,
+                    "archive inputs were not authorized",
+                )
             })?;
             let entries = read_authorized_archive_entries(authorized_sources, cwd, filesystem)?;
             let bytes = crate::archive::create_zip(entries)?;
             validate_archive_entry_set(authorized_sources, cwd, filesystem)?;
-            result.mutations.push(filesystem.write(cwd, std::path::Path::new(archive), &bytes, false)?);
+            result.mutations.push(filesystem.write(
+                cwd,
+                std::path::Path::new(archive),
+                &bytes,
+                false,
+            )?);
         }
-        ArchivePlan::Unzip { source, destination, list } => {
+        ArchivePlan::Unzip {
+            source,
+            destination,
+            list,
+        } => {
             let bytes = filesystem.read(cwd, std::path::Path::new(source))?;
             if *list {
                 result.stdout = crate::archive::list_zip(&bytes, limits.archive_entries)?
@@ -4679,8 +5474,13 @@ fn run_archive_builtin(
                     .into_bytes();
                 return Ok(result);
             }
-            let entries = crate::archive::extract_zip(&bytes, limits.archive_entries, limits.archive_expanded_bytes)?;
-            result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?;
+            let entries = crate::archive::extract_zip(
+                &bytes,
+                limits.archive_entries,
+                limits.archive_expanded_bytes,
+            )?;
+            result.mutations =
+                filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?;
         }
         ArchivePlan::TarList { source, gzip } => {
             let bytes = filesystem.read(cwd, std::path::Path::new(source))?;
@@ -4697,17 +5497,35 @@ fn run_archive_builtin(
         }
         ArchivePlan::TarCreate { archive, gzip, .. } => {
             let authorized_sources = authorized_sources.ok_or_else(|| {
-                FlintError::new(ErrorCode::InternalError, "archive inputs were not authorized")
+                FlintError::new(
+                    ErrorCode::InternalError,
+                    "archive inputs were not authorized",
+                )
             })?;
             let entries = read_authorized_archive_entries(authorized_sources, cwd, filesystem)?;
             let bytes = crate::archive::create_tar(entries, *gzip)?;
             validate_archive_entry_set(authorized_sources, cwd, filesystem)?;
-            result.mutations.push(filesystem.write(cwd, std::path::Path::new(archive), &bytes, false)?);
+            result.mutations.push(filesystem.write(
+                cwd,
+                std::path::Path::new(archive),
+                &bytes,
+                false,
+            )?);
         }
-        ArchivePlan::TarExtract { source, destination, gzip } => {
+        ArchivePlan::TarExtract {
+            source,
+            destination,
+            gzip,
+        } => {
             let bytes = filesystem.read(cwd, std::path::Path::new(source))?;
-            let entries = crate::archive::extract_tar(&bytes, *gzip, limits.archive_entries, limits.archive_expanded_bytes)?;
-            result.mutations = filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?;
+            let entries = crate::archive::extract_tar(
+                &bytes,
+                *gzip,
+                limits.archive_entries,
+                limits.archive_expanded_bytes,
+            )?;
+            result.mutations =
+                filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?;
         }
     }
     Ok(result)
@@ -4834,18 +5652,32 @@ async fn run_builtin_child(
     deadline: Option<std::time::Instant>,
     context: ChildContext<'_>,
 ) -> Result<BuiltinOutput, ChildRefusal> {
-    let ChildContext { id, request, services, events, evidence, budget, operation } = context;
+    let ChildContext {
+        id,
+        request,
+        services,
+        events,
+        evidence,
+        budget,
+        operation,
+    } = context;
     let timed_out = || deadline.is_some_and(|instant| std::time::Instant::now() >= instant);
-    let failed = |error: FlintError| ChildRefusal { error, outcome: ExecutionOutcome::Failed };
+    let failed = |error: FlintError| ChildRefusal {
+        error,
+        outcome: ExecutionOutcome::Failed,
+    };
     let mut child_effects = match interpret_builtin_effects_with_home(command, invocation, home) {
         Ok(effects) => effects,
         Err(error) => return Err(failed(error)),
     };
-    if let Err(error) = prepare_recursive_remove_effects(&mut child_effects, pipeline_cwd, filesystem) {
+    if let Err(error) =
+        prepare_recursive_remove_effects(&mut child_effects, pipeline_cwd, filesystem)
+    {
         return Err(failed(error));
     }
-    let authorizations = builtin_authorizations(id, command, &child_effects, pipeline_cwd, filesystem)
-        .map_err(failed)?;
+    let authorizations =
+        builtin_authorizations(id, command, &child_effects, pipeline_cwd, filesystem)
+            .map_err(failed)?;
     for authorization in authorizations {
         let permitted = permitted_effect(&authorization);
         let decision = services
@@ -4865,28 +5697,54 @@ async fn run_builtin_child(
                 sequence: 0,
                 kind: "authorization_decision".into(),
                 fields: BTreeMap::from([
-                    ("command".into(), serde_json::Value::String(command.to_string())),
-                    ("decision".into(), serde_json::Value::String(policy_decision_name(&decision).into())),
+                    (
+                        "command".into(),
+                        serde_json::Value::String(command.to_string()),
+                    ),
+                    (
+                        "decision".into(),
+                        serde_json::Value::String(policy_decision_name(&decision).into()),
+                    ),
                 ]),
             },
         )
         .await
         .map_err(failed)?;
-        if let PolicyDecision::Deny { code, reason, steer } = decision {
+        if let PolicyDecision::Deny {
+            code,
+            reason,
+            steer,
+        } = decision
+        {
             let mut error = FlintError::new(code, reason).construct("builtin");
             if let Some(steer) = steer {
                 error = error.with_steer(steer);
             }
-            return Err(ChildRefusal { error, outcome: ExecutionOutcome::Denied });
+            return Err(ChildRefusal {
+                error,
+                outcome: ExecutionOutcome::Denied,
+            });
         }
         if let Some((kind, path)) = permitted {
             filesystem.permit_effect(kind, &path);
         }
     }
     prepare_transfer_paths(
-        command, &mut child_effects, pipeline_cwd, filesystem,
-        ChildContext { id, request, services, events, evidence, budget, operation },
-    ).await?;
+        command,
+        &mut child_effects,
+        pipeline_cwd,
+        filesystem,
+        ChildContext {
+            id,
+            request,
+            services,
+            events,
+            evidence,
+            budget,
+            operation,
+        },
+    )
+    .await?;
     if let Some(du_plan) = &child_effects.du_plan {
         match collect_authorized_du_traversal(
             id,
@@ -4923,9 +5781,22 @@ async fn run_builtin_child(
     }
     if let Some(plan) = &child_effects.diff_plan {
         if let Some(result) = compare_directories(
-            plan, pipeline_cwd, filesystem, input,
-            ChildContext { id, request, services, events, evidence, budget, operation },
-        ).await? {
+            plan,
+            pipeline_cwd,
+            filesystem,
+            input,
+            ChildContext {
+                id,
+                request,
+                services,
+                events,
+                evidence,
+                budget,
+                operation,
+            },
+        )
+        .await?
+        {
             return Ok(result);
         }
     }
@@ -4940,9 +5811,24 @@ async fn run_builtin_child(
             let child_operation = operation.child(format!("xargs:{index}"));
             let child_name = plan.command.to_ascii_lowercase();
             let result = Box::pin(run_builtin_child(
-                &child_name, &args, pipeline_cwd, home, filesystem, &[], deadline,
-                ChildContext { id, request, services, events, evidence, budget, operation: &child_operation },
-            )).await?;
+                &child_name,
+                &args,
+                pipeline_cwd,
+                home,
+                filesystem,
+                &[],
+                deadline,
+                ChildContext {
+                    id,
+                    request,
+                    services,
+                    events,
+                    evidence,
+                    budget,
+                    operation: &child_operation,
+                },
+            ))
+            .await?;
             combined.stdout.extend(result.stdout);
             combined.stderr.extend(result.stderr);
             combined.mutations.extend(result.mutations);
@@ -4961,21 +5847,43 @@ async fn run_builtin_child(
         return Ok(combined);
     }
     if matches!(command, "which" | "type") {
-        return Ok(crate::builtins::lookup_command(command, invocation, pipeline_cwd, |name| {
-            services.capabilities.approved_executable_path(name)
-        }));
+        return Ok(crate::builtins::lookup_command(
+            command,
+            invocation,
+            pipeline_cwd,
+            |name| services.capabilities.approved_executable_path(name),
+        ));
     }
-    run_builtin_with_effects(command, invocation, input, pipeline_cwd, filesystem, &child_effects)
-        .map_err(failed)
+    run_builtin_with_effects(
+        command,
+        invocation,
+        input,
+        pipeline_cwd,
+        filesystem,
+        &child_effects,
+    )
+    .map_err(failed)
 }
 
 fn wrapper_output(code: i32, cwd: &Path) -> BuiltinOutput {
-    BuiltinOutput { stdout: Vec::new(), stderr: Vec::new(), code, cwd: cwd.to_path_buf(), mutations: Vec::new() }
+    BuiltinOutput {
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        code,
+        cwd: cwd.to_path_buf(),
+        mutations: Vec::new(),
+    }
 }
 
-fn timeout_deadline(raw: &str, started: std::time::Instant) -> Result<Option<std::time::Instant>, FlintError> {
+fn timeout_deadline(
+    raw: &str,
+    started: std::time::Instant,
+) -> Result<Option<std::time::Instant>, FlintError> {
     let seconds = crate::builtins::duration_seconds(raw).ok_or_else(|| {
-        FlintError::new(ErrorCode::ExecutionFailed, format!("timeout: invalid duration: {raw}"))
+        FlintError::new(
+            ErrorCode::ExecutionFailed,
+            format!("timeout: invalid duration: {raw}"),
+        )
     })?;
     Ok((seconds > 0.0).then(|| started + Duration::from_secs_f64(seconds.min(600.0))))
 }
@@ -4987,10 +5895,19 @@ async fn run_xargs_capability(
     shell_environment: &BTreeMap<String, String>,
     cancel: &mut oneshot::Receiver<()>,
     cancel_reason: &AtomicU8,
+    deadline: Option<std::time::Instant>,
     context: ChildContext<'_>,
     redirections: (&crate::filesystem::FileSystem, &mut OutputRoutes),
 ) -> Result<BuiltinOutput, FlintError> {
-    let ChildContext { id: execution_id, request, services, events, evidence, budget, operation } = context;
+    let ChildContext {
+        id: execution_id,
+        request,
+        services,
+        events,
+        evidence,
+        budget,
+        operation,
+    } = context;
     if let Some(error) = head_refusal(command) {
         return Err(error);
     }
@@ -5016,7 +5933,10 @@ async fn run_xargs_capability(
             sequence: 0,
             kind: "capability_resolution".into(),
             fields: BTreeMap::from([
-                ("command".into(), serde_json::Value::String(command.to_string())),
+                (
+                    "command".into(),
+                    serde_json::Value::String(command.to_string()),
+                ),
                 (
                     "resolution".into(),
                     serde_json::Value::String(capability_resolution_name(&resolution).into()),
@@ -5046,7 +5966,7 @@ async fn run_xargs_capability(
                 format!("{command} requires a capability grant"),
             )
             .construct("command")
-            .with_steer(Steer::new("request_capability").detail("command", command)))
+            .with_steer(Steer::new("request_capability").detail("command", command)));
         }
         CapabilityResolution::Denied { reason } => {
             return Err(FlintError::new(ErrorCode::PolicyDenied, reason).construct("command"))
@@ -5062,7 +5982,7 @@ async fn run_xargs_capability(
             {
                 return Err(error);
             }
-            return Err(unknown_capability_error(command))
+            return Err(unknown_capability_error(command));
         }
     };
     let decision = services
@@ -5086,7 +6006,10 @@ async fn run_xargs_capability(
             sequence: 0,
             kind: "authorization_decision".into(),
             fields: BTreeMap::from([
-                ("command".into(), serde_json::Value::String(command.to_string())),
+                (
+                    "command".into(),
+                    serde_json::Value::String(command.to_string()),
+                ),
                 (
                     "decision".into(),
                     serde_json::Value::String(policy_decision_name(&decision).into()),
@@ -5097,9 +6020,15 @@ async fn run_xargs_capability(
     .await?;
     match decision {
         PolicyDecision::Allow => {}
-        PolicyDecision::Deny { code, reason, steer } => {
+        PolicyDecision::Deny {
+            code,
+            reason,
+            steer,
+        } => {
             let mut error = FlintError::new(code, reason).construct("command");
-            if let Some(steer) = steer { error = error.with_steer(steer); }
+            if let Some(steer) = steer {
+                error = error.with_steer(steer);
+            }
             return Err(error);
         }
     }
@@ -5107,7 +6036,10 @@ async fn run_xargs_capability(
     if budget.processes.load(Ordering::Relaxed) >= request.limits.process_count {
         return Err(FlintError::new(
             ErrorCode::CapabilitySpawnFailed,
-            format!("process count limit exceeded: {}", request.limits.process_count),
+            format!(
+                "process count limit exceeded: {}",
+                request.limits.process_count
+            ),
         )
         .construct("process_count"));
     }
@@ -5115,7 +6047,7 @@ async fn run_xargs_capability(
     let environment = external_process_environment(shell_environment, &grant.environment);
     let (filesystem, routes) = redirections;
     routes.open_native_redirects(filesystem, cwd)?;
-    let process = crate::process::run(
+    let process = crate::process::run_until(
         crate::process::ProcessSpec {
             executable: grant.executable,
             args: args.iter().map(OsString::from).collect(),
@@ -5125,8 +6057,18 @@ async fn run_xargs_capability(
         },
         cancel,
         request.limits.combined_observed_bytes,
+        deadline,
     )
     .await?;
+    let Some(process) = process else {
+        return Ok(BuiltinOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            code: 124,
+            cwd: cwd.to_path_buf(),
+            mutations: Vec::new(),
+        });
+    };
     if process.cancelled {
         return Err(if cancel_reason.load(Ordering::Acquire) == 2 {
             FlintError::new(ErrorCode::TimedOut, "execution timed out").cleanup(true)
@@ -5135,7 +6077,10 @@ async fn run_xargs_capability(
         });
     }
     if process.output_limit_exceeded {
-        return Err(FlintError::new(ErrorCode::OutputLimitExceeded, "combined output limit exceeded"));
+        return Err(FlintError::new(
+            ErrorCode::OutputLimitExceeded,
+            "combined output limit exceeded",
+        ));
     }
     Ok(BuiltinOutput {
         stdout: process.stdout,
@@ -5433,8 +6378,10 @@ fn apply_input_redirections(
                     }
                 })?;
                 let append = redirection.kind == RedirectionKind::Append;
-                let destination = if let Some(index) =
-                    routes.files.iter().position(|entry| entry.target.same_destination(&target))
+                let destination = if let Some(index) = routes
+                    .files
+                    .iter()
+                    .position(|entry| entry.target.same_destination(&target))
                 {
                     routes.files[index].truncate |= !append;
                     index
@@ -5508,7 +6455,9 @@ fn apply_input_redirections(
     }) {
         command_input.clear();
     }
-    routes.stdin_is_file = input_path.as_ref().is_some_and(|path| !crate::filesystem::is_null(path));
+    routes.stdin_is_file = input_path
+        .as_ref()
+        .is_some_and(|path| !crate::filesystem::is_null(path));
     Ok((command_input, routes))
 }
 
@@ -5570,7 +6519,9 @@ fn route_outputs(
     Ok((captured_stdout, captured_stderr, mutations))
 }
 
-pub(crate) fn verify_capability_digest(grant: &crate::host::CapabilityGrant) -> Result<(), FlintError> {
+pub(crate) fn verify_capability_digest(
+    grant: &crate::host::CapabilityGrant,
+) -> Result<(), FlintError> {
     crate::capability::require_absolute(&grant.executable)?;
     let mut file = std::fs::File::open(&grant.executable).map_err(|error| {
         FlintError::new(
@@ -5696,6 +6647,9 @@ mod tests {
         assert!(workspace.path().join("bundle.zip").exists());
         assert!(!workspace.path().join("other.tar").exists());
         let bytes = std::fs::read(workspace.path().join("bundle.zip")).unwrap();
-        assert!(bytes.starts_with(b"PK"), "the authorized zip mode must remain in force");
+        assert!(
+            bytes.starts_with(b"PK"),
+            "the authorized zip mode must remain in force"
+        );
     }
 }
