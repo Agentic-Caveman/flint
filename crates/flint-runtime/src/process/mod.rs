@@ -109,6 +109,38 @@ pub async fn run(
     run_platform(spec, cancel, observed_limit).await
 }
 
+/// A wrapper timeout requests cancellation and awaits its cleanup instead of
+/// dropping the running process future. `None` means the wrapper deadline won.
+pub(crate) async fn run_until(
+    spec: ProcessSpec,
+    cancel: &mut oneshot::Receiver<()>,
+    observed_limit: u64,
+    deadline: Option<std::time::Instant>,
+) -> Result<Option<ProcessOutput>, flint_core::FlintError> {
+    let Some(deadline) = deadline else {
+        return run(spec, cancel, observed_limit).await.map(Some);
+    };
+    if std::time::Instant::now() >= deadline {
+        return Ok(None);
+    }
+    let (stop, mut stop_rx) = oneshot::channel();
+    let process = run(spec, &mut stop_rx, observed_limit);
+    tokio::pin!(process);
+    tokio::select! {
+        biased;
+        result = &mut process => result.map(Some),
+        _ = &mut *cancel => {
+            let _ = stop.send(());
+            process.await.map(Some)
+        }
+        _ = tokio::time::sleep_until(deadline.into()) => {
+            let _ = stop.send(());
+            // Propagate CleanupFailed; never turn failed cleanup into status 124.
+            process.await.map(|_| None)
+        }
+    }
+}
+
 #[cfg(windows)]
 async fn run_platform(
     spec: ProcessSpec,
@@ -127,6 +159,7 @@ async fn run_platform(
     use std::process::Stdio;
     use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
     let mut command = tokio::process::Command::new(&spec.executable);
@@ -138,27 +171,19 @@ async fn run_platform(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // Ownership invariant: this callback runs in the child before exec and makes that child the owner of its new process group.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == -1 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
-    }
+        .kill_on_drop(true)
+        .process_group(0);
     let mut child = command.spawn().map_err(process_io_error)?;
     let pid = child.id().ok_or_else(|| {
         flint_core::FlintError::new(
             flint_core::ErrorCode::CapabilitySpawnFailed,
             "spawned process has no process ID",
         )
-    })? as i32;
-    let group = ProcessGroup(pid);
-    let _registration = registry::Registration::new(
-        pid as u32,
+    })?;
+    let mut group = group::OwnedGroup::new(pid)
+        .map_err(|error| cleanup_error("initialize ownership", error))?;
+    let registration = registry::Registration::new(
+        pid,
         spec.executable
             .file_name()
             .unwrap_or(spec.executable.as_os_str())
@@ -166,51 +191,102 @@ async fn run_platform(
             .into_owned(),
     );
     let mut stdin = child.stdin.take().expect("piped stdin");
-    match spec.stdin {
-        ProcessStdin::Closed => drop(stdin),
-        ProcessStdin::Bytes(bytes) => {
-            stdin.write_all(&bytes).await.map_err(process_io_error)?;
-            drop(stdin);
+    let mut writer = tokio::spawn(async move {
+        if let ProcessStdin::Bytes(bytes) = spec.stdin {
+            stdin.write_all(&bytes).await?;
         }
-    }
+        Ok::<_, std::io::Error>(())
+    });
     let mut child_stdout = child.stdout.take().expect("piped stdout");
     let mut child_stderr = child.stderr.take().expect("piped stderr");
     let observed = Arc::new(AtomicU64::new(0));
     let limit_exceeded = Arc::new(AtomicBool::new(false));
+    let limit_notice = Arc::new(tokio::sync::Notify::new());
     let stdout_observed = observed.clone();
     let stdout_exceeded = limit_exceeded.clone();
+    let stdout_notice = limit_notice.clone();
     let stdout = tokio::spawn(async move {
         read_limited(
             &mut child_stdout,
             observed_limit,
             stdout_observed,
             stdout_exceeded,
-            pid,
+            stdout_notice,
         )
         .await
     });
+    let stderr_notice = limit_notice.clone();
+    let stderr_exceeded = limit_exceeded.clone();
     let stderr = tokio::spawn(async move {
         read_limited(
             &mut child_stderr,
             observed_limit,
             observed,
-            limit_exceeded.clone(),
-            pid,
+            stderr_exceeded,
+            stderr_notice,
         )
         .await
     });
-    let (status, cancelled) = tokio::select! {
-        status = child.wait() => (status.map_err(process_io_error)?, false),
-        _ = cancel => {
-            group.signal(libc::SIGTERM)?;
-            let status = match tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await {
-                Ok(status) => status.map_err(process_io_error)?,
-                Err(_) => { group.signal(libc::SIGKILL)?; child.wait().await.map_err(process_io_error)? }
-            };
-            (status, true)
+    // Observe exit without reaping: the root PID is the group-identity anchor
+    // until the one supervisor has verified termination of every group member.
+    let mut writer_result = None;
+    let mut cancelled = false;
+    let mut operation_error = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut *cancel => { cancelled = true; break; }
+            _ = limit_notice.notified() => break,
+            result = &mut writer, if writer_result.is_none() => {
+                match result {
+                    Ok(Ok(())) => writer_result = Some(()),
+                    Ok(Err(error)) => { operation_error = Some(process_io_error(error)); break; }
+                    Err(error) => { operation_error = Some(process_join_error(error)); break; }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                match group.root_exited() {
+                    Ok(true) => break,
+                    Ok(false) => {},
+                    Err(error) => { operation_error = Some(cleanup_error("observe child exit", error)); break; }
+                }
+            }
+        }
+    }
+    // The cleanup job owns both the guard and the unreaped child until proof
+    // completes. Reader tasks only notify; they never signal a numeric PID.
+    let grace = if limit_exceeded.load(std::sync::atomic::Ordering::Acquire) {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(500)
+    };
+    let cleanup = tokio::task::spawn_blocking(move || {
+        let result = group.terminate(grace);
+        drop(group);
+        drop(registration);
+        result.map(|()| child)
+    })
+    .await
+    .map_err(|error| cleanup_error("join cleanup supervisor", std::io::Error::other(error)))?;
+    let mut child = match cleanup {
+        Ok(child) => child,
+        Err(error) => {
+            writer.abort();
+            stdout.abort();
+            stderr.abort();
+            return Err(cleanup_error("verify group termination", error));
         }
     };
-    group.cleanup().await?;
+    let status = child
+        .wait()
+        .await
+        .map_err(|error| cleanup_error("reap child", error))?;
+    if writer_result.is_none() && operation_error.is_none() {
+        let result = writer.await.map_err(process_join_error)?;
+        if !cancelled && !limit_exceeded.load(std::sync::atomic::Ordering::Acquire) {
+            result.map_err(process_io_error)?;
+        }
+    }
     let stdout = stdout
         .await
         .map_err(process_join_error)?
@@ -219,7 +295,10 @@ async fn run_platform(
         .await
         .map_err(process_join_error)?
         .map_err(process_io_error)?;
-    let output_limit_exceeded = stdout.len() as u64 + stderr.len() as u64 > observed_limit;
+    if let Some(error) = operation_error {
+        return Err(error);
+    }
+    let output_limit_exceeded = limit_exceeded.load(std::sync::atomic::Ordering::Acquire);
     Ok(ProcessOutput {
         stdout,
         stderr,
@@ -235,7 +314,7 @@ async fn read_limited<R: tokio::io::AsyncRead + Unpin>(
     limit: u64,
     observed: std::sync::Arc<std::sync::atomic::AtomicU64>,
     exceeded: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pid: i32,
+    limit_notice: std::sync::Arc<tokio::sync::Notify>,
 ) -> std::io::Result<Vec<u8>> {
     use std::sync::atomic::Ordering;
     use tokio::io::AsyncReadExt;
@@ -253,52 +332,20 @@ async fn read_limited<R: tokio::io::AsyncRead + Unpin>(
             > limit
             && !exceeded.swap(true, Ordering::Relaxed)
         {
-            // Ownership invariant: the negative PID targets only the process group created for this owned child.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
+            limit_notice.notify_one();
         }
     }
     Ok(bytes)
 }
 
 #[cfg(unix)]
-struct ProcessGroup(i32);
-
-#[cfg(unix)]
-impl ProcessGroup {
-    fn signal(&self, signal: i32) -> Result<bool, flint_core::FlintError> {
-        // Ownership invariant: `self.0` is the root PID of the process group created and retained by this supervisor.
-        if unsafe { libc::kill(-self.0, signal) } == 0 {
-            return Ok(true);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(false);
-        }
-        Err(
-            flint_core::FlintError::new(flint_core::ErrorCode::CleanupFailed, error.to_string())
-                .construct("process_group")
-                .cleanup(false),
-        )
-    }
-    async fn cleanup(&self) -> Result<(), flint_core::FlintError> {
-        if self.signal(libc::SIGTERM)? {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            self.signal(libc::SIGKILL)?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ProcessGroup {
-    fn drop(&mut self) {
-        // Ownership invariant: drop may signal only the process group represented by this owned guard.
-        unsafe {
-            libc::kill(-self.0, libc::SIGKILL);
-        }
-    }
+fn cleanup_error(stage: &str, error: std::io::Error) -> flint_core::FlintError {
+    flint_core::FlintError::new(
+        flint_core::ErrorCode::CleanupFailed,
+        format!("{stage}: {error}"),
+    )
+    .construct("process_group")
+    .cleanup(false)
 }
 
 #[cfg(unix)]
@@ -316,6 +363,8 @@ fn process_join_error(error: tokio::task::JoinError) -> flint_core::FlintError {
         .construct("process_output")
 }
 
+#[cfg(unix)]
+mod group;
 #[cfg(unix)]
 pub mod unix;
 #[cfg(windows)]
