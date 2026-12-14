@@ -103,11 +103,17 @@ async fn check(id: &str, script: &str, expect: Expect, effects: &[EffectCheck]) 
     // CD's manifest resolution consults HOST-PROVIDED PATH evidence (its
     // `with_effective_path` control), never the ambient environment (the
     // C15 ambient-path contract). This harness injects a controlled entry
-    // directory containing only `powershell.exe`, so exactly the g5 row
+    // directory containing only the platform spelling of `powershell`, so exactly the g5 row
     // gains PATH evidence and every other classification stays grant-based
     // regardless of the machine's ambient PATH.
     let path_dir = tempfile::tempdir().unwrap();
-    std::fs::write(path_dir.path().join("powershell.exe"), b"").unwrap();
+    let fixture_name = if cfg!(windows) {
+        "powershell.exe"
+    } else {
+        "powershell"
+    };
+    // An inert presence fixture, not a capability grant or a launched tool.
+    std::fs::write(path_dir.path().join(fixture_name), b"").unwrap();
     let host = LocalHost::open_with_path_entries(
         LocalHostOptions {
             workspace_root: workspace.path().into(),
