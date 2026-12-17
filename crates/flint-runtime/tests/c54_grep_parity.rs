@@ -1,20 +1,15 @@
-//! Literal C54 CD executed cases — batches 1 and 2 (P01–P12, T01–T09).
+//! Literal C54 cases from the Code Dweller executed reference, covering
+//! batches 1 and 2 (P01–P12, T01–T09). P04 follows the documented read-window
+//! contract for a NUL arriving after an emitted match.
 //!
-//! Sources (preserved byte-for-byte in ST Main):
-//! `the_cave/convergence_resume/CD_C54_AB_RECEIPT.md` (P01–P06, sha256
-//! c7669e03793ddf88…), `the_cave/convergence_resume/CD_C54_BATCH2_RECEIPT.md`
-//! (P07–P12 + T01–T09 + non-mutation proof, source sha256
-//! 1c43fc09f8469755…). Every expected value below is copied from those
-//! observed CD records through the broker, except P04, which follows the
-//! v69 read-window contract for a NUL arriving after an emitted match.
-//!
-//! Vector constructions are the peer-agreed B4 fixtures, independently
-//! re-derived and sha256-verified on 2026-10-10:
+//! Vector fixtures cover:
 //! - A: `needle\n` + 3065 x-bytes + NUL `\n` (NUL@3072)
 //! - B: `needle\n` + 81913 x-bytes + NUL `\n` (NUL@81920)
 //! - C: 71680 x-bytes + NUL `\n` + `needle\n` (NUL@143360, match AFTER NUL)
 //! - D: vector B with the single NUL replaced by `x` (NUL-free control)
-use flint_runtime::{ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions};
+use flint_runtime::{
+    ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions,
+};
 use std::collections::BTreeMap;
 
 struct Case {
@@ -25,8 +20,20 @@ struct Case {
     want_stderr: &'static str,
 }
 
-fn case(id: &'static str, script: &str, want_status: i32, want_stdout: &'static str, want_stderr: &'static str) -> Case {
-    Case { id, script: script.into(), want_status, want_stdout, want_stderr }
+fn case(
+    id: &'static str,
+    script: &str,
+    want_status: i32,
+    want_stdout: &'static str,
+    want_stderr: &'static str,
+) -> Case {
+    Case {
+        id,
+        script: script.into(),
+        want_status,
+        want_stdout,
+        want_stderr,
+    }
 }
 
 fn vec_a() -> Vec<u8> {
@@ -117,7 +124,10 @@ async fn run_case(batch: &str, tree: Vec<(&'static str, Vec<u8>)>, case: &Case) 
         .unwrap();
     // grep is an owned builtin; no external capability routing may appear.
     assert!(
-        !result.evidence.iter().any(|event| event.kind == "capability_resolution"),
+        !result
+            .evidence
+            .iter()
+            .any(|event| event.kind == "capability_resolution"),
         "{} external routing",
         case.id
     );
@@ -175,26 +185,89 @@ async fn c54_probe_matrix() {
     type FixtureCase = (Vec<(&'static str, Vec<u8>)>, Case);
     let mut queue: Vec<FixtureCase> = Vec::new();
 
-    // ---- Batch 1: vectors A/B (CD_C54_AB_RECEIPT.md, observed 2026-10-10) ----
+    // ---- Batch 1: vectors A/B from the executed reference ----
     for (id, script, file, bytes, status, stdout) in [
-        ("P01", "grep needle a/vec.bin", "a/vec.bin", vec_a(), 0, "Binary file a/vec.bin matches\n"),
-        ("P02", "grep -c needle a/vec.bin", "a/vec.bin", vec_a(), 0, "1\n"),
-        ("P03", "grep -a needle a/vec.bin", "a/vec.bin", vec_a(), 0, "needle\n"),
-        ("P04", "grep needle b/vec.bin", "b/vec.bin", vec_b(), 0, "needle\n"),
-        ("P05", "grep -c needle b/vec.bin", "b/vec.bin", vec_b(), 0, "1\n"),
-        ("P06", "grep -a needle b/vec.bin", "b/vec.bin", vec_b(), 0, "needle\n"),
+        (
+            "P01",
+            "grep needle a/vec.bin",
+            "a/vec.bin",
+            vec_a(),
+            0,
+            "Binary file a/vec.bin matches\n",
+        ),
+        (
+            "P02",
+            "grep -c needle a/vec.bin",
+            "a/vec.bin",
+            vec_a(),
+            0,
+            "1\n",
+        ),
+        (
+            "P03",
+            "grep -a needle a/vec.bin",
+            "a/vec.bin",
+            vec_a(),
+            0,
+            "needle\n",
+        ),
+        (
+            "P04",
+            "grep needle b/vec.bin",
+            "b/vec.bin",
+            vec_b(),
+            0,
+            "needle\n",
+        ),
+        (
+            "P05",
+            "grep -c needle b/vec.bin",
+            "b/vec.bin",
+            vec_b(),
+            0,
+            "1\n",
+        ),
+        (
+            "P06",
+            "grep -a needle b/vec.bin",
+            "b/vec.bin",
+            vec_b(),
+            0,
+            "needle\n",
+        ),
     ] {
         queue.push((vec![(file, bytes)], case(id, script, status, stdout, "")));
     }
 
     // ---- Batch 2: vectors C/D (P07–P12) ----
     for (id, script, file, bytes, status, stdout) in [
-        ("P07", "grep needle c.bin", "c.bin", vec_c(), 0, "Binary file c.bin matches\n"),
+        (
+            "P07",
+            "grep needle c.bin",
+            "c.bin",
+            vec_c(),
+            0,
+            "Binary file c.bin matches\n",
+        ),
         ("P08", "grep -c needle c.bin", "c.bin", vec_c(), 0, "1\n"),
-        ("P09", "grep -a needle c.bin", "c.bin", vec_c(), 0, "needle\n"),
+        (
+            "P09",
+            "grep -a needle c.bin",
+            "c.bin",
+            vec_c(),
+            0,
+            "needle\n",
+        ),
         ("P10", "grep needle d.txt", "d.txt", vec_d(), 0, "needle\n"),
         ("P11", "grep -c needle d.txt", "d.txt", vec_d(), 0, "1\n"),
-        ("P12", "grep -a needle d.txt", "d.txt", vec_d(), 0, "needle\n"),
+        (
+            "P12",
+            "grep -a needle d.txt",
+            "d.txt",
+            vec_d(),
+            0,
+            "needle\n",
+        ),
     ] {
         queue.push((vec![(file, bytes)], case(id, script, status, stdout, "")));
     }
@@ -205,17 +278,52 @@ async fn c54_probe_matrix() {
     queue.push((std_tree(), case("T02", "grep -r needle d", 0,
         "d/a.txt:needle\nBinary file d/b.bin matches\nd/b.txt:needle twice\nd/b.txt:second needle\n", "")));
     queue.push((std_tree(), case("T03", "grep -r zzzz d", 1, "", "")));
-    queue.push((std_tree(), case("T04", "grep -rc needle d", 0,
-        "d/a.txt:1\nd/b.bin:1\nd/b.txt:2\nd/sub/c.txt:0\n", "")));
-    queue.push((std_tree(), case("T05", "grep -rn --include='*.txt' needle d", 0,
-        "d/a.txt:2:needle\nd/b.txt:1:needle twice\nd/b.txt:2:second needle\n", "")));
+    queue.push((
+        std_tree(),
+        case(
+            "T04",
+            "grep -rc needle d",
+            0,
+            "d/a.txt:1\nd/b.bin:1\nd/b.txt:2\nd/sub/c.txt:0\n",
+            "",
+        ),
+    ));
+    queue.push((
+        std_tree(),
+        case(
+            "T05",
+            "grep -rn --include='*.txt' needle d",
+            0,
+            "d/a.txt:2:needle\nd/b.txt:1:needle twice\nd/b.txt:2:second needle\n",
+            "",
+        ),
+    ));
     queue.push((exdir_tree(), case("T06", "grep -rn --exclude-dir=sub needle d", 0,
         "d/a.txt:2:needle\nBinary file d/b.bin matches\nd/b.txt:1:needle twice\nd/b.txt:2:second needle\n", "")));
-    queue.push((std_tree(), case("T07", "grep needle d", 2, "", "grep: d: Is a directory\n")));
-    queue.push((ctx_file(), case("T08", "grep -n -A1 needle d/e.txt", 0,
-        "3:needle\n4-l4\n--\n6:needle\n7-l7\n", "")));
-    queue.push((Vec::new(), case("T09", "printf 'a\\0needle\\n' | grep needle", 0,
-        "Binary file (standard input) matches\n", "")));
+    queue.push((
+        std_tree(),
+        case("T07", "grep needle d", 2, "", "grep: d: Is a directory\n"),
+    ));
+    queue.push((
+        ctx_file(),
+        case(
+            "T08",
+            "grep -n -A1 needle d/e.txt",
+            0,
+            "3:needle\n4-l4\n--\n6:needle\n7-l7\n",
+            "",
+        ),
+    ));
+    queue.push((
+        Vec::new(),
+        case(
+            "T09",
+            "printf 'a\\0needle\\n' | grep needle",
+            0,
+            "Binary file (standard input) matches\n",
+            "",
+        ),
+    ));
 
     let mut mismatches: Vec<String> = Vec::new();
     for (tree, probe) in &queue {

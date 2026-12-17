@@ -3,6 +3,7 @@
 /.planning-local/
 /docs/*
 !/docs/policy/
+!/docs/agent-shell-1.md
 /metadata-offline.json
 /vendor-config.txt
 /the_cave/

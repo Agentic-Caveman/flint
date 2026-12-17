@@ -97,9 +97,13 @@ policy-governed HTTP(S) fetch; validated ZIP, TAR, and gzip-TAR operations; expl
 external capabilities; cross-platform process-tree cancellation; JSON results; and
 `flint check`, `flint run`, `flint policy show`, and `flint version`.
 
-The foundation covers a subset of the planned `agent-shell-1` profile. Control
-flow, named sessions, and process substitution are outside that subset. Secrets
-and generalized approval suspension are planned.
+`agent-shell-1` is the default in this source build. It supports native control flow,
+functions, here-documents and brokered script inclusion. Pass
+`--language-profile foundation-1` to select the narrower grammar. See the
+[language profile guide](./docs/agent-shell-1.md) for examples, status rules
+and intentional differences from Bash. The language selector does not change
+the host's authorization policy. Named sessions and process substitution are
+not enabled by this selection.
 
 Symbol Intelligence and its stdio/MCP adapters live on the
 [Symbol Intelligence integration branch](https://github.com/Agentic-Caveman/flint/tree/codex/flint-symbol-intelligence-plan).

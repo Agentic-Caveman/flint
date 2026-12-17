@@ -3,9 +3,9 @@ use flint_core::{ErrorCode, Steer};
 use flint_runtime::evidence::EvidenceEvent;
 use flint_runtime::{
     AuthorizationRequest, CapabilityGrant, CapabilityProbe, CapabilityRequest,
-    CapabilityResolution, CapabilityResolver, EventSink, EvidenceSink, ExecutionLimits, ExecutionOutcome,
-    ExecutionRequest, FlintRuntime, HostError, LocalHost, LocalHostOptions, PolicyDecision,
-    PolicyEngine, RuntimeEvent, WorkspaceMutationEvent, WorkspaceMutationSink,
+    CapabilityResolution, CapabilityResolver, EventSink, EvidenceSink, ExecutionLimits,
+    ExecutionOutcome, ExecutionRequest, FlintRuntime, HostError, LocalHost, LocalHostOptions,
+    PolicyDecision, PolicyEngine, RuntimeEvent, WorkspaceMutationEvent, WorkspaceMutationSink,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,46 +51,43 @@ impl CapabilityResolver for RecordingResolver {
     }
 }
 
-    /// C15: a resolver that grants an explicit SET of commands and reports
-    /// everything else as unknown, so a test can prove the
-    /// destination-actionability gate for more than one command at a time.
-    /// `probe` is a pure lookup that records nothing, which is exactly what
-    /// the gate requires: probing must never fabricate a capability request.
-    struct MultiGrantResolver {
-        requests: Arc<Mutex<Vec<CapabilityRequest>>>,
-        granted: BTreeSet<String>,
-    }
+/// C15: a resolver that grants an explicit SET of commands and reports
+/// everything else as unknown, so a test can prove the
+/// destination-actionability gate for more than one command at a time.
+/// `probe` is a pure lookup that records nothing, which is exactly what
+/// the gate requires: probing must never fabricate a capability request.
+struct MultiGrantResolver {
+    requests: Arc<Mutex<Vec<CapabilityRequest>>>,
+    granted: BTreeSet<String>,
+}
 
-    #[async_trait]
-    impl CapabilityResolver for MultiGrantResolver {
-        async fn resolve(
-            &self,
-            request: CapabilityRequest,
-        ) -> Result<CapabilityResolution, HostError> {
-            self.requests.lock().unwrap().push(request.clone());
-            Ok(if self.granted.contains(&request.command) {
-                CapabilityResolution::Granted(CapabilityGrant {
-                    command: request.command,
-                    executable: std::env::current_exe().unwrap(),
-                    sha256: file_sha256(&std::env::current_exe().unwrap()),
-                    environment: BTreeMap::from([(
-                        "FLINT_EXTERNAL_PROBE".to_string(),
-                        "1".to_string(),
-                    )]),
-                })
-            } else {
-                CapabilityResolution::Unknown
+#[async_trait]
+impl CapabilityResolver for MultiGrantResolver {
+    async fn resolve(&self, request: CapabilityRequest) -> Result<CapabilityResolution, HostError> {
+        self.requests.lock().unwrap().push(request.clone());
+        Ok(if self.granted.contains(&request.command) {
+            CapabilityResolution::Granted(CapabilityGrant {
+                command: request.command,
+                executable: std::env::current_exe().unwrap(),
+                sha256: file_sha256(&std::env::current_exe().unwrap()),
+                environment: BTreeMap::from([(
+                    "FLINT_EXTERNAL_PROBE".to_string(),
+                    "1".to_string(),
+                )]),
             })
-        }
+        } else {
+            CapabilityResolution::Unknown
+        })
+    }
 
-        fn probe(&self, command: &str) -> CapabilityProbe {
-            if self.granted.contains(command) {
-                CapabilityProbe::Granted
-            } else {
-                CapabilityProbe::Unknown
-            }
+    fn probe(&self, command: &str) -> CapabilityProbe {
+        if self.granted.contains(command) {
+            CapabilityProbe::Granted
+        } else {
+            CapabilityProbe::Unknown
         }
     }
+}
 
 struct ProbeMatrixResolver {
     requests: Arc<Mutex<Vec<CapabilityRequest>>>,
@@ -313,7 +310,10 @@ async fn unknown_commands_keep_diagnostics_across_dispatch_routes() {
         assert_eq!(error.code, ErrorCode::CapabilityUnknown, "{script}");
         let steer = error.steer.unwrap();
         assert_eq!(steer.kind, "unknown_command", "{script}");
-        assert_eq!(steer.details.get("command").map(String::as_str), Some("missing-tool"));
+        assert_eq!(
+            steer.details.get("command").map(String::as_str),
+            Some("missing-tool")
+        );
         // CD's executed C56 g3 envelope: the unknown-command refusal
         // carries NO construct marker (observed construct empty for
         // `cls`; the C15-era "command" tag was ST-side taxonomy).
@@ -333,12 +333,18 @@ async fn unknown_commands_keep_diagnostics_across_dispatch_routes() {
     // a shell-conditional head refuses as UnsupportedConstruct.
     {
         let result = runtime
-            .execute(request("[[ -f file ]]", workspace.path(), state.path()))
+            .execute_profile(
+                request("[[ -f file ]]", workspace.path(), state.path()),
+                flint_core::LanguageProfile::Foundation,
+            )
             .await
             .unwrap();
         let error = result.runtime_error.unwrap();
         assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
-        assert_eq!(error.message, "Flint does not support shell conditional expressions");
+        assert_eq!(
+            error.message,
+            "Flint does not support shell conditional expressions"
+        );
     }
 
     assert!(policy_requests.lock().unwrap().is_empty());
@@ -384,7 +390,10 @@ async fn known_unavailable_host_capabilities_still_request_a_grant() {
     assert_eq!(error.code, ErrorCode::CapabilityRequired);
     let steer = error.steer.unwrap();
     assert_eq!(steer.kind, "request_capability");
-    assert_eq!(steer.details.get("command").map(String::as_str), Some("known-tool"));
+    assert_eq!(
+        steer.details.get("command").map(String::as_str),
+        Some("known-tool")
+    );
     assert_eq!(requests.lock().unwrap()[0].command, "known-tool");
     assert_eq!(result.evidence, *evidence.lock().unwrap());
     assert_eq!(result.evidence[0].kind, "capability_resolution");
@@ -406,13 +415,14 @@ async fn known_unavailable_host_capabilities_still_request_a_grant() {
     assert_eq!(error.code, ErrorCode::CapabilityRequired);
     let steer = error.steer.unwrap();
     assert_eq!(steer.kind, "request_capability");
-    assert_eq!(steer.details.get("command").map(String::as_str), Some("known-tool"));
-    assert!(
-        xargs_result
-            .evidence
-            .iter()
-            .all(|event| event.kind != "authorization_decision")
+    assert_eq!(
+        steer.details.get("command").map(String::as_str),
+        Some("known-tool")
     );
+    assert!(xargs_result
+        .evidence
+        .iter()
+        .all(|event| event.kind != "authorization_decision"));
     assert_eq!(requests.lock().unwrap().len(), 2);
 }
 
@@ -447,15 +457,40 @@ async fn unsupported_shell_commands_never_reach_capability_resolution() {
     // reference observed (h1-h5), not the generic "command" construct.
     for (script, steer_kind, suggested_command, construct) in [
         ("command -v cargo", "unsupported_construct", None, "command"),
-        ("echo ok && read value", "unsupported_construct", None, "command"),
-        ("printf x | read value", "unsupported_construct", None, "command"),
+        (
+            "echo ok && read value",
+            "unsupported_construct",
+            None,
+            "command",
+        ),
+        (
+            "printf x | read value",
+            "unsupported_construct",
+            None,
+            "command",
+        ),
         ("[[ -f file ]]", "unsupported_construct", None, "command"),
         ("eval 'echo ok'", "unsupported_construct", None, "command"),
         ("set -e", "unsupported_construct", None, "command"),
         ("source file", "unsupported_construct", None, "command"),
-        ("name=source; $name file", "unsupported_construct", None, "command"),
-        ("echo $(source file)", "unsupported_construct", None, "command"),
-        ("printf x | xargs source file", "unsupported_construct", None, "command"),
+        (
+            "name=source; $name file",
+            "unsupported_construct",
+            None,
+            "command",
+        ),
+        (
+            "echo $(source file)",
+            "unsupported_construct",
+            None,
+            "command",
+        ),
+        (
+            "printf x | xargs source file",
+            "unsupported_construct",
+            None,
+            "command",
+        ),
         (
             "printf x | xargs Get-ChildItem",
             "unsupported_construct",
@@ -474,15 +509,60 @@ async fn unsupported_shell_commands_never_reach_capability_resolution() {
             Some("ls"),
             "PowerShell cmdlet get-childitem",
         ),
-        ("FOREACH-OBJECT", "unsupported_construct", None, "PowerShell cmdlet FOREACH-OBJECT"),
-        ("GET-CONTENT file", "unsupported_construct", Some("cat"), "PowerShell cmdlet GET-CONTENT"),
-        ("gEt-DaTe", "unsupported_construct", None, "PowerShell cmdlet gEt-DaTe"),
-        ("GET-LOCATION", "unsupported_construct", Some("pwd"), "PowerShell cmdlet GET-LOCATION"),
-        ("OUT-STRING", "unsupported_construct", None, "PowerShell cmdlet OUT-STRING"),
-        ("SELECT-OBJECT", "unsupported_construct", None, "PowerShell cmdlet SELECT-OBJECT"),
-        ("select-string needle", "unsupported_construct", Some("grep"), "PowerShell cmdlet select-string"),
-        ("START-PROCESS tool", "unsupported_construct", None, "PowerShell cmdlet START-PROCESS"),
-        ("echo ok && GET-LOCATION", "unsupported_construct", Some("pwd"), "PowerShell cmdlet GET-LOCATION"),
+        (
+            "FOREACH-OBJECT",
+            "unsupported_construct",
+            None,
+            "PowerShell cmdlet FOREACH-OBJECT",
+        ),
+        (
+            "GET-CONTENT file",
+            "unsupported_construct",
+            Some("cat"),
+            "PowerShell cmdlet GET-CONTENT",
+        ),
+        (
+            "gEt-DaTe",
+            "unsupported_construct",
+            None,
+            "PowerShell cmdlet gEt-DaTe",
+        ),
+        (
+            "GET-LOCATION",
+            "unsupported_construct",
+            Some("pwd"),
+            "PowerShell cmdlet GET-LOCATION",
+        ),
+        (
+            "OUT-STRING",
+            "unsupported_construct",
+            None,
+            "PowerShell cmdlet OUT-STRING",
+        ),
+        (
+            "SELECT-OBJECT",
+            "unsupported_construct",
+            None,
+            "PowerShell cmdlet SELECT-OBJECT",
+        ),
+        (
+            "select-string needle",
+            "unsupported_construct",
+            Some("grep"),
+            "PowerShell cmdlet select-string",
+        ),
+        (
+            "START-PROCESS tool",
+            "unsupported_construct",
+            None,
+            "PowerShell cmdlet START-PROCESS",
+        ),
+        (
+            "echo ok && GET-LOCATION",
+            "unsupported_construct",
+            Some("pwd"),
+            "PowerShell cmdlet GET-LOCATION",
+        ),
         (
             "printf x | xargs Select-String needle",
             "unsupported_construct",
@@ -497,7 +577,10 @@ async fn unsupported_shell_commands_never_reach_capability_resolution() {
         ),
     ] {
         let result = runtime
-            .execute(request(script, workspace.path(), state.path()))
+            .execute_profile(
+                request(script, workspace.path(), state.path()),
+                flint_core::LanguageProfile::Foundation,
+            )
             .await
             .unwrap();
         assert_eq!(result.outcome, ExecutionOutcome::Failed, "{script}");
@@ -508,7 +591,10 @@ async fn unsupported_shell_commands_never_reach_capability_resolution() {
         assert_eq!(steer.command.as_deref(), suggested_command, "{script}");
         if suggested_command.is_none() {
             assert_eq!(
-                steer.details.get("supportedAlternative").map(String::as_str),
+                steer
+                    .details
+                    .get("supportedAlternative")
+                    .map(String::as_str),
                 Some("rewrite using Flint's supported shell subset"),
                 "{script}"
             );
@@ -590,7 +676,14 @@ async fn c15_classification_precedes_redirection_policy() {
         ),
     ] {
         let result = runtime
-            .execute(request(script, workspace.path(), state.path()))
+            .execute_profile(
+                request(script, workspace.path(), state.path()),
+                if script.starts_with("source ") {
+                    flint_core::LanguageProfile::Foundation
+                } else {
+                    Default::default()
+                },
+            )
             .await
             .unwrap();
         assert_eq!(result.outcome, outcome, "{script}");
@@ -952,15 +1045,24 @@ async fn c19_external_process_observes_shell_environment_and_cwd() {
 
     let result = runtime.execute(execution).await.unwrap();
 
-    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{:?}", result.runtime_error);
+    assert_eq!(
+        result.outcome,
+        ExecutionOutcome::Completed,
+        "{:?}",
+        result.runtime_error
+    );
     let output = String::from_utf8_lossy(&result.stdout.retained);
     let report = c19_report(&output);
     assert_eq!(
-        Path::new(report["cwd"].as_str().unwrap()).canonicalize().unwrap(),
+        Path::new(report["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
         child_cwd.canonicalize().unwrap()
     );
     assert_eq!(
-        Path::new(report["cwd"].as_str().unwrap()).file_name().unwrap(),
+        Path::new(report["cwd"].as_str().unwrap())
+            .file_name()
+            .unwrap(),
         "Child Cwd"
     );
     assert_eq!(
@@ -1059,10 +1161,18 @@ async fn c19_export_and_unset_handoffs_reach_external_processes() {
 
     let result = runtime.execute(execution).await.unwrap();
 
-    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{:?}", result.runtime_error);
+    assert_eq!(
+        result.outcome,
+        ExecutionOutcome::Completed,
+        "{:?}",
+        result.runtime_error
+    );
     let output = String::from_utf8_lossy(&result.stdout.retained);
     let report = c19_report(&output);
-    assert_eq!(report["env"]["FLINT_C19_EXPORTED"], "exported", "report: {report}");
+    assert_eq!(
+        report["env"]["FLINT_C19_EXPORTED"], "exported",
+        "report: {report}"
+    );
     assert!(report["env"]["FLINT_C19_REMOVE"].is_null());
 }
 
@@ -1072,13 +1182,18 @@ async fn c19_request_path_does_not_execute_an_ungranted_program() {
     let state = tempfile::tempdir().unwrap();
     let path_dir = tempfile::tempdir().unwrap();
     let executable = std::env::current_exe().unwrap();
-    let hostile_name = if cfg!(windows) { "ambient-tool.exe" } else { "ambient-tool" };
+    let hostile_name = if cfg!(windows) {
+        "ambient-tool.exe"
+    } else {
+        "ambient-tool"
+    };
     let hostile_executable = path_dir.path().join(hostile_name);
     std::fs::copy(&executable, &hostile_executable).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hostile_executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&hostile_executable, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
     }
     let requests = Arc::new(Mutex::new(Vec::new()));
     let runtime = runtime(
@@ -1099,13 +1214,19 @@ async fn c19_request_path_does_not_execute_an_ungranted_program() {
     );
     execution.environment = BTreeMap::from([
         ("FLINT_C19_PROBE".into(), "1".into()),
-        ("PATH".into(), path_dir.path().to_string_lossy().into_owned()),
+        (
+            "PATH".into(),
+            path_dir.path().to_string_lossy().into_owned(),
+        ),
     ]);
 
     let result = runtime.execute(execution).await.unwrap();
 
     assert_eq!(result.outcome, ExecutionOutcome::Denied);
-    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::CapabilityUnknown);
+    assert_eq!(
+        result.runtime_error.unwrap().code,
+        ErrorCode::CapabilityUnknown
+    );
     assert!(!String::from_utf8_lossy(&result.stdout.retained).contains("FLINT_C19_REPORT="));
     assert_eq!(requests.lock().unwrap()[0].command, hostile_name);
 }
@@ -1321,7 +1442,10 @@ fn external_process_probe_child() {
 fn c19_report(output: &str) -> serde_json::Value {
     let report = output
         .lines()
-        .find_map(|line| line.split_once("FLINT_C19_REPORT=").map(|(_, report)| report))
+        .find_map(|line| {
+            line.split_once("FLINT_C19_REPORT=")
+                .map(|(_, report)| report)
+        })
         .expect("controlled external process report");
     serde_json::from_str(report).unwrap()
 }
@@ -1377,7 +1501,7 @@ fn file_sha256(path: &Path) -> String {
 
 #[tokio::test]
 async fn c56_dos_aliases_dispatch_as_owned_builtins() {
-    // C56 executed reference (the_cave/convergence_reference/c56/): the
+    // C56 executed reference: the
     // cmd.exe internal verbs are OWNED builtins now -- they dispatch through
     // FOUNDATION_BUILTINS, execute through their POSIX equivalents'
     // machinery, and never reach capability resolution. CD's matrix observed
@@ -1491,7 +1615,7 @@ async fn uppercase_dos_spellings_dispatch_as_owned_builtins() {
 
 #[tokio::test]
 async fn findstr_dispatches_as_an_owned_grep_shim_in_every_spelling() {
-    // C56 executed reference (the_cave/convergence_reference/c56/ a10-b4):
+    // C56 executed reference row a10-b4:
     // `findstr` is an owned grep shim (/I -> -i, /N -> -n) and must never
     // reach the resolver. C56 supplement (receipt a9eaff0b): the shim
     // matches in EVERY spelling -- CD's executor lowercases the head before
@@ -1643,7 +1767,11 @@ async fn malformed_capability_records_still_fail_validation() {
         Err(error) => error,
     };
     assert_eq!(error.code, flint_core::ErrorCode::InternalError);
-    assert!(error.message.contains("lowercase SHA-256"), "{}", error.message);
+    assert!(
+        error.message.contains("lowercase SHA-256"),
+        "{}",
+        error.message
+    );
 }
 
 /// C15 alias/redirect matrix, driven through the real production runtime.
@@ -1707,15 +1835,26 @@ async fn c15_flint_owned_aliases_teach_a_real_destination_without_acquisition() 
             Some(use_instead),
             "{script}"
         );
-        assert_eq!(steer.command.as_deref(), runnable.then_some(use_instead), "{script}");
+        assert_eq!(
+            steer.command.as_deref(),
+            runnable.then_some(use_instead),
+            "{script}"
+        );
         assert!(
             steer.details.contains_key("example"),
             "{script} must include a runnable example"
         );
         // A compatibility form resolves once (to learn there is no grant) and
         // never reaches authorization, so it cannot become a grant card.
-        assert_eq!(resolver_requests.lock().unwrap().len(), before + 1, "{script}");
-        assert!(result.stdout.retained.is_empty(), "{script} must not execute");
+        assert_eq!(
+            resolver_requests.lock().unwrap().len(),
+            before + 1,
+            "{script}"
+        );
+        assert!(
+            result.stdout.retained.is_empty(),
+            "{script} must not execute"
+        );
     }
 
     assert!(
@@ -1881,8 +2020,7 @@ async fn c15_preference_is_bypassed_by_evidence_and_gated_on_destination() {
         result.runtime_error
     );
     assert!(
-        String::from_utf8_lossy(&result.stdout.retained)
-            .contains("FLINT_EXTERNAL_PROCESS_OK"),
+        String::from_utf8_lossy(&result.stdout.retained).contains("FLINT_EXTERNAL_PROCESS_OK"),
         "the granted executable must really have run"
     );
 
@@ -1943,7 +2081,11 @@ async fn c15_preference_is_bypassed_by_evidence_and_gated_on_destination() {
         .await
         .unwrap();
     assert_ne!(
-        result.runtime_error.as_ref().and_then(|error| error.steer.as_ref()).map(|steer| steer.kind.as_str()),
+        result
+            .runtime_error
+            .as_ref()
+            .and_then(|error| error.steer.as_ref())
+            .map(|steer| steer.kind.as_str()),
         Some("preference")
     );
 
@@ -1969,7 +2111,10 @@ async fn c15_preference_is_bypassed_by_evidence_and_gated_on_destination() {
         .unwrap();
     let error = result.runtime_error.expect("deny-always");
     assert_eq!(error.code, ErrorCode::PolicyDenied);
-    assert_ne!(error.steer.as_ref().map(|steer| steer.kind.as_str()), Some("preference"));
+    assert_ne!(
+        error.steer.as_ref().map(|steer| steer.kind.as_str()),
+        Some("preference")
+    );
 }
 
 /// C15: an explicit capability grant outranks the UNCONDITIONAL alias redirect,
@@ -1991,7 +2136,9 @@ async fn c15_a_grant_outranks_an_alias_but_not_a_preference() {
                 requests: Arc::new(Mutex::new(Vec::new())),
                 granted: granted.iter().map(|name| name.to_string()).collect(),
             }))
-            .evidence_sink(Arc::new(RecordingEvidence(Arc::new(Mutex::new(Vec::new())))))
+            .evidence_sink(Arc::new(RecordingEvidence(Arc::new(
+                Mutex::new(Vec::new()),
+            ))))
             .event_sink(Arc::new(NoopEvents))
             .mutation_sink(Arc::new(NoopMutations))
             .preference(preference)
@@ -2007,7 +2154,12 @@ async fn c15_a_grant_outranks_an_alias_but_not_a_preference() {
         .await
         .unwrap();
     assert_eq!(
-        result.runtime_error.expect("preference").steer.unwrap().kind,
+        result
+            .runtime_error
+            .expect("preference")
+            .steer
+            .unwrap()
+            .kind,
         "preference",
         "a grant alone must not redefine project preference"
     );
@@ -2253,7 +2405,11 @@ async fn c15_alias_family_preserves_the_grant_and_execution_paths() {
         ))
         .await
         .unwrap();
-    assert_eq!(sed_result.outcome, ExecutionOutcome::Completed, "{sed_result:?}");
+    assert_eq!(
+        sed_result.outcome,
+        ExecutionOutcome::Completed,
+        "{sed_result:?}"
+    );
     assert_eq!(
         String::from_utf8_lossy(&sed_result.stdout.retained),
         "@lph@ 12\nbet@ 7\ng@mm@ 25\n"
@@ -2359,7 +2515,7 @@ async fn k02_an_explicit_grant_cannot_rescue_a_refused_compatibility_form() {
 
     for (script, suggested_command) in [
         // C56: move/dir/del left this list -- they are owned builtins now
-        // (CD executed reference, the_cave/convergence_reference/c56/), so a
+        // (Code Dweller executed reference), so a
         // grant is not even consulted; dispatch precedes resolution. The
         // grant-rescue pin survives for the still-refused compatibility
         // forms below.
@@ -2370,7 +2526,10 @@ async fn k02_an_explicit_grant_cannot_rescue_a_refused_compatibility_form() {
     ] {
         let result = host
             .runtime()
-            .execute(request(script, workspace.path(), state.path()))
+            .execute_profile(
+                request(script, workspace.path(), state.path()),
+                flint_core::LanguageProfile::Foundation,
+            )
             .await
             .unwrap();
         assert_eq!(result.outcome, ExecutionOutcome::Failed, "{script}");
@@ -2380,8 +2539,7 @@ async fn k02_an_explicit_grant_cannot_rescue_a_refused_compatibility_form() {
         assert_eq!(steer.kind, "unsupported_construct", "{script}");
         assert_eq!(steer.command.as_deref(), suggested_command, "{script}");
         assert!(
-            !String::from_utf8_lossy(&result.stdout.retained)
-                .contains("FLINT_EXTERNAL_PROCESS_OK"),
+            !String::from_utf8_lossy(&result.stdout.retained).contains("FLINT_EXTERNAL_PROCESS_OK"),
             "{script} must refuse before acquisition rather than run the granted binary"
         );
     }
@@ -2429,18 +2587,16 @@ async fn k02_preference_destination_gating_reads_only_the_live_registry() {
         .await
         .unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
-    let error = result.runtime_error.expect("a preference must carry an error");
+    let error = result
+        .runtime_error
+        .expect("a preference must carry an error");
     assert_eq!(error.code, ErrorCode::PreferenceRedirect);
     assert_eq!(error.steer.unwrap().kind, "preference");
 
     // The identical registry, emptied, withholds the preference: an
     // unreachable destination would only trade one dead end for another.
     // Controlled PATH as in the K02 probe (see the empty-registry test).
-    std::fs::write(
-        &capability_file,
-        br#"{"schemaVersion":1,"commands":{}}"#,
-    )
-    .unwrap();
+    std::fs::write(&capability_file, br#"{"schemaVersion":1,"commands":{}}"#).unwrap();
     let host = LocalHost::open_with_path_entries(
         LocalHostOptions {
             workspace_root: workspace.path().into(),

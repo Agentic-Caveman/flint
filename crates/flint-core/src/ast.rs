@@ -47,6 +47,8 @@ pub struct Pipeline {
 pub struct SimpleCommand {
     pub id: NodeId,
     pub words: Vec<Word>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compound: Option<Box<crate::compound::Compound>>,
     pub redirections: Vec<Redirection>,
     pub span: Span,
 }
@@ -68,7 +70,11 @@ impl Word {
                 end: self.span.start + at + len,
             }
         } else {
-            let start = self.offsets.get(at).copied().unwrap_or(self.span.start + at);
+            let start = self
+                .offsets
+                .get(at)
+                .copied()
+                .unwrap_or(self.span.start + at);
             let end = self
                 .offsets
                 .get(at + len)
@@ -91,6 +97,9 @@ pub struct Redirection {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum RedirectionKind {
+    HereDoc,
+    HereLiteral,
+    HereString,
     Read,
     Write,
     Append,

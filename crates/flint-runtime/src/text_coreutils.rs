@@ -3,15 +3,21 @@
 use super::*;
 
 pub(super) fn unsupported(construct: String) -> FlintError {
-    FlintError::new(ErrorCode::UnsupportedConstruct,
-        format!("Flint does not support {construct}; rewrite using the supported batch-shell subset"))
-        .construct(construct)
-        .with_steer(flint_core::steer::Steer::new("unsupported_construct"))
+    FlintError::new(
+        ErrorCode::UnsupportedConstruct,
+        format!(
+            "Flint does not support {construct}; rewrite using the supported batch-shell subset"
+        ),
+    )
+    .construct(construct)
+    .with_steer(flint_core::steer::Steer::new("unsupported_construct"))
 }
 fn bad_flag(name: &str, flag: &str, supported: &str) -> FlintError {
     unsupported(format!("{name} flag {flag} (supported: {supported})"))
 }
-pub(super) fn real_path(path: &str) -> bool { !matches!(path, "-" | "/dev/stdin" | "/dev/null") }
+pub(super) fn real_path(path: &str) -> bool {
+    !matches!(path, "-" | "/dev/stdin" | "/dev/null")
+}
 
 pub(super) fn parse_head_tail(name: &str, args: &[String]) -> Result<HeadTailPlan, FlintError> {
     let mut plan = HeadTailPlan {
@@ -69,81 +75,147 @@ pub(super) fn parse_head_tail(name: &str, args: &[String]) -> Result<HeadTailPla
 }
 
 pub(super) fn parse_wc(args: &[String]) -> Result<WcPlan, FlintError> {
-    let (mut line,mut word,mut byte)=(false,false,false);
+    let (mut line, mut word, mut byte) = (false, false, false);
     let mut paths = Vec::new();
-    let mut options=true;
+    let mut options = true;
     for a in args {
-        if options && a=="--" { options=false; }
-        else if options && matches!(a.as_str(),"--lines"|"--words"|"--bytes") {
-            line |= a=="--lines"; word |= a=="--words"; byte |= a=="--bytes";
-        } else if options && a.starts_with('-') && a!="-" {
-            let flags=&a[1..];
-            if flags.is_empty() || !flags.chars().all(|c| matches!(c,'l'|'w'|'c')) {
-                return Err(bad_flag("wc",a,"-l --lines -w --words -c --bytes"));
+        if options && a == "--" {
+            options = false;
+        } else if options && matches!(a.as_str(), "--lines" | "--words" | "--bytes") {
+            line |= a == "--lines";
+            word |= a == "--words";
+            byte |= a == "--bytes";
+        } else if options && a.starts_with('-') && a != "-" {
+            let flags = &a[1..];
+            if flags.is_empty() || !flags.chars().all(|c| matches!(c, 'l' | 'w' | 'c')) {
+                return Err(bad_flag("wc", a, "-l --lines -w --words -c --bytes"));
             }
-            line |= flags.contains('l'); word |= flags.contains('w'); byte |= flags.contains('c');
-        } else { paths.push(a.clone()); }
+            line |= flags.contains('l');
+            word |= flags.contains('w');
+            byte |= flags.contains('c');
+        } else {
+            paths.push(a.clone());
+        }
     }
-    Ok(WcPlan { line, word, byte, paths })
+    Ok(WcPlan {
+        line,
+        word,
+        byte,
+        paths,
+    })
 }
 pub(super) fn parse_sort(args: &[String]) -> Result<SortPlan, FlintError> {
-    let (mut reverse,mut numeric,mut unique)=(false,false,false);
-    let mut paths=Vec::new(); let mut options=true;
+    let (mut reverse, mut numeric, mut unique) = (false, false, false);
+    let mut paths = Vec::new();
+    let mut options = true;
     for a in args {
-        if options && a=="--" { options=false; }
-        else if options && matches!(a.as_str(),"--reverse"|"--unique"|"--numeric-sort") {
-            reverse |= a=="--reverse"; unique |= a=="--unique"; numeric |= a=="--numeric-sort";
-        } else if options && a.starts_with('-') && a!="-" {
-            let flags=&a[1..];
-            if flags.is_empty() || !flags.chars().all(|c| matches!(c,'r'|'n'|'u')) {
-                return Err(bad_flag("sort",a,"-r --reverse -u --unique -n --numeric-sort"));
+        if options && a == "--" {
+            options = false;
+        } else if options && matches!(a.as_str(), "--reverse" | "--unique" | "--numeric-sort") {
+            reverse |= a == "--reverse";
+            unique |= a == "--unique";
+            numeric |= a == "--numeric-sort";
+        } else if options && a.starts_with('-') && a != "-" {
+            let flags = &a[1..];
+            if flags.is_empty() || !flags.chars().all(|c| matches!(c, 'r' | 'n' | 'u')) {
+                return Err(bad_flag(
+                    "sort",
+                    a,
+                    "-r --reverse -u --unique -n --numeric-sort",
+                ));
             }
-            reverse |= flags.contains('r'); numeric |= flags.contains('n'); unique |= flags.contains('u');
-        } else { paths.push(a.clone()); }
+            reverse |= flags.contains('r');
+            numeric |= flags.contains('n');
+            unique |= flags.contains('u');
+        } else {
+            paths.push(a.clone());
+        }
     }
-    Ok(SortPlan { reverse, numeric, unique, paths, refusal: None })
+    Ok(SortPlan {
+        reverse,
+        numeric,
+        unique,
+        paths,
+        refusal: None,
+    })
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UniqPlan { pub count: bool, pub paths: Vec<String>, pub refusal: Option<String> }
+pub(crate) struct UniqPlan {
+    pub count: bool,
+    pub paths: Vec<String>,
+    pub refusal: Option<String>,
+}
 pub(super) fn parse_uniq(args: &[String]) -> Result<UniqPlan, FlintError> {
-    let mut count=false; let mut paths=Vec::new(); let mut options=true;
+    let mut count = false;
+    let mut paths = Vec::new();
+    let mut options = true;
     for a in args {
-        if options && a=="--" { options=false; }
-        else if options && matches!(a.as_str(),"-c"|"--count") { count=true; }
-        else if options && a.starts_with('-') && a!="-" {
-            return Err(bad_flag("uniq",a,"-c --count"));
-        } else { paths.push(a.clone()); }
+        if options && a == "--" {
+            options = false;
+        } else if options && matches!(a.as_str(), "-c" | "--count") {
+            count = true;
+        } else if options && a.starts_with('-') && a != "-" {
+            return Err(bad_flag("uniq", a, "-c --count"));
+        } else {
+            paths.push(a.clone());
+        }
     }
-    Ok(UniqPlan {count,paths,refusal:None})
+    Ok(UniqPlan {
+        count,
+        paths,
+        refusal: None,
+    })
 }
 // Outer Err is a refusal (including confinement/authorization). Only an
 // explicitly classified operational error can become a command diagnostic.
-pub(super) fn read_input(fs: &FileSystem, cwd: &Path, path: Option<&str>, input: &[u8]) -> Result<Result<Vec<u8>, OperandFailure>, FlintError> {
+pub(super) fn read_input(
+    fs: &FileSystem,
+    cwd: &Path,
+    path: Option<&str>,
+    input: &[u8],
+) -> Result<Result<Vec<u8>, OperandFailure>, FlintError> {
     match path {
         None | Some("-" | "/dev/stdin") => return Ok(Ok(input.to_vec())),
         Some("/dev/null") => return Ok(Ok(Vec::new())),
         _ => {}
     }
-    let path=path.unwrap();
-    let meta=match fs.metadata(cwd,Path::new(path)) {
-        Ok(m)=>m,
-        Err(e) if e.io_failure==Some(IoFailure::NotFound)=>return Ok(Err(OperandFailure::Missing)),
-        Err(e) if e.io_failure==Some(IoFailure::PermissionDenied)=>return Ok(Err(OperandFailure::PermissionDenied)),
-        Err(e) if e.io_failure==Some(IoFailure::NotADirectory)=>return Ok(Err(OperandFailure::NotADirectory)),
-        Err(e)=>return Err(e),
+    let path = path.unwrap();
+    let meta = match fs.metadata(cwd, Path::new(path)) {
+        Ok(m) => m,
+        Err(e) if e.io_failure == Some(IoFailure::NotFound) => {
+            return Ok(Err(OperandFailure::Missing))
+        }
+        Err(e) if e.io_failure == Some(IoFailure::PermissionDenied) => {
+            return Ok(Err(OperandFailure::PermissionDenied))
+        }
+        Err(e) if e.io_failure == Some(IoFailure::NotADirectory) => {
+            return Ok(Err(OperandFailure::NotADirectory))
+        }
+        Err(e) => return Err(e),
     };
-    if meta.is_dir() { return Ok(Err(OperandFailure::IsDirectory)); }
-    match read_path(fs,path,cwd) {
-        Ok(b)=>Ok(Ok(b)),
-        Err(e) if e.io_failure.is_some()=>Ok(Err(OperandFailure::Unreadable(e.message))),
-        Err(e)=>Err(e),
+    if meta.is_dir() {
+        return Ok(Err(OperandFailure::IsDirectory));
+    }
+    match read_path(fs, path, cwd) {
+        Ok(b) => Ok(Ok(b)),
+        Err(e) if e.io_failure.is_some() => Ok(Err(OperandFailure::Unreadable(e.message))),
+        Err(e) => Err(e),
     }
 }
-pub(super) fn head_tail(name: &str, plan: &HeadTailPlan, fs: &FileSystem, cwd: &Path, input: &[u8]) -> Result<BuiltinOutput, FlintError> {
-    if let Some(construct) = &plan.refusal { return Err(unsupported(construct.clone())); }
-    let operand=plan.paths.first().map(|p| p.as_str()).unwrap_or("-");
-    let bytes=match read_input(fs,cwd,Some(operand),input)? {
-        Ok(b)=>b, Err(f)=>return Ok(operand_failure(name,operand,f,cwd)),
+pub(super) fn head_tail(
+    name: &str,
+    plan: &HeadTailPlan,
+    fs: &FileSystem,
+    cwd: &Path,
+    input: &[u8],
+) -> Result<BuiltinOutput, FlintError> {
+    if let Some(construct) = &plan.refusal {
+        return Err(unsupported(construct.clone()));
+    }
+    let operand = plan.paths.first().map(|p| p.as_str()).unwrap_or("-");
+    let bytes = match read_input(fs, cwd, Some(operand), input)? {
+        Ok(b) => b,
+        Err(f) => return Ok(operand_failure(name, operand, f, cwd)),
     };
     let slice = |len: usize| match plan.count {
         SliceCount::Take(count) if name == "head" => 0..len.min(count),
@@ -166,17 +238,33 @@ pub(super) fn head_tail(name: &str, plan: &HeadTailPlan, fs: &FileSystem, cwd: &
         let range = slice(offsets.len() - 1);
         bytes[offsets[range.start]..offsets[range.end]].to_vec()
     };
-    Ok(output(out,0,cwd))
+    Ok(output(out, 0, cwd))
 }
 pub(super) fn wc(
-    plan: &WcPlan, fs: &FileSystem, cwd: &Path, input: &[u8], stdin_is_file: bool,
+    plan: &WcPlan,
+    fs: &FileSystem,
+    cwd: &Path,
+    input: &[u8],
+    stdin_is_file: bool,
 ) -> Result<BuiltinOutput, FlintError> {
-    let defaults=!plan.line && !plan.word && !plan.byte;
-    let flags=[plan.line||defaults,plan.word||defaults,plan.byte||defaults];
-    let selected=flags.iter().filter(|f| **f).count();
-    let paths:Vec<Option<&str>>=if plan.paths.is_empty(){vec![None]}else{plan.paths.iter().map(|p|Some(p.as_str())).collect()};
-    let mut rows=Vec::new(); let mut totals=[0u64;3]; let mut stderr=Vec::new(); let mut status=0;
-    let mut size=0u64; let mut fallback=false;
+    let defaults = !plan.line && !plan.word && !plan.byte;
+    let flags = [
+        plan.line || defaults,
+        plan.word || defaults,
+        plan.byte || defaults,
+    ];
+    let selected = flags.iter().filter(|f| **f).count();
+    let paths: Vec<Option<&str>> = if plan.paths.is_empty() {
+        vec![None]
+    } else {
+        plan.paths.iter().map(|p| Some(p.as_str())).collect()
+    };
+    let mut rows = Vec::new();
+    let mut totals = [0u64; 3];
+    let mut stderr = Vec::new();
+    let mut status = 0;
+    let mut size = 0u64;
+    let mut fallback = false;
     let mut unread_stdin = input;
     for path in &paths {
         let stdin = if matches!(path, None | Some("-" | "/dev/stdin")) {
@@ -184,23 +272,33 @@ pub(super) fn wc(
         } else {
             &[]
         };
-        match read_input(fs,cwd,*path,stdin)? {
-            Ok(b)=> {
-                let counts=[b.iter().filter(|b| **b==b'\n').count() as u64,String::from_utf8_lossy(&b).split_whitespace().count() as u64,b.len() as u64];
+        match read_input(fs, cwd, *path, stdin)? {
+            Ok(b) => {
+                let counts = [
+                    b.iter().filter(|b| **b == b'\n').count() as u64,
+                    String::from_utf8_lossy(&b).split_whitespace().count() as u64,
+                    b.len() as u64,
+                ];
                 let is_stdin = matches!(path, None | Some("-" | "/dev/stdin"));
                 if (is_stdin && !stdin_is_file) || matches!(path, Some("/dev/null")) {
                     fallback = true;
                 } else {
                     size = size.saturating_add(b.len() as u64);
                 }
-                for i in 0..3 {totals[i]=totals[i].saturating_add(counts[i]);}
-                rows.push((counts,*path));
+                for i in 0..3 {
+                    totals[i] = totals[i].saturating_add(counts[i]);
+                }
+                rows.push((counts, *path));
             }
-            Err(f)=> {
-                status=1;
-                let directory=matches!(f,OperandFailure::IsDirectory);
-                let result=operand_failure("wc",path.unwrap_or("-"),f,cwd); stderr.extend(result.stderr);
-                if directory {fallback=true; rows.push(([0;3],*path));}
+            Err(f) => {
+                status = 1;
+                let directory = matches!(f, OperandFailure::IsDirectory);
+                let result = operand_failure("wc", path.unwrap_or("-"), f, cwd);
+                stderr.extend(result.stderr);
+                if directory {
+                    fallback = true;
+                    rows.push(([0; 3], *path));
+                }
             }
         }
     }
@@ -211,13 +309,27 @@ pub(super) fn wc(
     } else {
         size.to_string().len()
     };
-    if paths.len()>1 { rows.push((totals,Some("total"))); }
-    let mut out=String::new();
-    for (counts,path) in rows {
-        let fields:Vec<_>=counts.iter().zip(flags).filter(|(_,f)|*f).map(|(v,_)|format!("{v:>width$}")).collect();
-        out.push_str(&fields.join(" ")); if let Some(p)=path {out.push(' ');out.push_str(p);} out.push('\n');
+    if paths.len() > 1 {
+        rows.push((totals, Some("total")));
     }
-    let mut result=output(out.into_bytes(),status,cwd); result.stderr=stderr; Ok(result)
+    let mut out = String::new();
+    for (counts, path) in rows {
+        let fields: Vec<_> = counts
+            .iter()
+            .zip(flags)
+            .filter(|(_, f)| *f)
+            .map(|(v, _)| format!("{v:>width$}"))
+            .collect();
+        out.push_str(&fields.join(" "));
+        if let Some(p) = path {
+            out.push(' ');
+            out.push_str(p);
+        }
+        out.push('\n');
+    }
+    let mut result = output(out.into_bytes(), status, cwd);
+    result.stderr = stderr;
+    Ok(result)
 }
 pub(super) fn byte_records(input: &[u8]) -> impl Iterator<Item = &[u8]> {
     input
@@ -526,7 +638,7 @@ fn line_edits(a: &[&[u8]], b: &[&[u8]]) -> Vec<Edit> {
     {
         suffix += 1;
     }
-    let mut edits: Vec<Edit> = (0..prefix).map(|i| Edit::Equal(i)).collect();
+    let mut edits: Vec<Edit> = (0..prefix).map(Edit::Equal).collect();
     edits.extend(lcs_edits(
         &a[prefix..a.len() - suffix],
         &b[prefix..b.len() - suffix],
@@ -703,7 +815,10 @@ fn normal_diff(left: &[&[u8]], right: &[&[u8]], edits: &[Edit]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FieldRange { pub start: usize, pub end: Option<usize> }
+pub(crate) struct FieldRange {
+    pub start: usize,
+    pub end: Option<usize>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CutPlan {
@@ -727,7 +842,8 @@ fn parse_field_list(spec: &str) -> Result<Vec<FieldRange>, FlintError> {
         let start: usize = if head.is_empty() && tail.is_some() {
             1
         } else {
-            head.parse().map_err(|_| runtime_error("cut: invalid field value"))?
+            head.parse()
+                .map_err(|_| runtime_error("cut: invalid field value"))?
         };
         if start == 0 {
             return Err(runtime_error("cut: invalid field value: 0"));
@@ -767,7 +883,10 @@ pub(super) fn parse_cut(args: &[String]) -> Result<CutPlan, FlintError> {
         // both accepted, matching the observed CD grammar.
         let (flag, attached) = if arg.starts_with("--") {
             (arg, None)
-        } else if matches!(arg.as_bytes().get(1), Some(b'd' | b'f' | b'c')) && arg.starts_with('-') && arg.len() > 2 {
+        } else if matches!(arg.as_bytes().get(1), Some(b'd' | b'f' | b'c'))
+            && arg.starts_with('-')
+            && arg.len() > 2
+        {
             (&arg[..2], Some(&arg[2..]))
         } else {
             (arg, None)
@@ -823,7 +942,13 @@ pub(super) fn parse_cut(args: &[String]) -> Result<CutPlan, FlintError> {
     if paths.len() > 1 {
         return Err(unsupported("cut with multiple files".to_string()));
     }
-    Ok(CutPlan { delimiter, fields, chars, suppress, paths })
+    Ok(CutPlan {
+        delimiter,
+        fields,
+        chars,
+        suppress,
+        paths,
+    })
 }
 
 fn in_ranges(ranges: &[FieldRange], position: usize) -> bool {
@@ -1121,7 +1246,10 @@ pub(super) fn tr(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TeePlan { pub append: bool, pub paths: Vec<String> }
+pub(crate) struct TeePlan {
+    pub append: bool,
+    pub paths: Vec<String>,
+}
 
 pub(super) fn parse_tee(args: &[String]) -> Result<TeePlan, FlintError> {
     let mut append = false;

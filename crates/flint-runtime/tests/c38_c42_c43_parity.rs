@@ -1,28 +1,17 @@
-//! Literal C38/C42/C43 CD executed cases (52 rows).
+//! Literal C38/C42/C43 cases from the Code Dweller executed reference (52 rows).
 //!
-//! Pinned reference: `the_cave/convergence_reference/c38_c42_c43/`
-//! `CD_C38_C42_C43_EXECUTION_RECEIPT.md` (10,049 B,
-//! sha256 62ec56fed1d9c41c230ee15fb1ff901573d3fc2cbff74ecc4459dc16c3f7dd05),
-//! produced on CD HEAD 3813d5a9 with builtins.rs d01e1272 and executor.rs
-//! 33dffec7 (test-module probe insert, reverted pristine). All 52 rows
-//! OBSERVED under the WS-0 `run_standalone` harness: 35 exact + 7 pattern
-//! matches, 6/6 declared write-effects verified, 6 explained deltas, 3
-//! error-class confirmations. Machine-readable:
-//! `observed_c38_c42_c43_results.json` (53,335 B, sha256 7da9b273...).
-//!
-//! Host-shape note (CD delta A): the `env` rows' observed stdout includes the
-//! WS-0 host seeds (FLINT_ENV_FILTERED=1, TEMP, TMP, USERPROFILE with CD's
-//! temp paths). The tested semantics — sorted printing, assignment merge,
-//! last-assignment-wins, and no shell-env mutation — are asserted
-//! structurally here; byte-equality against CD's temp paths would pin one
-//! machine's paths, not the contract.
+//! The suite preserves observed output and effect results, including explained
+//! deltas and error-class confirmations. Host-provided temporary path values
+//! are asserted structurally so the tests do not pin one machine's paths.
 //!
 //! Harness note: the default unit suite verifies the sleep limit and
 //! timeout boundary with a controllable clock. The real-time ref-c43-06 check
 //! is ignored by default; run it explicitly with `--ignored --exact`.
 //! The default 30-second request timeout is kept for every other row.
 use flint_core::error::ErrorCode;
-use flint_runtime::{ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions};
+use flint_runtime::{
+    ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions,
+};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -60,7 +49,10 @@ async fn run_row(
     })
     .await
     .unwrap();
-    let limits = ExecutionLimits { timeout: Duration::from_secs(timeout_secs), ..ExecutionLimits::default() };
+    let limits = ExecutionLimits {
+        timeout: Duration::from_secs(timeout_secs),
+        ..ExecutionLimits::default()
+    };
     let mut environment = BTreeMap::new();
     for (key, value) in env {
         environment.insert(key.to_string(), value.to_string());
@@ -101,16 +93,23 @@ async fn run_row(
 
 fn expect_ok(row: &str, run: &Run, status: i32, stdout: &str, stderr: &str) {
     assert!(
-        run.error.is_none() && run.status == Some(status)
-            && run.stdout == stdout && run.stderr == stderr,
+        run.error.is_none()
+            && run.status == Some(status)
+            && run.stdout == stdout
+            && run.stderr == stderr,
         "{row}: wanted status={status} stdout={stdout:?} stderr={stderr:?}; got {run:?}"
     );
 }
 
 fn expect_error(row: &str, run: &Run, code: ErrorCode, message: &str) {
     assert!(
-        run.status.is_none() && run.stdout.is_empty() && run.stderr.is_empty()
-            && run.error.as_ref().is_some_and(|(c, m)| *c == code && m == message),
+        run.status.is_none()
+            && run.stdout.is_empty()
+            && run.stderr.is_empty()
+            && run
+                .error
+                .as_ref()
+                .is_some_and(|(c, m)| *c == code && m == message),
         "{row}: wanted {code:?} {message:?}; got {run:?}"
     );
 }
@@ -120,7 +119,8 @@ fn expect_pattern(row: &str, run: &Run, pattern: &str) {
     assert!(
         run.error.is_none() && regex.is_match(&run.stdout),
         "{row}: wanted /{pattern}/; got stdout={:?} stderr={:?} run={run:?}",
-        run.stdout, run.stderr
+        run.stdout,
+        run.stderr
     );
 }
 
@@ -133,25 +133,42 @@ fn expect_env_dump(row: &str, stdout: &str, must_contain: &[&str], must_not_cont
     }
     for key in must_contain {
         assert!(
-            lines.iter().any(|line| line.starts_with(&format!("{key}="))),
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("{key}="))),
             "{row}: missing {key} in {lines:?}"
         );
     }
     for key in must_not_contain {
         assert!(
-            !lines.iter().any(|line| line.starts_with(&format!("{key}="))),
+            !lines
+                .iter()
+                .any(|line| line.starts_with(&format!("{key}="))),
             "{row}: unexpected {key} in {lines:?}"
         );
     }
 }
 
-const LS_LONG_ROW: &str = r"^-rw-\?{6} \? \? \? 1 [A-Z][a-z][a-z] [ 0-9][0-9] [0-9][0-9]:[0-9][0-9] alpha\.txt\n$";
+const LS_LONG_ROW: &str =
+    r"^-rw-\?{6} \? \? \? 1 [A-Z][a-z][a-z] [ 0-9][0-9] [0-9][0-9]:[0-9][0-9] alpha\.txt\n$";
 
 #[tokio::test]
 async fn c38_ls_rows_match_the_observed_reference() {
     // ref-c38-01: byte-order sort, plus the touch effects the probe verified.
-    let (root, run) = run_row("touch delta.txt Alpha.txt gamma.txt Beta.txt; ls", &[], &[], 30).await;
-    expect_ok("ref-c38-01", &run, 0, "Alpha.txt\nBeta.txt\ndelta.txt\ngamma.txt\n", "");
+    let (root, run) = run_row(
+        "touch delta.txt Alpha.txt gamma.txt Beta.txt; ls",
+        &[],
+        &[],
+        30,
+    )
+    .await;
+    expect_ok(
+        "ref-c38-01",
+        &run,
+        0,
+        "Alpha.txt\nBeta.txt\ndelta.txt\ngamma.txt\n",
+        "",
+    );
     for name in ["delta.txt", "Alpha.txt", "gamma.txt", "Beta.txt"] {
         assert!(root.path().join(name).exists(), "ref-c38-01 effect {name}");
     }
@@ -166,7 +183,8 @@ async fn c38_ls_rows_match_the_observed_reference() {
         &[],
         &[("d/f.bin", b"\x01\x02\x03")],
         30,
-    ).await;
+    )
+    .await;
     expect_pattern(
         "ref-c38-03",
         &run,
@@ -174,16 +192,38 @@ async fn c38_ls_rows_match_the_observed_reference() {
     );
 
     // ref-c38-04: custom strftime.
-    let (_, run) = run_row("ls -l --time-style=+%Y alpha.txt", &[], &[("alpha.txt", b"A")], 30).await;
-    expect_pattern("ref-c38-04", &run, r"^-rw-\?{6} \? \? \? 1 [0-9]{4} alpha\.txt\n$");
+    let (_, run) = run_row(
+        "ls -l --time-style=+%Y alpha.txt",
+        &[],
+        &[("alpha.txt", b"A")],
+        30,
+    )
+    .await;
+    expect_pattern(
+        "ref-c38-04",
+        &run,
+        r"^-rw-\?{6} \? \? \? 1 [0-9]{4} alpha\.txt\n$",
+    );
 
     let (root, run) = run_row(
-        "ls -l --time-style=+%s alpha.txt", &[], &[("alpha.txt", b"A")], 30,
-    ).await;
-    let seconds = std::fs::metadata(root.path().join("alpha.txt")).unwrap()
-        .modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        "ls -l --time-style=+%s alpha.txt",
+        &[],
+        &[("alpha.txt", b"A")],
+        30,
+    )
+    .await;
+    let seconds = std::fs::metadata(root.path().join("alpha.txt"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     assert_eq!(run.status, Some(0), "{run:?}");
-    assert!(run.stdout.ends_with(&format!(" {seconds} alpha.txt\n")), "{run:?}");
+    assert!(
+        run.stdout.ends_with(&format!(" {seconds} alpha.txt\n")),
+        "{run:?}"
+    );
 
     // ref-c38-05: locale keyword refused with the observed message.
     let (_, run) = run_row("ls --time-style=locale", &[], &[], 30).await;
@@ -214,11 +254,23 @@ async fn c38_ls_rows_match_the_observed_reference() {
     );
 
     // ref-c38-08: -a includes . and ..
-    let (_, run) = run_row("ls -a .", &[], &[(".hidden", b"h"), ("alpha.txt", b"a")], 30).await;
+    let (_, run) = run_row(
+        "ls -a .",
+        &[],
+        &[(".hidden", b"h"), ("alpha.txt", b"a")],
+        30,
+    )
+    .await;
     expect_ok("ref-c38-08", &run, 0, ".\n..\n.hidden\nalpha.txt\n", "");
 
     // ref-c38-09: -A excludes them.
-    let (_, run) = run_row("ls -A .", &[], &[(".hidden", b"h"), ("alpha.txt", b"a")], 30).await;
+    let (_, run) = run_row(
+        "ls -A .",
+        &[],
+        &[(".hidden", b"h"), ("alpha.txt", b"a")],
+        30,
+    )
+    .await;
     expect_ok("ref-c38-09", &run, 0, ".hidden\nalpha.txt\n", "");
 
     // ref-c38-10: -t newest-first, plus the touch effects.
@@ -227,7 +279,8 @@ async fn c38_ls_rows_match_the_observed_reference() {
         &[],
         &[],
         30,
-    ).await;
+    )
+    .await;
     expect_ok("ref-c38-10", &run, 0, "new.txt\nold.txt\n", "");
     for name in ["old.txt", "new.txt"] {
         assert!(root.path().join(name).exists(), "ref-c38-10 effect {name}");
@@ -239,7 +292,8 @@ async fn c38_ls_rows_match_the_observed_reference() {
         &[],
         &[("top.txt", b"1\n"), ("sub/f.txt", b"f\n")],
         30,
-    ).await;
+    )
+    .await;
     expect_ok("ref-c38-11", &run, 0, "top.txt\n\nsub:\nf.txt\n", "");
 
     // ref-c38-12: directory self.
@@ -267,11 +321,23 @@ async fn c38_ls_rows_match_the_observed_reference() {
 async fn c42_which_type_env_rows_match_the_observed_reference() {
     // ref-c42-01..06: which semantics, including the status quirk.
     let (_, run) = run_row("which echo", &[], &[], 30).await;
-    expect_ok("ref-c42-01", &run, 0, "", "which: echo is a Flint builtin, not a file\n");
+    expect_ok(
+        "ref-c42-01",
+        &run,
+        0,
+        "",
+        "which: echo is a Flint builtin, not a file\n",
+    );
     let (_, run) = run_row("which", &[], &[], 30).await;
     expect_ok("ref-c42-02", &run, 1, "", "");
     let (_, run) = run_row("which frobnicate", &[], &[], 30).await;
-    expect_ok("ref-c42-03", &run, 1, "", "which: frobnicate: not found in Flint manifest\n");
+    expect_ok(
+        "ref-c42-03",
+        &run,
+        1,
+        "",
+        "which: frobnicate: not found in Flint manifest\n",
+    );
     let (_, run) = run_row("which echo frobnicate", &[], &[], 30).await;
     expect_ok(
         "ref-c42-04",
@@ -281,9 +347,21 @@ async fn c42_which_type_env_rows_match_the_observed_reference() {
         "which: echo is a Flint builtin, not a file\nwhich: frobnicate: not found in Flint manifest\n",
     );
     let (_, run) = run_row("which -a echo", &[], &[], 30).await;
-    expect_ok("ref-c42-05", &run, 0, "", "which: echo is a Flint builtin, not a file\n");
+    expect_ok(
+        "ref-c42-05",
+        &run,
+        0,
+        "",
+        "which: echo is a Flint builtin, not a file\n",
+    );
     let (_, run) = run_row("which git", &[], &[], 30).await;
-    expect_ok("ref-c42-06", &run, 1, "", "which: git: not found in Flint manifest\n");
+    expect_ok(
+        "ref-c42-06",
+        &run,
+        1,
+        "",
+        "which: git: not found in Flint manifest\n",
+    );
 
     // ref-c42-07..09: type reports on stdout.
     let (_, run) = run_row("type echo", &[], &[], 30).await;
@@ -291,14 +369,25 @@ async fn c42_which_type_env_rows_match_the_observed_reference() {
     let (_, run) = run_row("type frobnicate", &[], &[], 30).await;
     expect_ok("ref-c42-08", &run, 1, "frobnicate: not found\n", "");
     let (_, run) = run_row("type echo frobnicate", &[], &[], 30).await;
-    expect_ok("ref-c42-09", &run, 1, "echo is a Flint builtin\nfrobnicate: not found\n", "");
+    expect_ok(
+        "ref-c42-09",
+        &run,
+        1,
+        "echo is a Flint builtin\nfrobnicate: not found\n",
+        "",
+    );
 
     // ref-c42-10: bare env prints the environment sorted. The host-seed set
     // is host shape (CD delta A); the sorted contract and the seeded values
     // are the tested semantics.
     let (_, run) = run_row("env", &[("B_VAR", "2"), ("A_VAR", "1")], &[], 30).await;
     expect_ok("ref-c42-10", &run, 0, &run.stdout, "");
-    expect_env_dump("ref-c42-10", &run.stdout, &["A_VAR", "B_VAR", "FLINT_ENV_FILTERED"], &[]);
+    expect_env_dump(
+        "ref-c42-10",
+        &run.stdout,
+        &["A_VAR", "B_VAR", "FLINT_ENV_FILTERED"],
+        &[],
+    );
 
     // ref-c42-11: assignments merge into the printed dump, sorted.
     let (_, run) = run_row("env Z=3 A=1", &[("B_VAR", "2")], &[], 30).await;
@@ -411,13 +500,16 @@ async fn c42_which_type_look_up_only_approved_manifest_paths() {
     let root = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let executable = state.path().join("approved tool.exe");
-    std::fs::write(&executable, b"manifest fixture").unwrap();
+    // A text file named ".exe" is not a healthy Windows grant. Pin the
+    // running test image without executing it; keep the spaced-path witness.
+    std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+    let content = std::fs::read(&executable).unwrap();
     let manifest = serde_json::json!({
         "schemaVersion": 1,
         "commands": {
             "phase1-manifest-tool": {
                 "executable": executable.to_string_lossy(),
-                "sha256": format!("{:x}", Sha256::digest(b"manifest fixture")),
+                "sha256": format!("{:x}", Sha256::digest(&content)),
                 "environment": {}
             }
         }
@@ -460,7 +552,8 @@ async fn c42_which_type_look_up_only_approved_manifest_paths() {
         String::from_utf8_lossy(&result.stdout.retained),
         format!(
             "{}\nphase1-manifest-tool is {}\n",
-            executable.display(), executable.display()
+            executable.display(),
+            executable.display()
         )
     );
     assert_eq!(
@@ -471,7 +564,11 @@ async fn c42_which_type_look_up_only_approved_manifest_paths() {
     assert!(
         !result.evidence.iter().any(|event| {
             event.kind == "capability_resolution"
-                && event.fields.get("command").and_then(serde_json::Value::as_str) == Some("phase1-manifest-tool")
+                && event
+                    .fields
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("phase1-manifest-tool")
         }),
         "lookup must not request the approved command capability"
     );
@@ -487,15 +584,33 @@ async fn c43_sleep_date_seq_rows_match_the_observed_reference() {
 
     // ref-c43-03: missing operand is a status-1 result.
     let (_, run) = run_row("sleep", &[], &[], 30).await;
-    expect_ok("ref-c43-03", &run, 1, "", "sleep: missing operand\nTry 'sleep --help' for more information.\n");
+    expect_ok(
+        "ref-c43-03",
+        &run,
+        1,
+        "",
+        "sleep: missing operand\nTry 'sleep --help' for more information.\n",
+    );
 
     // Invalid intervals report a command failure.
     let (_, run) = run_row("sleep abc", &[], &[], 30).await;
-    expect_ok("ref-c43-04", &run, 1, "", "sleep: invalid time interval 'abc'\nTry 'sleep --help' for more information.\n");
+    expect_ok(
+        "ref-c43-04",
+        &run,
+        1,
+        "",
+        "sleep: invalid time interval 'abc'\nTry 'sleep --help' for more information.\n",
+    );
 
     // Negative operands are rejected as options.
     let (_, run) = run_row("sleep -5", &[], &[], 30).await;
-    expect_ok("ref-c43-05", &run, 1, "", "sleep: unknown option -- 5\nTry 'sleep --help' for more information.\n");
+    expect_ok(
+        "ref-c43-05",
+        &run,
+        1,
+        "",
+        "sleep: unknown option -- 5\nTry 'sleep --help' for more information.\n",
+    );
 
     // ref-c43-07: timeout cancels sleep with status 124 — and quickly.
     let start = Instant::now();
@@ -541,7 +656,12 @@ async fn c43_sleep_date_seq_rows_match_the_observed_reference() {
 
     // ref-c43-12/13: refusals with the observed messages.
     let (_, run) = run_row("date +%Q", &[], &[], 30).await;
-    expect_error("ref-c43-12", &run, ErrorCode::UnsupportedConstruct, "date does not support %Q");
+    expect_error(
+        "ref-c43-12",
+        &run,
+        ErrorCode::UnsupportedConstruct,
+        "date does not support %Q",
+    );
     let (_, run) = run_row("date --json", &[], &[], 30).await;
     expect_error(
         "ref-c43-13",
@@ -562,13 +682,30 @@ async fn c43_sleep_date_seq_rows_match_the_observed_reference() {
 
     // ref-c43-18/19: zero increment and too many operands are shell results.
     let (_, run) = run_row("seq 1 0 5", &[], &[], 30).await;
-    expect_ok("ref-c43-18", &run, 1, "", "seq: increment must not be zero\n");
+    expect_ok(
+        "ref-c43-18",
+        &run,
+        1,
+        "",
+        "seq: increment must not be zero\n",
+    );
     let (_, run) = run_row("seq 1 2 3 4", &[], &[], 30).await;
-    expect_ok("ref-c43-19", &run, 1, "", "seq: expected 1-3 numeric operands\n");
+    expect_ok(
+        "ref-c43-19",
+        &run,
+        1,
+        "",
+        "seq: expected 1-3 numeric operands\n",
+    );
 
     // ref-c43-20: invalid operand refuses as ExecutionFailed.
     let (_, run) = run_row("seq a", &[], &[], 30).await;
-    expect_error("ref-c43-20", &run, ErrorCode::ExecutionFailed, "seq: invalid numeric operand");
+    expect_error(
+        "ref-c43-20",
+        &run,
+        ErrorCode::ExecutionFailed,
+        "seq: invalid numeric operand",
+    );
 
     // ref-c43-21: the recorded SCRIPT is authoritative (delta D — the CD
     // matrix's expected value belonged to a different script).
@@ -589,7 +726,13 @@ async fn c43_sleep_date_seq_rows_match_the_observed_reference() {
 #[tokio::test]
 async fn overlong_sleep_reports_the_limit_without_waiting() {
     let (_, run) = run_row("sleep 1h", &[], &[], 30).await;
-    expect_ok("ref-c43-06", &run, 1, "", "sleep: requested duration exceeds Flint's 300-second maximum\n");
+    expect_ok(
+        "ref-c43-06",
+        &run,
+        1,
+        "",
+        "sleep: requested duration exceeds Flint's 300-second maximum\n",
+    );
 
     let (_, run) = run_row("timeout 0.02s sleep 0.001m 0.02s", &[], &[], 30).await;
     expect_ok("sleep-summed-units", &run, 124, "", "");

@@ -1,10 +1,7 @@
 //! C46 ps/kill parity against Code Dweller's executed receipt.
 //!
-//! Pinned reference: `the_cave/convergence_reference/c45_c46_c47/`
-//! `CD_C45_C46_C47_EXECUTION_RECEIPT.md` (10,662 B,
-//! sha256 079c10bbd9c2c9a072140d0c62f255b63171f220455df825f49de553c7242748).
-//! CD's children group spawned real processes and checked liveness before and
-//! after the kill; this replay does the same — no mocks.
+//! The cases spawn real processes and check liveness before and after the
+//! kill, matching Code Dweller's executed reference without mocks.
 //!
 //! All steps run in ONE ordered test so the process-global registry state is
 //! deterministic: the `ps` rows observe the empty registry before any child
@@ -64,7 +61,9 @@ async fn c46_ps_and_kill_match_the_executed_reference() {
 
     let unsupported = run_script("ps zzz").await;
     assert_eq!(unsupported.outcome, ExecutionOutcome::Failed);
-    let error = unsupported.runtime_error.expect("ps refused unrelated operands");
+    let error = unsupported
+        .runtime_error
+        .expect("ps refused unrelated operands");
     assert_eq!(error.code, flint_core::ErrorCode::UnsupportedConstruct);
 
     // kill with no operand: status 1 + the reference diagnostic.

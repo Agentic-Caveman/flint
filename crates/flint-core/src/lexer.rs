@@ -10,11 +10,18 @@ pub enum TokenKind {
     OrOr,
     Semicolon,
     Newline,
+    LParen,
+    RParen,
+    DoubleSemi,
     Redirect { fd: Option<u32>, op: RedirectToken },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedirectToken {
+    HereDoc,
+    HereDocTabs,
+    HereLiteral,
+    HereString,
     Read,
     Write,
     Append,
@@ -30,8 +37,17 @@ pub struct Token {
 }
 
 pub fn lex(source: &str) -> Result<Vec<Token>, FlintError> {
+    lex_tracking_bodies(source, &mut Vec::new(), false)
+}
+
+pub(crate) fn lex_tracking_bodies(
+    source: &str,
+    bodies: &mut Vec<Span>,
+    agent: bool,
+) -> Result<Vec<Token>, FlintError> {
     let bytes = source.as_bytes();
     let mut tokens = Vec::new();
+    let mut pending: Vec<(usize, bool)> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -45,13 +61,43 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FlintError> {
                     },
                 });
                 i += 1;
+                for (at, strip_tabs) in pending.drain(..) {
+                    let raw = match &tokens[at + 1].kind {
+                        TokenKind::Word(raw) => raw,
+                        _ => unreachable!("lexer queued an invalid here-document"),
+                    };
+                    let body =
+                        crate::heredoc::read_body(source, i, raw, strip_tabs).map_err(|msg| {
+                            FlintError::new(ErrorCode::ParseError, msg)
+                                .at(tokens[at].span.clone())
+                                .construct("here-document")
+                        })?;
+                    if let TokenKind::Redirect { op, .. } = &mut tokens[at].kind {
+                        *op = if body.literal {
+                            RedirectToken::HereLiteral
+                        } else {
+                            RedirectToken::HereDoc
+                        };
+                    }
+                    tokens[at + 1].kind = TokenKind::Word(body.text);
+                    // The parser uses physical body coordinates for diagnostics,
+                    // not the delimiter token that introduced the redirection.
+                    tokens[at + 1].span = Span {
+                        start: i,
+                        end: body.end,
+                    };
+                    bodies.push(Span {
+                        start: i,
+                        end: body.end,
+                    });
+                    i = body.end;
+                }
             }
-            b'#'
-                if i == 0
-                    || matches!(
-                        bytes[i - 1],
-                        b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>'
-                    ) =>
+            b'#' if i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>'
+                ) =>
             {
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
@@ -115,6 +161,31 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FlintError> {
                     .construct("background"));
                 }
             }
+            b'(' | b')' if agent => {
+                let kind = if bytes[i] == b'(' {
+                    TokenKind::LParen
+                } else {
+                    TokenKind::RParen
+                };
+                tokens.push(Token {
+                    kind,
+                    span: Span {
+                        start: i,
+                        end: i + 1,
+                    },
+                });
+                i += 1;
+            }
+            b';' if agent && bytes.get(i + 1) == Some(&b';') => {
+                tokens.push(Token {
+                    kind: TokenKind::DoubleSemi,
+                    span: Span {
+                        start: i,
+                        end: i + 2,
+                    },
+                });
+                i += 2;
+            }
             b';' => {
                 tokens.push(Token {
                     kind: TokenKind::Semicolon,
@@ -126,20 +197,53 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FlintError> {
                 i += 1;
             }
             b'<' | b'>' | b'0'..=b'9' => {
-                if let Some(token) = redirect_at(source, i)? {
+                if let Some(token) = redirect_at(source, i, agent)? {
                     i = token.span.end;
+                    let here = match token.kind {
+                        TokenKind::Redirect {
+                            op: RedirectToken::HereDoc,
+                            ..
+                        } => Some(false),
+                        TokenKind::Redirect {
+                            op: RedirectToken::HereDocTabs,
+                            ..
+                        } => Some(true),
+                        _ => None,
+                    };
                     tokens.push(token);
+                    if let Some(strip) = here {
+                        pending.push((tokens.len() - 1, strip));
+                        while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r')) {
+                            i += 1;
+                        }
+                        if i == bytes.len() || bytes[i] == b'#' {
+                            return Err(FlintError::new(
+                                ErrorCode::ParseError,
+                                "missing here-document delimiter",
+                            )
+                            .at(tokens.last().unwrap().span.clone())
+                            .construct("here-document"));
+                        }
+                        lex_word(source, &mut i, &mut tokens, agent)?;
+                    }
                 } else {
-                    lex_word(source, &mut i, &mut tokens)?;
+                    lex_word(source, &mut i, &mut tokens, agent)?;
                 }
             }
-            _ => lex_word(source, &mut i, &mut tokens)?,
+            _ => lex_word(source, &mut i, &mut tokens, agent)?,
         }
+    }
+    if let Some((at, _)) = pending.first() {
+        return Err(
+            FlintError::new(ErrorCode::ParseError, "missing here-document body")
+                .at(tokens[*at].span.clone())
+                .construct("here-document"),
+        );
     }
     Ok(tokens)
 }
 
-fn redirect_at(source: &str, start: usize) -> Result<Option<Token>, FlintError> {
+fn redirect_at(source: &str, start: usize, agent: bool) -> Result<Option<Token>, FlintError> {
     let b = source.as_bytes();
     let mut i = start;
     let fd_start = i;
@@ -162,6 +266,20 @@ fn redirect_at(source: &str, start: usize) -> Result<Option<Token>, FlintError> 
         None
     };
     let op = match b[i] {
+        b'<' if agent && b.get(i + 1) == Some(&b'<') => {
+            i += 2;
+            match b.get(i) {
+                Some(b'<') => {
+                    i += 1;
+                    RedirectToken::HereString
+                }
+                Some(b'-') => {
+                    i += 1;
+                    RedirectToken::HereDocTabs
+                }
+                _ => RedirectToken::HereDoc,
+            }
+        }
         b'<' if i + 1 < b.len() && b[i + 1] == b'&' => {
             i += 2;
             RedirectToken::DuplicateInput
@@ -191,12 +309,20 @@ fn redirect_at(source: &str, start: usize) -> Result<Option<Token>, FlintError> 
 }
 
 fn process_substitution(start: usize, end: usize) -> FlintError {
-    FlintError::new(ErrorCode::UnsupportedConstruct, "process substitution is not supported")
-        .at(Span { start, end })
-        .construct("process_substitution")
+    FlintError::new(
+        ErrorCode::UnsupportedConstruct,
+        "process substitution is not supported",
+    )
+    .at(Span { start, end })
+    .construct("process_substitution")
 }
 
-fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), FlintError> {
+fn lex_word(
+    source: &str,
+    i: &mut usize,
+    tokens: &mut Vec<Token>,
+    agent: bool,
+) -> Result<(), FlintError> {
     let b = source.as_bytes();
     let start = *i;
     let windows_drive_word = b.len() >= start + 3
@@ -222,7 +348,19 @@ fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), 
         }
         if c == b'$' {
             if !double && b.get(*i + 1) == Some(&b'\'') {
-                return Err(ansi_c_quote_error(*i));
+                if !agent {
+                    return Err(ansi_c_quote_error(*i));
+                }
+                let chars: Vec<char> = source[*i..].chars().collect();
+                let (_, length) = crate::ansi::ansi(&chars, 0)
+                    .map_err(|msg| FlintError::new(ErrorCode::ParseError, msg))?;
+                *i += chars
+                    .iter()
+                    .take(length)
+                    .map(|ch| ch.len_utf8())
+                    .sum::<usize>();
+                has = true;
+                continue;
             }
             if matches!(b.get(*i + 1), Some(b'{' | b'(')) {
                 *i = dollar_expansion_end_bytes(source, *i)?;
@@ -272,6 +410,7 @@ fn lex_word(source: &str, i: &mut usize, tokens: &mut Vec<Token>) -> Result<(), 
                 has = true;
             }
             b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' => break,
+            b'(' | b')' if agent => break,
             _ => {
                 *i += 1;
                 has = true;

@@ -1,8 +1,6 @@
 //! C45 df/realpath/readlink/stat parity against Code Dweller's executed receipt.
 //!
-//! Pinned reference: `the_cave/convergence_reference/c45_c46_c47/`
-//! `CD_C45_C46_C47_EXECUTION_RECEIPT.md` (10,662 B,
-//! sha256 079c10bbd9c2c9a072140d0c62f255b63171f220455df825f49de553c7242748).
+//! The cases preserve Code Dweller's executed reference results.
 //! Path-bearing outputs are normalized per the matrix's catalogs
 //! (`workspace-abs`, `rfc3339-mtime`, `stat-dir-size`, `df-row-windows`).
 use flint_core::error::ErrorCode;

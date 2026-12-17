@@ -9,6 +9,7 @@ use std::path::PathBuf;
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     ParseError,
+    IncludeCycle,
     UnsupportedConstruct,
     PreferenceRedirect,
     InvalidExpansion,
@@ -137,6 +138,7 @@ impl fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let value = match self {
             Self::ParseError => "parse_error",
+            Self::IncludeCycle => "include_cycle",
             Self::UnsupportedConstruct => "unsupported_construct",
             Self::PreferenceRedirect => "preference_redirect",
             Self::InvalidExpansion => "invalid_expansion",

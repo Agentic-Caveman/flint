@@ -1,16 +1,12 @@
 //! C55: the owned grep surface pinned to Code Dweller's EXECUTED reference.
 //!
-//! Pinned reference: `the_cave/convergence_reference/c55/`
-//! `CD_C55_EXECUTION_RECEIPT.md` (11,001 B,
-//! sha256 74f6b4c500ee771bb3f41737bbf26cda3169e3478727ad8607c8ac26a45ea10e),
-//! `observed_c55_results.json` (23,147 B, sha256 75a36bfa...). 44 rows:
-//! 39 MATCH + 4 corrected-by-observation + 1 observe-pinned. Expectations
-//! below are the OBSERVED values, including the four corrections (b5 two
-//! alpha spans; g4/g5 `--exclude` refused as dead code; h6 non-numeric
-//! context count refused) and the pinned h4 bare-grep result.
+//! The 44 rows preserve observed results, including four documented
+//! corrections and the pinned h4 bare-grep result.
 
 use flint_core::error::ErrorCode;
-use flint_runtime::{ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions};
+use flint_runtime::{
+    ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -74,7 +70,11 @@ async fn check(id: &str, script: &str, files: &[(&str, &[u8])], expect: Expect) 
         .await
         .unwrap();
     match expect {
-        Expect::Ok { status, stdout, stderr } => {
+        Expect::Ok {
+            status,
+            stdout,
+            stderr,
+        } => {
             assert_eq!(
                 result.outcome,
                 ExecutionOutcome::Completed,
@@ -99,7 +99,9 @@ async fn check(id: &str, script: &str, files: &[(&str, &[u8])], expect: Expect) 
                 ExecutionOutcome::Failed,
                 "{id}: expected a refusal, got {result:?}"
             );
-            let error = result.runtime_error.expect("{id}: refusal must carry an error");
+            let error = result
+                .runtime_error
+                .expect("{id}: refusal must carry an error");
             assert_eq!(error.code, code, "{id}");
             assert_eq!(error.message, message, "{id}");
         }
@@ -113,7 +115,11 @@ async fn c55_grep_rows_match_the_executed_reference() {
         "c55-a1",
         "grep '(x' regex.txt",
         &[("regex.txt", REGEX_TXT)],
-        Expect::Ok { status: 0, stdout: "(x marked\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "(x marked\n",
+            stderr: "",
+        },
     )
     .await;
     check(
@@ -153,14 +159,22 @@ async fn c55_grep_rows_match_the_executed_reference() {
         "c55-a5",
         "grep -F 'a.b' regex.txt",
         &[("regex.txt", REGEX_TXT)],
-        Expect::Ok { status: 0, stdout: "a.b dot\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "a.b dot\n",
+            stderr: "",
+        },
     )
     .await;
     check(
         "c55-a6",
         "grep 'a+b' regex.txt",
         &[("regex.txt", REGEX_TXT)],
-        Expect::Ok { status: 0, stdout: "a+b literal\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "a+b literal\n",
+            stderr: "",
+        },
     )
     .await;
     check(
@@ -179,7 +193,11 @@ async fn c55_grep_rows_match_the_executed_reference() {
         "c55-b1",
         "grep -o 'cat' beta.txt",
         &[("beta.txt", BETA)],
-        Expect::Ok { status: 0, stdout: "cat\ncat\ncat\ncat\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "cat\ncat\ncat\ncat\n",
+            stderr: "",
+        },
     )
     .await;
     check(
@@ -197,14 +215,22 @@ async fn c55_grep_rows_match_the_executed_reference() {
         "c55-b3",
         "grep -o -C1 'cat' beta.txt",
         &[("beta.txt", BETA)],
-        Expect::Ok { status: 0, stdout: "cat\ncat\ncat\ncat\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "cat\ncat\ncat\ncat\n",
+            stderr: "",
+        },
     )
     .await;
     check(
         "c55-b4",
         "grep -oc 'cat' beta.txt",
         &[("beta.txt", BETA)],
-        Expect::Ok { status: 0, stdout: "2\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "2\n",
+            stderr: "",
+        },
     )
     .await;
     // b5 OBSERVED (corrects the source-inferred expectation): alpha has TWO
@@ -224,7 +250,11 @@ async fn c55_grep_rows_match_the_executed_reference() {
         "c55-b6",
         "grep -oE 'x*' zz.txt",
         &[("zz.txt", ZZ)],
-        Expect::Ok { status: 0, stdout: "x\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "x\n",
+            stderr: "",
+        },
     )
     .await;
     // ---- names ----
@@ -232,35 +262,55 @@ async fn c55_grep_rows_match_the_executed_reference() {
         "c55-c1",
         "grep -l cat alpha.txt beta.txt",
         &[("alpha.txt", ALPHA), ("beta.txt", BETA)],
-        Expect::Ok { status: 0, stdout: "alpha.txt\nbeta.txt\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "alpha.txt\nbeta.txt\n",
+            stderr: "",
+        },
     )
     .await;
     check(
         "c55-c2",
         "grep -l cat alpha.txt",
         &[("alpha.txt", ALPHA)],
-        Expect::Ok { status: 0, stdout: "alpha.txt\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "alpha.txt\n",
+            stderr: "",
+        },
     )
     .await;
     check(
         "c55-c3",
         "printf 'cat\nfish\n' | grep -l cat",
         &[],
-        Expect::Ok { status: 0, stdout: "(standard input)\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "(standard input)\n",
+            stderr: "",
+        },
     )
     .await;
     check(
         "c55-c4",
         "grep -l zzz alpha.txt beta.txt",
         &[("alpha.txt", ALPHA), ("beta.txt", BETA)],
-        Expect::Ok { status: 1, stdout: "", stderr: "" },
+        Expect::Ok {
+            status: 1,
+            stdout: "",
+            stderr: "",
+        },
     )
     .await;
     check(
         "c55-c5",
         "grep -l needle bin.dat",
         &[("bin.dat", BIN_DAT)],
-        Expect::Ok { status: 0, stdout: "bin.dat\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "bin.dat\n",
+            stderr: "",
+        },
     )
     .await;
     check(
@@ -311,8 +361,16 @@ async fn c55_grep_rows_match_the_executed_reference() {
     check(
         "c55-d4",
         "grep -r cat tree",
-        &[("tree/a.txt", TREE_A), ("tree/b.log", TREE_B_LOG), ("tree/sub/c.txt", TREE_SUB_C)],
-        Expect::Ok { status: 1, stdout: "", stderr: "" },
+        &[
+            ("tree/a.txt", TREE_A),
+            ("tree/b.log", TREE_B_LOG),
+            ("tree/sub/c.txt", TREE_SUB_C),
+        ],
+        Expect::Ok {
+            status: 1,
+            stdout: "",
+            stderr: "",
+        },
     )
     .await;
     // ---- count ----
@@ -320,7 +378,11 @@ async fn c55_grep_rows_match_the_executed_reference() {
         "c55-e1",
         "grep -c cat beta.txt",
         &[("beta.txt", BETA)],
-        Expect::Ok { status: 0, stdout: "2\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "2\n",
+            stderr: "",
+        },
     )
     .await;
     check(
@@ -338,21 +400,33 @@ async fn c55_grep_rows_match_the_executed_reference() {
         "c55-e3",
         "grep -cv cat alpha.txt",
         &[("alpha.txt", ALPHA)],
-        Expect::Ok { status: 0, stdout: "2\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "2\n",
+            stderr: "",
+        },
     )
     .await;
     check(
         "c55-e4",
         "grep -c -A1 MATCH ctx.txt",
         &[("ctx.txt", CTX)],
-        Expect::Ok { status: 0, stdout: "2\n", stderr: "" },
+        Expect::Ok {
+            status: 0,
+            stdout: "2\n",
+            stderr: "",
+        },
     )
     .await;
     check(
         "c55-e5",
         "grep -c zzz alpha.txt",
         &[("alpha.txt", ALPHA)],
-        Expect::Ok { status: 1, stdout: "0\n", stderr: "" },
+        Expect::Ok {
+            status: 1,
+            stdout: "0\n",
+            stderr: "",
+        },
     )
     .await;
     // ---- context ----
@@ -416,13 +490,21 @@ async fn c55_grep_rows_match_the_executed_reference() {
         "c55-g1",
         "grep -l hit --include='*.ts' a.txt",
         &[("a.txt", A_TXT)],
-        Expect::Ok { status: 1, stdout: "", stderr: "" },
+        Expect::Ok {
+            status: 1,
+            stdout: "",
+            stderr: "",
+        },
     )
     .await;
     check(
         "c55-g2",
         "grep -r --include='*.txt' hit tree",
-        &[("tree/a.txt", TREE_A), ("tree/b.log", TREE_B_LOG), ("tree/sub/c.txt", TREE_SUB_C)],
+        &[
+            ("tree/a.txt", TREE_A),
+            ("tree/b.log", TREE_B_LOG),
+            ("tree/sub/c.txt", TREE_SUB_C),
+        ],
         Expect::Ok {
             status: 0,
             stdout: "tree/a.txt:hit here\ntree/sub/c.txt:hit deep\n",
@@ -433,7 +515,11 @@ async fn c55_grep_rows_match_the_executed_reference() {
     check(
         "c55-g3",
         "grep -r --exclude-dir=sub hit tree",
-        &[("tree/a.txt", TREE_A), ("tree/b.log", TREE_B_LOG), ("tree/sub/c.txt", TREE_SUB_C)],
+        &[
+            ("tree/a.txt", TREE_A),
+            ("tree/b.log", TREE_B_LOG),
+            ("tree/sub/c.txt", TREE_SUB_C),
+        ],
         Expect::Ok {
             status: 0,
             stdout: "tree/a.txt:hit here\ntree/b.log:hit in log\n",
@@ -468,7 +554,11 @@ async fn c55_grep_rows_match_the_executed_reference() {
         "c55-h1",
         "grep zzz alpha.txt",
         &[("alpha.txt", ALPHA)],
-        Expect::Ok { status: 1, stdout: "", stderr: "" },
+        Expect::Ok {
+            status: 1,
+            stdout: "",
+            stderr: "",
+        },
     )
     .await;
     check(
@@ -485,7 +575,11 @@ async fn c55_grep_rows_match_the_executed_reference() {
     check(
         "c55-h3",
         "grep cat tree",
-        &[("tree/a.txt", TREE_A), ("tree/b.log", TREE_B_LOG), ("tree/sub/c.txt", TREE_SUB_C)],
+        &[
+            ("tree/a.txt", TREE_A),
+            ("tree/b.log", TREE_B_LOG),
+            ("tree/sub/c.txt", TREE_SUB_C),
+        ],
         Expect::Ok {
             status: 2,
             stdout: "",
@@ -498,7 +592,11 @@ async fn c55_grep_rows_match_the_executed_reference() {
         "c55-h4",
         "grep",
         &[],
-        Expect::Ok { status: 1, stdout: "", stderr: "grep: missing pattern\n" },
+        Expect::Ok {
+            status: 1,
+            stdout: "",
+            stderr: "grep: missing pattern\n",
+        },
     )
     .await;
     check(

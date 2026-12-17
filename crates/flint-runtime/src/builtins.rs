@@ -31,8 +31,8 @@ pub const FOUNDATION_BUILTINS: &[&str] = &[
     "comm",
     "paste",
     "rev",
-    // C56 DOS/Windows alias heads (CD executed reference,
-    // the_cave/convergence_reference/c56/). They dispatch through their POSIX
+    // C56 DOS/Windows alias heads (as in Code Dweller's executed reference).
+    // They dispatch through their POSIX
     // equivalents' machinery; slash tokens stay operands, never flags.
     "move",
     "ren",
@@ -422,6 +422,7 @@ pub(crate) struct BuiltinEffects {
     pub(crate) du_snapshot: Option<DuTraversalSnapshot>,
     pub(crate) sha256_plan: Option<HashPlan>,
     pub(crate) test_plan: Option<TestPlan>,
+    pub(crate) test_negated: bool,
     /// C44 text utilities. These read operands but never write, so only their
     /// reads are declared for authorization.
     pub(crate) nl_plan: Option<NlPlan>,
@@ -1848,7 +1849,13 @@ pub(crate) fn interpret_builtin_effects_with_shell(
             effects.awk_plan = Some(invocation);
         }
         "test" | "[" => {
-            let plan = parse_test_plan(name, args)?;
+            let mut operands = args;
+            let end = usize::from(name == "[");
+            while operands.len() > 1 + end && operands[0] == "!" {
+                operands = &operands[1..];
+                effects.test_negated = !effects.test_negated;
+            }
+            let plan = parse_test_plan(name, operands)?;
             if let TestPlan::File { path, .. } = &plan {
                 effects.reads.push(path.clone());
             }
@@ -2822,6 +2829,15 @@ fn parse_test_plan(name: &str, args: &[String]) -> Result<TestPlan, FlintError> 
     } else {
         args
     };
+    if let [operator, value] = args {
+        if matches!(operator.as_str(), "-n" | "-z") {
+            return Ok(TestPlan::String {
+                left: value.clone(),
+                operator: if operator == "-z" { "=" } else { "!=" }.into(),
+                right: String::new(),
+            });
+        }
+    }
     if args.first().is_some_and(|arg| {
         arg.starts_with('-') && !matches!(arg.as_str(), "-e" | "-f" | "-d" | "-s")
     }) {
@@ -3451,14 +3467,16 @@ fn run_transfer(
             continue;
         }
         let source_path = Path::new(source);
-        if command == "mv" && !*directory && source == destination {
-            if filesystem.entry_metadata(cwd, source_path).is_ok() {
-                result.code = 1;
-                result.stderr.extend_from_slice(
-                    format!("mv: '{source}' and '{destination}' are the same file\n").as_bytes(),
-                );
-                continue;
-            }
+        if command == "mv"
+            && !*directory
+            && source == destination
+            && filesystem.entry_metadata(cwd, source_path).is_ok()
+        {
+            result.code = 1;
+            result.stderr.extend_from_slice(
+                format!("mv: '{source}' and '{destination}' are the same file\n").as_bytes(),
+            );
+            continue;
         }
         let display = if *directory {
             format!(
@@ -4627,7 +4645,11 @@ pub(crate) fn run_builtin_interruptible(
                 TestPlan::NoArgs => false,
                 TestPlan::Single(value) => !value.is_empty(),
             };
-            Ok(output(Vec::new(), if success { 0 } else { 1 }, cwd))
+            Ok(output(
+                Vec::new(),
+                i32::from(success == effects.test_negated),
+                cwd,
+            ))
         }
         // C30. Both are pure string operations over the operand as written --
         // no filesystem access, so nothing is declared or authorized. The

@@ -994,8 +994,8 @@ The implementation must specify exact semantics and differential tests. It may n
 
 - `source` and `.` may load another Flint script only through the filesystem broker;
 - sourced files are parsed and gated as Flint, never forwarded to another shell;
-- recursive sourcing is bounded;
-- include cycles return a typed error;
+- `source` and `.` may re-enter an active file, directly or indirectly, without a source-specific nesting limit;
+- each load is subject to existing authorization checks; sourced execution shares the enclosing request's cancellation and resource safeguards;
 - the source path and resulting AST hash appear in evidence.
 
 ### 12.2 Deliberate divergences

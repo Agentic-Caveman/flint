@@ -1,6 +1,9 @@
 use clap::{Parser, Subcommand};
-use flint_core::{check, ErrorCode, FlintError};
-use flint_runtime::{ExecutionLimits, ExecutionRequest, HostPolicyConfig, LocalHostOptions, PolicyProfile, ProductionHost};
+use flint_core::{check_profile, ErrorCode, FlintError, LanguageProfile};
+use flint_runtime::{
+    ExecutionLimits, ExecutionRequest, HostPolicyConfig, LocalHostOptions, PolicyProfile,
+    ProductionHost,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,6 +16,9 @@ struct Cli {
     /// Trusted operator selection; never read from command text or project files.
     #[arg(long, global = true, value_parser = ["operator", "locked", "supervised", "headless", "trusted-workspace"])]
     policy_profile: Option<String>,
+    /// Shell grammar, independent of the selected authorization policy.
+    #[arg(long, global = true, default_value = LanguageProfile::default().name(), value_parser = ["foundation-1", "agent-shell-1"])]
+    language_profile: String,
     #[arg(long, global = true)]
     policy_file: Option<PathBuf>,
     #[command(subcommand)]
@@ -39,7 +45,9 @@ enum Command {
 }
 
 #[derive(Subcommand)]
-enum PolicyCommand { Show }
+enum PolicyCommand {
+    Show,
+}
 
 // The CLI is the host: supply only the home-directory essentials explicitly.
 // The reusable runtime must continue to use only its request environment.
@@ -51,21 +59,33 @@ fn shell_environment() -> BTreeMap<String, String> {
     #[cfg(windows)]
     if let Ok(profile) = std::env::var("USERPROFILE") {
         if !profile.is_empty() {
-            environment.entry("HOME".to_string()).or_insert_with(|| profile.clone());
+            environment
+                .entry("HOME".to_string())
+                .or_insert_with(|| profile.clone());
         }
         environment.insert("USERPROFILE".to_string(), profile);
     }
     environment
 }
 
-fn selected_policy(profile: Option<&str>, file: Option<&Path>, workspace: &Path, state: &Path) -> Result<HostPolicyConfig, Box<FlintError>> {
+fn selected_policy(
+    profile: Option<&str>,
+    file: Option<&Path>,
+    workspace: &Path,
+    state: &Path,
+) -> Result<HostPolicyConfig, Box<FlintError>> {
     let profile = match profile.unwrap_or("operator") {
         "operator" => PolicyProfile::Operator,
         "locked" => PolicyProfile::Locked,
         "headless" => PolicyProfile::Headless,
         "trusted-workspace" => PolicyProfile::TrustedWorkspace,
         "supervised" => PolicyProfile::Supervised,
-        other => return Err(Box::new(FlintError::new(ErrorCode::PolicyDenied, format!("unknown policy profile: {other}")))),
+        other => {
+            return Err(Box::new(FlintError::new(
+                ErrorCode::PolicyDenied,
+                format!("unknown policy profile: {other}"),
+            )))
+        }
     };
     HostPolicyConfig::load(profile, file, workspace, state).map_err(Box::new)
 }
@@ -84,40 +104,54 @@ async fn main() {
 }
 
 async fn execute(cli: Cli) -> Result<i32, (i32, String)> {
+    let language = if cli.language_profile == "agent-shell-1" {
+        LanguageProfile::AgentShell
+    } else {
+        LanguageProfile::Foundation
+    };
     let profile = cli.policy_profile.as_deref();
     let policy_file = cli.policy_file.as_deref();
     match cli.command {
-        Command::Policy { command: PolicyCommand::Show } => {
+        Command::Policy {
+            command: PolicyCommand::Show,
+        } => {
             let cwd = std::env::current_dir().map_err(|error| (64, error.to_string()))?;
             let policy = selected_policy(profile, policy_file, &cwd, &default_state_root())
                 .map_err(|error| {
                     emit_error(cli.json, &error);
                     (runtime_exit_code(Some(&error)), error.message)
                 })?;
-            if cli.json { println!("{}", json!({"ok": true, "policy": policy})); }
-            else { println!("{}", serde_json::to_string_pretty(&policy).map_err(|error| (70, error.to_string()))?); }
+            if cli.json {
+                println!("{}", json!({"ok": true, "policy": policy}));
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&policy)
+                        .map_err(|error| (70, error.to_string()))?
+                );
+            }
             Ok(0)
         }
         Command::Version => {
             if cli.json {
                 println!(
                     "{}",
-                    json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "languageProfile": "foundation-1"})
+                    json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "languageProfile": language.name()})
                 );
             } else {
-                println!("flint {} (foundation-1)", env!("CARGO_PKG_VERSION"));
+                println!("flint {} ({})", env!("CARGO_PKG_VERSION"), language.name());
             }
             Ok(0)
         }
-        Command::Check { script } => match check(&script) {
+        Command::Check { script } => match check_profile(&script, language) {
             Ok(ast) => {
                 if cli.json {
                     println!(
                         "{}",
-                        json!({"ok": true, "check": {"languageProfile": "foundation-1", "ast": ast}})
+                        json!({"ok": true, "check": {"languageProfile": language.name(), "ast": ast}})
                     );
                 } else {
-                    println!("valid foundation-1 script");
+                    println!("valid {} script", language.name());
                 }
                 Ok(0)
             }
@@ -132,17 +166,21 @@ async fn execute(cli: Cli) -> Result<i32, (i32, String)> {
             state_dir,
         } => {
             let state_root = state_dir.unwrap_or_else(default_state_root);
-            let policy = selected_policy(profile, policy_file, &cwd, &state_root)
-                .map_err(|error| {
+            let policy =
+                selected_policy(profile, policy_file, &cwd, &state_root).map_err(|error| {
                     emit_error(cli.json, &error);
                     (runtime_exit_code(Some(&error)), error.message)
                 })?;
-            let host = match ProductionHost::open(LocalHostOptions {
-                workspace_root: cwd.clone(),
-                state_root: state_root.clone(),
-                noninteractive: true,
-            }, policy)
-            .await {
+            let host = match ProductionHost::open(
+                LocalHostOptions {
+                    workspace_root: cwd.clone(),
+                    state_root: state_root.clone(),
+                    noninteractive: true,
+                },
+                policy,
+            )
+            .await
+            {
                 Ok(host) => host,
                 Err(error) => {
                     emit_error(cli.json, &error);
@@ -157,7 +195,7 @@ async fn execute(cli: Cli) -> Result<i32, (i32, String)> {
                 limits: ExecutionLimits::default(),
                 correlation: BTreeMap::new(),
             };
-            let result = match host.runtime().execute(request).await {
+            let result = match host.runtime().execute_profile(request, language).await {
                 Ok(result) => result,
                 Err(error) => {
                     emit_error(cli.json, &error);
@@ -176,7 +214,10 @@ async fn execute(cli: Cli) -> Result<i32, (i32, String)> {
                 }
             }
             if cli.json {
-                println!("{}", json!({"ok": true, "result": result}));
+                println!(
+                    "{}",
+                    json!({"ok": true, "languageProfile": language.name(), "result": result})
+                );
             } else {
                 if !result.stdout.retained.is_empty() {
                     use std::io::Write;
