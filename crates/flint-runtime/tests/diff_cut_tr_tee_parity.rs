@@ -1,12 +1,5 @@
-//! Literal C40/C41 CD executed cases.
-//!
-//! Pinned reference source: `the_cave/diff_cut_tr_tee_reference/`
-//! `CD_C40_C41_EXECUTION_RECEIPT.md` (12,337 B,
-//! sha256 42e9f59df733ae4e0b65ea21ac4b7101b9973524e4bb4401f5e1766253982aeb),
-//! produced on CD main 0be9b8f6 with coreutils.rs 90fa39f7 and builtins.rs
-//! d01e1272. Every case below is copied from that executed receipt — 83
-//! observed results, zero mismatches on CD's first run — not reconstructed
-//! from inventory keys.
+//! Literal C40/C41 cases from the Code Dweller executed reference. Every case
+//! below preserves an observed result from that reference.
 //!
 //! Two CD contracts are asserted here that are easy to lose:
 //!   * `diff`/`cut`/`tr` unknown-flag and bad-class refusals carry
@@ -15,21 +8,30 @@
 //!   * `tee` writes are real filesystem effects, asserted by reading the
 //!     targets back after execution.
 use flint_core::error::ErrorCode;
-use flint_runtime::{ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions};
+use flint_runtime::{
+    ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 
 /// What one observed case must produce.
 enum Expect {
     /// A completed command: exact status, stdout and stderr.
-    Ok { status: i32, stdout: String, stderr: String },
+    Ok {
+        status: i32,
+        stdout: String,
+        stderr: String,
+    },
     /// A refusal carrying a construct through the shared rejector.
     Refusal { construct: String },
     /// A refusal with `construct = None` and an exact message.
     Plain { message: String },
     /// An operational Flint error. Host-dependent text is pinned by code plus
     /// substrings rather than a literal message (FLINT-CD-003).
-    Runtime { code: ErrorCode, contains: Vec<String> },
+    Runtime {
+        code: ErrorCode,
+        contains: Vec<String>,
+    },
 }
 
 struct Case {
@@ -57,11 +59,17 @@ fn case(id: &str, script: &str, expect: Expect) -> Case {
 
 impl Case {
     fn files(mut self, files: &[(&str, &str)]) -> Self {
-        self.files = files.iter().map(|(p, b)| (p.to_string(), b.to_string())).collect();
+        self.files = files
+            .iter()
+            .map(|(p, b)| (p.to_string(), b.to_string()))
+            .collect();
         self
     }
     fn preset(mut self, preset: &[(&str, &str)]) -> Self {
-        self.preset = preset.iter().map(|(p, b)| (p.to_string(), b.to_string())).collect();
+        self.preset = preset
+            .iter()
+            .map(|(p, b)| (p.to_string(), b.to_string()))
+            .collect();
         self
     }
     fn after(mut self, after: &[(&str, Option<&str>)]) -> Self {
@@ -74,16 +82,27 @@ impl Case {
 }
 
 fn ok(status: i32, stdout: &str, stderr: &str) -> Expect {
-    Expect::Ok { status, stdout: stdout.into(), stderr: stderr.into() }
+    Expect::Ok {
+        status,
+        stdout: stdout.into(),
+        stderr: stderr.into(),
+    }
 }
 fn refusal(construct: &str) -> Expect {
-    Expect::Refusal { construct: construct.into() }
+    Expect::Refusal {
+        construct: construct.into(),
+    }
 }
 fn plain(message: &str) -> Expect {
-    Expect::Plain { message: message.into() }
+    Expect::Plain {
+        message: message.into(),
+    }
 }
 fn runtime(code: ErrorCode, contains: &[&str]) -> Expect {
-    Expect::Runtime { code, contains: contains.iter().map(|s| s.to_string()).collect() }
+    Expect::Runtime {
+        code,
+        contains: contains.iter().map(|s| s.to_string()).collect(),
+    }
 }
 
 async fn run(batch: &str, cases: Vec<Case>) {
@@ -115,20 +134,30 @@ async fn run(batch: &str, cases: Vec<Case>) {
             .unwrap();
         // Every head in this batch is owned, so nothing may route externally.
         assert!(
-            !result.evidence.iter().any(|event| event.kind == "capability_resolution"),
+            !result
+                .evidence
+                .iter()
+                .any(|event| event.kind == "capability_resolution"),
             "{} external routing",
             entry.id
         );
         for (path, body) in &entry.files {
             let found = std::fs::read(root.path().join(path)).unwrap();
-            assert_eq!(found, body.as_bytes(), "{} modified fixture {}", entry.id, path);
+            assert_eq!(
+                found,
+                body.as_bytes(),
+                "{} modified fixture {}",
+                entry.id,
+                path
+            );
         }
         for (path, wanted) in &entry.after {
             let target = root.path().join(path);
             match wanted {
                 Some(body) => {
-                    let found = std::fs::read(&target)
-                        .unwrap_or_else(|error| panic!("{}: {} unreadable: {error}", entry.id, path));
+                    let found = std::fs::read(&target).unwrap_or_else(|error| {
+                        panic!("{}: {} unreadable: {error}", entry.id, path)
+                    });
                     if found != body.as_bytes() {
                         mismatches.push(format!(
                             "{}: {} wanted {:?}, got {:?}",
@@ -160,7 +189,11 @@ async fn run(batch: &str, cases: Vec<Case>) {
             })
         );
         match &entry.expect {
-            Expect::Ok { status, stdout, stderr } => {
+            Expect::Ok {
+                status,
+                stdout,
+                stderr,
+            } => {
                 if result.outcome != ExecutionOutcome::Completed
                     || result.shell_exit_code != Some(*status)
                     || result.stdout.retained != stdout.as_bytes()
@@ -229,19 +262,29 @@ async fn run(batch: &str, cases: Vec<Case>) {
             }
         }
     }
-    assert!(mismatches.is_empty(), "{batch} parity mismatches:\n{}", mismatches.join("\n"));
+    assert!(
+        mismatches.is_empty(),
+        "{batch} parity mismatches:\n{}",
+        mismatches.join("\n")
+    );
 }
 
 #[tokio::test]
 async fn c40_diff_probe_matrix() {
     let three = "one\ntwo\nthree\n";
     let changed = "one\n2\nthree\n";
-    let base_a: &str = "l01\nl02\nl03\nl04\nl05\nl06\nl07\nl08\nl09\nl10\nl11\nl12\nl13\nl14\nl15\n";
-    let right_gap0: &str = "l01\nl02\nr03\nr04\nl05\nl06\nl07\nl08\nl09\nl10\nl11\nl12\nl13\nl14\nl15\n";
-    let right_gap4: &str = "l01\nl02\nr03\nl04\nl05\nl06\nl07\nr08\nl09\nl10\nl11\nl12\nl13\nl14\nl15\n";
-    let right_gap6: &str = "l01\nl02\nr03\nl04\nl05\nl06\nl07\nl08\nl09\nr10\nl11\nl12\nl13\nl14\nl15\n";
-    let right_gap7: &str = "l01\nl02\nr03\nl04\nl05\nl06\nl07\nl08\nl09\nl10\nr11\nl12\nl13\nl14\nl15\n";
-    let right_gap9: &str = "l01\nl02\nr03\nl04\nl05\nl06\nl07\nl08\nl09\nl10\nl11\nl12\nr13\nl14\nl15\n";
+    let base_a: &str =
+        "l01\nl02\nl03\nl04\nl05\nl06\nl07\nl08\nl09\nl10\nl11\nl12\nl13\nl14\nl15\n";
+    let right_gap0: &str =
+        "l01\nl02\nr03\nr04\nl05\nl06\nl07\nl08\nl09\nl10\nl11\nl12\nl13\nl14\nl15\n";
+    let right_gap4: &str =
+        "l01\nl02\nr03\nl04\nl05\nl06\nl07\nr08\nl09\nl10\nl11\nl12\nl13\nl14\nl15\n";
+    let right_gap6: &str =
+        "l01\nl02\nr03\nl04\nl05\nl06\nl07\nl08\nl09\nr10\nl11\nl12\nl13\nl14\nl15\n";
+    let right_gap7: &str =
+        "l01\nl02\nr03\nl04\nl05\nl06\nl07\nl08\nl09\nl10\nr11\nl12\nl13\nl14\nl15\n";
+    let right_gap9: &str =
+        "l01\nl02\nr03\nl04\nl05\nl06\nl07\nl08\nl09\nl10\nl11\nl12\nr13\nl14\nl15\n";
     let cases = vec![
         case("c40_diff_identical", "diff a.txt same.txt", ok(0, "", ""))
             .files(&[("a.txt", three), ("same.txt", three)]),
@@ -407,13 +450,35 @@ async fn c40_diff_probe_matrix() {
 async fn c41_cut_probe_matrix() {
     let tabbed = "a\tb\tc\n";
     let cases = vec![
-        case("c41_cut_fields_delim", "printf 'a:b:c\\n' | cut -d: -f2", ok(0, "b\n", "")),
-        case("c41_cut_fields_list", "printf 'a:b:c\\n' | cut -d: -f1,3", ok(0, "a:c\n", "")),
-        case("c41_cut_attached_delim", "cut -d, -f2 d.txt", ok(0, "y\n", ""))
-            .files(&[("d.txt", "x,y\n")]),
-        case("c41_cut_open_range", "cut -f2- t.txt", ok(0, "b\tc\n", "")).files(&[("t.txt", tabbed)]),
-        case("c41_cut_fields_pair", "cut -f1,2 t.txt", ok(0, "a\tb\n", "")).files(&[("t.txt", tabbed)]),
-        case("c41_cut_chars_range", "printf 'hello\\n' | cut -c2-4", ok(0, "ell\n", "")),
+        case(
+            "c41_cut_fields_delim",
+            "printf 'a:b:c\\n' | cut -d: -f2",
+            ok(0, "b\n", ""),
+        ),
+        case(
+            "c41_cut_fields_list",
+            "printf 'a:b:c\\n' | cut -d: -f1,3",
+            ok(0, "a:c\n", ""),
+        ),
+        case(
+            "c41_cut_attached_delim",
+            "cut -d, -f2 d.txt",
+            ok(0, "y\n", ""),
+        )
+        .files(&[("d.txt", "x,y\n")]),
+        case("c41_cut_open_range", "cut -f2- t.txt", ok(0, "b\tc\n", ""))
+            .files(&[("t.txt", tabbed)]),
+        case(
+            "c41_cut_fields_pair",
+            "cut -f1,2 t.txt",
+            ok(0, "a\tb\n", ""),
+        )
+        .files(&[("t.txt", tabbed)]),
+        case(
+            "c41_cut_chars_range",
+            "printf 'hello\\n' | cut -c2-4",
+            ok(0, "ell\n", ""),
+        ),
         // `-c` is checked before `-f`, so characters win.
         case(
             "c41_cut_chars_beats_fields",
@@ -433,11 +498,19 @@ async fn c41_cut_probe_matrix() {
         case(
             "c41_cut_no_selector_nonempty",
             "printf 'a\\n' | cut",
-            ok(1, "", "cut: you must specify a list of fields (-f) or characters (-c)\n"),
+            ok(
+                1,
+                "",
+                "cut: you must specify a list of fields (-f) or characters (-c)\n",
+            ),
         ),
         // The selector check lives inside the line loop, so empty input never
         // reaches it.
-        case("c41_cut_no_selector_empty", "printf '' | cut", ok(0, "", "")),
+        case(
+            "c41_cut_no_selector_empty",
+            "printf '' | cut",
+            ok(0, "", ""),
+        ),
         case(
             "c41_cut_unknown_flag",
             "cut -x -f1 d.txt",
@@ -445,16 +518,22 @@ async fn c41_cut_probe_matrix() {
         )
         .files(&[("d.txt", "x,y\n")]),
         // This one DOES carry a construct, unlike the flag refusal above.
-        case("c41_cut_multifile_refused", "cut -f1 d.txt d2.txt", refusal("cut with multiple files"))
-            .files(&[("d.txt", "x,y\n"), ("d2.txt", "p,q\n")]),
-        case("c41_cut_d_missing_value", "cut -d", runtime(
-            ErrorCode::ExecutionFailed,
-            &["cut: -d requires a value"],
-        )),
-        case("c41_cut_field_zero", "cut -f0 d.txt", runtime(
-            ErrorCode::ExecutionFailed,
-            &["cut: invalid field value: 0"],
-        ))
+        case(
+            "c41_cut_multifile_refused",
+            "cut -f1 d.txt d2.txt",
+            refusal("cut with multiple files"),
+        )
+        .files(&[("d.txt", "x,y\n"), ("d2.txt", "p,q\n")]),
+        case(
+            "c41_cut_d_missing_value",
+            "cut -d",
+            runtime(ErrorCode::ExecutionFailed, &["cut: -d requires a value"]),
+        ),
+        case(
+            "c41_cut_field_zero",
+            "cut -f0 d.txt",
+            runtime(ErrorCode::ExecutionFailed, &["cut: invalid field value: 0"]),
+        )
         .files(&[("d.txt", "x,y\n")]),
         case(
             "c41_cut_missing_file",
@@ -467,12 +546,24 @@ async fn c41_cut_probe_matrix() {
             ok(1, "", "cut: sub: Is a directory\n"),
         ),
         // A selected field past the end is empty, but the line is still emitted.
-        case("c41_cut_field_out_of_range", "cut -f5 ob.txt", ok(0, "\n", ""))
-            .files(&[("ob.txt", "a\tb\n")]),
+        case(
+            "c41_cut_field_out_of_range",
+            "cut -f5 ob.txt",
+            ok(0, "\n", ""),
+        )
+        .files(&[("ob.txt", "a\tb\n")]),
         // CD accepts a multi-char delimiter; GNU does not.
-        case("c41_cut_multichar_delimiter", "cut -dXY -f2 m.txt", ok(0, "b\n", ""))
-            .files(&[("m.txt", "aXYb\n")]),
-        case("c41_cut_stdin_dash", "printf 'p:q\\n' | cut -d: -f2 -", ok(0, "q\n", "")),
+        case(
+            "c41_cut_multichar_delimiter",
+            "cut -dXY -f2 m.txt",
+            ok(0, "b\n", ""),
+        )
+        .files(&[("m.txt", "aXYb\n")]),
+        case(
+            "c41_cut_stdin_dash",
+            "printf 'p:q\\n' | cut -d: -f2 -",
+            ok(0, "q\n", ""),
+        ),
         // Each Greek letter occupies two byte positions.
         case("c41_cut_utf8_bytes", "cut -c3-6 u.txt", ok(0, "βγ\n", ""))
             .files(&[("u.txt", "αβγ\n")]),
@@ -483,20 +574,52 @@ async fn c41_cut_probe_matrix() {
 #[tokio::test]
 async fn c41_tr_probe_matrix() {
     let cases = vec![
-        case("c41_tr_case_range", "printf 'hello\\n' | tr a-z A-Z", ok(0, "HELLO\n", "")),
-        case("c41_tr_literal_equal", "printf 'abc\\n' | tr abc xyz", ok(0, "xyz\n", "")),
+        case(
+            "c41_tr_case_range",
+            "printf 'hello\\n' | tr a-z A-Z",
+            ok(0, "HELLO\n", ""),
+        ),
+        case(
+            "c41_tr_literal_equal",
+            "printf 'abc\\n' | tr abc xyz",
+            ok(0, "xyz\n", ""),
+        ),
         // A shorter SET2 is padded with its last character.
-        case("c41_tr_to_shorter_pads_last", "printf 'abcd\\n' | tr a-d xyz", ok(0, "xyzz\n", "")),
-        case("c41_tr_delete_range", "printf 'a1b2c\\n' | tr -d '0-9'", ok(0, "abc\n", "")),
-        case("c41_tr_delete_class", "printf 'a1b2\\n' | tr -d '[:digit:]'", ok(0, "ab\n", "")),
+        case(
+            "c41_tr_to_shorter_pads_last",
+            "printf 'abcd\\n' | tr a-d xyz",
+            ok(0, "xyzz\n", ""),
+        ),
+        case(
+            "c41_tr_delete_range",
+            "printf 'a1b2c\\n' | tr -d '0-9'",
+            ok(0, "abc\n", ""),
+        ),
+        case(
+            "c41_tr_delete_class",
+            "printf 'a1b2\\n' | tr -d '[:digit:]'",
+            ok(0, "ab\n", ""),
+        ),
         case(
             "c41_tr_class_map",
             "printf 'Abc\\n' | tr '[:lower:]' '[:upper:]'",
             ok(0, "ABC\n", ""),
         ),
-        case("c41_tr_escape_tab", "printf 'a\\tb\\n' | tr '\\t' '-'", ok(0, "a-b\n", "")),
-        case("c41_tr_missing_operand", "printf 'x\\n' | tr", ok(1, "", "tr: missing operand\n")),
-        case("c41_tr_one_set_only", "printf 'x\\n' | tr a", ok(1, "", "tr: missing operand\n")),
+        case(
+            "c41_tr_escape_tab",
+            "printf 'a\\tb\\n' | tr '\\t' '-'",
+            ok(0, "a-b\n", ""),
+        ),
+        case(
+            "c41_tr_missing_operand",
+            "printf 'x\\n' | tr",
+            ok(1, "", "tr: missing operand\n"),
+        ),
+        case(
+            "c41_tr_one_set_only",
+            "printf 'x\\n' | tr a",
+            ok(1, "", "tr: missing operand\n"),
+        ),
         case(
             "c41_tr_unknown_flag",
             "printf 'x\\n' | tr -s a b",
@@ -508,18 +631,42 @@ async fn c41_tr_probe_matrix() {
             plain("tr does not support the [:punct:] class"),
         ),
         // A third operand is silently ignored; GNU errors.
-        case("c41_tr_third_set_ignored", "printf 'abc\\n' | tr a b c", ok(0, "bbc\n", "")),
-        case("c41_tr_delete_missing_set", "printf 'x\\n' | tr -d", ok(1, "", "tr: missing operand\n")),
+        case(
+            "c41_tr_third_set_ignored",
+            "printf 'abc\\n' | tr a b c",
+            ok(0, "bbc\n", ""),
+        ),
+        case(
+            "c41_tr_delete_missing_set",
+            "printf 'x\\n' | tr -d",
+            ok(1, "", "tr: missing operand\n"),
+        ),
         case(
             "c41_tr_empty_set2",
             "printf 'ab\\n' | tr a ''",
-            ok(1, "", "tr: when not truncating set1, string2 must be non-empty\n"),
+            ok(
+                1,
+                "",
+                "tr: when not truncating set1, string2 must be non-empty\n",
+            ),
         ),
         // A longer SET2 leaves its tail unused.
-        case("c41_tr_to_longer_unused", "printf 'ba\\n' | tr ab yzq", ok(0, "zy\n", "")),
-        case("c41_tr_dash_operands", "printf 'a\\n' | tr - -", ok(0, "a\n", "")),
+        case(
+            "c41_tr_to_longer_unused",
+            "printf 'ba\\n' | tr ab yzq",
+            ok(0, "zy\n", ""),
+        ),
+        case(
+            "c41_tr_dash_operands",
+            "printf 'a\\n' | tr - -",
+            ok(0, "a\n", ""),
+        ),
         // `-d` uses SET1 only and ignores SET2.
-        case("c41_tr_delete_uses_set1_only", "printf 'abc\\n' | tr -d a b", ok(0, "bc\n", "")),
+        case(
+            "c41_tr_delete_uses_set1_only",
+            "printf 'abc\\n' | tr -d a b",
+            ok(0, "bc\n", ""),
+        ),
         // `[:space:]` includes the newline, so the output has no trailing one.
         case(
             "c41_tr_space_class_includes_newline",
@@ -533,8 +680,12 @@ async fn c41_tr_probe_matrix() {
 #[tokio::test]
 async fn c41_tee_probe_matrix() {
     let cases = vec![
-        case("c41_tee_writes_and_echoes", "printf 'data\\n' | tee out.txt", ok(0, "data\n", ""))
-            .after(&[("out.txt", Some("data\n"))]),
+        case(
+            "c41_tee_writes_and_echoes",
+            "printf 'data\\n' | tee out.txt",
+            ok(0, "data\n", ""),
+        )
+        .after(&[("out.txt", Some("data\n"))]),
         // `-a` appends and never becomes a file of its own.
         case(
             "c41_tee_append_flag",
@@ -549,10 +700,18 @@ async fn c41_tee_probe_matrix() {
             ok(0, "x\n", ""),
         )
         .after(&[("m1.txt", Some("x\n")), ("m2.txt", Some("x\n"))]),
-        case("c41_tee_no_operand_echo_only", "printf 'x\\n' | tee", ok(0, "x\n", "")),
-        case("c41_tee_overwrites", "printf 'new\\n' | tee ow.txt", ok(0, "new\n", ""))
-            .preset(&[("ow.txt", "old\n")])
-            .after(&[("ow.txt", Some("new\n"))]),
+        case(
+            "c41_tee_no_operand_echo_only",
+            "printf 'x\\n' | tee",
+            ok(0, "x\n", ""),
+        ),
+        case(
+            "c41_tee_overwrites",
+            "printf 'new\\n' | tee ow.txt",
+            ok(0, "new\n", ""),
+        )
+        .preset(&[("ow.txt", "old\n")])
+        .after(&[("ow.txt", Some("new\n"))]),
         // The refusal happens before execution, so the target is never created.
         case(
             "c41_tee_unknown_flag",

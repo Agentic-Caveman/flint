@@ -14,6 +14,13 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 async fn run(script: &str) -> flint_runtime::ExecutionResult {
+    run_profile(script, Default::default()).await
+}
+
+async fn run_profile(
+    script: &str,
+    profile: flint_core::LanguageProfile,
+) -> flint_runtime::ExecutionResult {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let host = LocalHost::open(LocalHostOptions {
@@ -35,7 +42,10 @@ async fn run(script: &str) -> flint_runtime::ExecutionResult {
         correlation: BTreeMap::new(),
     };
     let _ = &mut execution;
-    host.runtime().execute(execution).await.unwrap()
+    host.runtime()
+        .execute_profile(execution, profile)
+        .await
+        .unwrap()
 }
 
 fn stdout(result: &flint_runtime::ExecutionResult) -> String {
@@ -193,13 +203,8 @@ async fn bare_positional_form_expands_to_zero_words() {
 
 #[tokio::test]
 async fn unmodelled_special_parameters_are_refused() {
-    for script in [
-        r"echo $0",
-        r"echo $$",
-        r"echo $!",
-        r"echo $-",
-    ] {
-        let result = run(script).await;
+    for script in [r"echo $0", r"echo $$", r"echo $!", r"echo $-"] {
+        let result = run_profile(script, flint_core::LanguageProfile::Foundation).await;
         assert_eq!(
             result.outcome,
             ExecutionOutcome::Failed,
@@ -335,7 +340,10 @@ async fn grep_distinguishes_no_match_from_read_error() {
         .unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(stdout(&result), "2\n");
-    assert_eq!(stderr(&result), "grep: missing.txt: No such file or directory\n");
+    assert_eq!(
+        stderr(&result),
+        "grep: missing.txt: No such file or directory\n"
+    );
 }
 
 #[tokio::test]

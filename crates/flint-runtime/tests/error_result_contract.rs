@@ -6,7 +6,7 @@
 //! modeled command failures do, and execution continues through the shell's
 //! status machinery.
 
-use flint_core::ErrorCode;
+use flint_core::{ErrorCode, LanguageProfile};
 use flint_runtime::{
     ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions,
 };
@@ -31,6 +31,17 @@ async fn run(
     tempfile::TempDir,
     Result<flint_runtime::ExecutionResult, flint_core::FlintError>,
 ) {
+    run_profile(script, LanguageProfile::default()).await
+}
+
+async fn run_profile(
+    script: &str,
+    profile: LanguageProfile,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Result<flint_runtime::ExecutionResult, flint_core::FlintError>,
+) {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let host = LocalHost::open_contained(LocalHostOptions {
@@ -42,7 +53,7 @@ async fn run(
     .unwrap();
     let result = host
         .runtime()
-        .execute(request(script, workspace.path(), state.path()))
+        .execute_profile(request(script, workspace.path(), state.path()), profile)
         .await;
     (workspace, state, result)
 }
@@ -57,22 +68,30 @@ fn stderr(result: &flint_runtime::ExecutionResult) -> String {
 
 #[tokio::test]
 async fn c09_structural_refusals_have_identified_terminal_results_without_effects() {
-    let (workspace, _state, result) =
-        run("printf before > marker.txt; echo 'unterminated").await;
+    let (workspace, _state, result) = run("printf before > marker.txt; echo 'unterminated").await;
     let result = result.expect("pre-dispatch parse refusal has a structured result");
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
     assert_eq!(result.evidence.len(), 1);
     assert_eq!(result.evidence[0].kind, "execution_failed");
-    let error = result.runtime_error.as_ref().expect("parse refusal is retained");
+    let error = result
+        .runtime_error
+        .as_ref()
+        .expect("parse refusal is retained");
     assert_eq!(error.code, ErrorCode::ParseError);
     assert_eq!(error.message, "unterminated quote");
     assert!(error.span.is_some());
     assert!(!workspace.path().join("marker.txt").exists());
 
-    let (workspace, _state, result) =
-        run("printf before > marker.txt; for x in y; do echo x; done").await;
+    let (workspace, _state, result) = run_profile(
+        "printf before > marker.txt; for x in y; do echo x; done",
+        LanguageProfile::Foundation,
+    )
+    .await;
     let result = result.expect("pre-dispatch refusal has a structured result");
-    let error = result.runtime_error.as_ref().expect("unsupported flow is retained");
+    let error = result
+        .runtime_error
+        .as_ref()
+        .expect("unsupported flow is retained");
     assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
     assert_eq!(error.construct.as_deref(), Some("for/select control flow"));
     assert_eq!(result.evidence.len(), 1);
@@ -82,7 +101,10 @@ async fn c09_structural_refusals_have_identified_terminal_results_without_effect
     let (workspace, _state, result) =
         run("printf before > marker.txt; select item in choice").await;
     let result = result.expect("pre-dispatch refusal has a structured result");
-    let error = result.runtime_error.as_ref().expect("select refusal is retained");
+    let error = result
+        .runtime_error
+        .as_ref()
+        .expect("select refusal is retained");
     assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
     assert_eq!(error.construct.as_deref(), Some("for/select control flow"));
     assert_eq!(result.evidence.len(), 1);
@@ -117,14 +139,16 @@ async fn c09_modeled_command_failures_are_statuses_and_continue() {
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(result.shell_exit_code, Some(0));
     assert_eq!(stdout(&result), "grep:1\nfalse:1\ncat:1\n");
-    assert_eq!(stderr(&result), "cat: missing-input.txt: No such file or directory\n");
+    assert_eq!(
+        stderr(&result),
+        "cat: missing-input.txt: No such file or directory\n"
+    );
     assert!(result.runtime_error.is_none());
 }
 
 #[tokio::test]
 async fn c09_operational_failure_is_not_a_refusal_or_command_status() {
-    let (workspace, _state, result) =
-        run("cat < missing-input.txt; echo SHOULD_NOT_RUN").await;
+    let (workspace, _state, result) = run("cat < missing-input.txt; echo SHOULD_NOT_RUN").await;
     let result = result.expect("runtime failures resolve the standalone result envelope");
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
     assert_eq!(result.shell_exit_code, None);
@@ -139,17 +163,21 @@ async fn c09_operational_failure_is_not_a_refusal_or_command_status() {
     assert!(stdout(&result).is_empty());
     assert!(stderr(&result).is_empty());
     assert!(!workspace.path().join("SHOULD_NOT_RUN").exists());
-
 }
 
 #[tokio::test]
 async fn phase1_rm_operand_statuses_preserve_continuation_and_force_scope() {
-    let (workspace, _state, result) =
-        run("rm missing-path; printf '%s' $? > marker.txt").await;
+    let (workspace, _state, result) = run("rm missing-path; printf '%s' $? > marker.txt").await;
     let result = result.expect("ordinary mutation operand failure returns a shell result");
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
-    assert_eq!(std::fs::read(workspace.path().join("marker.txt")).unwrap(), b"1");
-    assert_eq!(stderr(&result), "rm: cannot remove 'missing-path': No such file or directory\n");
+    assert_eq!(
+        std::fs::read(workspace.path().join("marker.txt")).unwrap(),
+        b"1"
+    );
+    assert_eq!(
+        stderr(&result),
+        "rm: cannot remove 'missing-path': No such file or directory\n"
+    );
 
     let (workspace, _state, result) =
         run("printf data > parent-file; rm -f missing-path parent-file/child; printf after").await;
@@ -158,14 +186,20 @@ async fn phase1_rm_operand_statuses_preserve_continuation_and_force_scope() {
     assert_eq!(result.shell_exit_code, Some(0));
     assert_eq!(stdout(&result), "after");
     assert!(stderr(&result).is_empty());
-    assert_eq!(std::fs::read(workspace.path().join("parent-file")).unwrap(), b"data");
+    assert_eq!(
+        std::fs::read(workspace.path().join("parent-file")).unwrap(),
+        b"data"
+    );
 
     let (workspace, _state, result) =
         run("mkdir nonempty; touch nonempty/child; rm -f nonempty").await;
     let result = result.expect("directory operand failures remain visible under -f");
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(result.shell_exit_code, Some(1));
-    assert_eq!(stderr(&result), "rm: cannot remove 'nonempty': Is a directory\n");
+    assert_eq!(
+        stderr(&result),
+        "rm: cannot remove 'nonempty': Is a directory\n"
+    );
     assert!(workspace.path().join("nonempty/child").is_file());
 }
 
@@ -187,7 +221,10 @@ async fn c09_nested_status_and_stderr_propagate_without_promoting_command_failur
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(result.shell_exit_code, Some(0));
     assert_eq!(stdout(&result), "\n");
-    assert_eq!(stderr(&result), "cat: missing-input.txt: No such file or directory\n");
+    assert_eq!(
+        stderr(&result),
+        "cat: missing-input.txt: No such file or directory\n"
+    );
     assert!(result.runtime_error.is_none());
 
     let (_workspace, _state, result) = run(r#"X="$(cat missing-input.txt)""#).await;
@@ -195,11 +232,13 @@ async fn c09_nested_status_and_stderr_propagate_without_promoting_command_failur
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(result.shell_exit_code, Some(1));
     assert!(stdout(&result).is_empty());
-    assert_eq!(stderr(&result), "cat: missing-input.txt: No such file or directory\n");
+    assert_eq!(
+        stderr(&result),
+        "cat: missing-input.txt: No such file or directory\n"
+    );
     assert!(result.runtime_error.is_none());
 
-    let (workspace, _state, result) =
-        run(r#"echo "$(cat missing-input.txt)" 2>outer.err"#).await;
+    let (workspace, _state, result) = run(r#"echo "$(cat missing-input.txt)" 2>outer.err"#).await;
     let result = result.expect("substitution stderr follows the outer stderr route");
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(result.shell_exit_code, Some(0));
@@ -210,8 +249,7 @@ async fn c09_nested_status_and_stderr_propagate_without_promoting_command_failur
         b"cat: missing-input.txt: No such file or directory\n"
     );
 
-    let (workspace, _state, result) =
-        run(r#"X="$(cat missing-input.txt)" 2>outer.err"#).await;
+    let (workspace, _state, result) = run(r#"X="$(cat missing-input.txt)" 2>outer.err"#).await;
     let result = result.expect("assignment-only substitution stderr routes to redirected file");
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(result.shell_exit_code, Some(1));
@@ -293,7 +331,9 @@ async fn c29_rm_continues_after_an_operationally_failed_operand() {
 
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(result.shell_exit_code, Some(1));
-    assert_eq!(stderr(&result), "rm: cannot remove 'missing.txt': No such file or directory\n");
+    assert_eq!(
+        stderr(&result),
+        "rm: cannot remove 'missing.txt': No such file or directory\n"
+    );
     assert!(!workspace.path().join("later.txt").exists());
 }
-

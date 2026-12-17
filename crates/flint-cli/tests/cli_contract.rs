@@ -10,16 +10,35 @@ fn windows_cli_home_defaults_without_ambient_inheritance() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     for (home, profile, expected_home, expected_profile) in [
-        (None, Some("C:/Users/Test Home"), "C:/Users/Test Home", "C:/Users/Test Home"),
-        (Some("C:/Explicit"), Some("C:/Users/Test Home"), "C:/Explicit", "C:/Users/Test Home"),
-        (Some(""), Some("C:/Users/Test Home"), "", "C:/Users/Test Home"),
+        (
+            None,
+            Some("C:/Users/Test Home"),
+            "C:/Users/Test Home",
+            "C:/Users/Test Home",
+        ),
+        (
+            Some("C:/Explicit"),
+            Some("C:/Users/Test Home"),
+            "C:/Explicit",
+            "C:/Users/Test Home",
+        ),
+        (
+            Some(""),
+            Some("C:/Users/Test Home"),
+            "",
+            "C:/Users/Test Home",
+        ),
         (None, None, "", ""),
         (None, Some(""), "", ""),
     ] {
         let mut command = cli();
         command.env_remove("HOME").env_remove("USERPROFILE");
-        if let Some(home) = home { command.env("HOME", home); }
-        if let Some(profile) = profile { command.env("USERPROFILE", profile); }
+        if let Some(home) = home {
+            command.env("HOME", home);
+        }
+        if let Some(profile) = profile {
+            command.env("USERPROFILE", profile);
+        }
         let output = command
             .env("FLINT_TEST_PRIVATE_TOKEN", "must-not-inherit")
             .args(["run", "printf '<%s>|<%s>|<%s>|<%s>' \"$HOME/.cargo/registry/src\" \"$USERPROFILE\" \"$FLINT_TEST_PRIVATE_TOKEN\" \"$FLINT_ENV_FILTERED\"", "--cwd"])
@@ -28,13 +47,22 @@ fn windows_cli_home_defaults_without_ambient_inheritance() {
             .arg(state.path())
             .output().unwrap();
         assert!(output.status.success(), "{:?}", output);
-        assert_eq!(String::from_utf8_lossy(&output.stdout), format!("<{expected_home}/.cargo/registry/src>|<{expected_profile}>|<>|<1>"));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("<{expected_home}/.cargo/registry/src>|<{expected_profile}>|<>|<1>")
+        );
     }
 }
 
 #[test]
-fn version_reports_foundation_profile() {
+fn version_reports_default_and_pinned_profiles() {
     let output = cli().arg("version").output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("agent-shell-1"));
+    let output = cli()
+        .args(["--language-profile", "foundation-1", "version"])
+        .output()
+        .unwrap();
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("foundation-1"));
 }
@@ -42,13 +70,17 @@ fn version_reports_foundation_profile() {
 #[test]
 fn json_check_has_canonical_envelope() {
     let output = cli()
-        .args(["--json", "check", "printf ok | grep ok"])
+        .args([
+            "--json",
+            "check",
+            "for x in ok; do printf ok | grep ok; done",
+        ])
         .output()
         .unwrap();
     assert!(output.status.success());
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["ok"], true);
-    assert_eq!(value["check"]["languageProfile"], "foundation-1");
+    assert_eq!(value["check"]["languageProfile"], "agent-shell-1");
 }
 
 #[test]
@@ -65,7 +97,13 @@ fn invalid_check_returns_structured_error_and_exit_64() {
     assert!(value["error"]["code"].is_string());
 
     let output = cli()
-        .args(["--json", "check", "echo $(printf x)"])
+        .args([
+            "--language-profile",
+            "foundation-1",
+            "--json",
+            "check",
+            "echo $(printf x)",
+        ])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
@@ -151,7 +189,10 @@ fn run_structural_and_capability_errors_use_canonical_classes() {
     let value: serde_json::Value = serde_json::from_slice(&denied.stdout).unwrap();
     assert_eq!(value["ok"], true);
     assert_eq!(value["result"]["outcome"], "denied");
-    assert_eq!(value["result"]["runtimeError"]["code"], "capability_unknown");
+    assert_eq!(
+        value["result"]["runtimeError"]["code"],
+        "capability_unknown"
+    );
     assert_eq!(
         value["result"]["runtimeError"]["steer"]["kind"],
         "unknown_command"
@@ -190,12 +231,7 @@ fn default_state_directory_is_noninteractive() {
     let output = cli()
         .env("LOCALAPPDATA", local_data.path())
         .env("APPDATA", local_data.path())
-        .args([
-            "run",
-            "true",
-            "--cwd",
-            workspace.path().to_str().unwrap(),
-        ])
+        .args(["run", "true", "--cwd", workspace.path().to_str().unwrap()])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -418,8 +454,11 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
         ),
     ];
 
-    for (script, exit_code, outcome, error_code, steer_kind, suggested_command, want_construct) in cases {
+    for (script, exit_code, outcome, error_code, steer_kind, suggested_command, want_construct) in
+        cases
+    {
         let output = cli()
+            .args(["--language-profile", "foundation-1"])
             .args([
                 "--json",
                 "run",
@@ -435,21 +474,28 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["ok"], true, "{script}");
         assert_eq!(value["result"]["outcome"], outcome, "{script}");
-        assert_eq!(value["result"]["runtimeError"]["code"], error_code, "{script}");
         assert_eq!(
-            value["result"]["runtimeError"]["steer"]["kind"],
-            steer_kind,
+            value["result"]["runtimeError"]["code"], error_code,
+            "{script}"
+        );
+        assert_eq!(
+            value["result"]["runtimeError"]["steer"]["kind"], steer_kind,
             "{script}"
         );
         assert_eq!(
             value["result"]["runtimeError"]["steer"]["command"],
-            suggested_command.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null),
+            suggested_command
+                .map(serde_json::Value::from)
+                .unwrap_or(serde_json::Value::Null),
             "{script}"
         );
         let want_construct = want_construct
             .map(serde_json::Value::from)
             .unwrap_or(serde_json::Value::Null);
-        assert_eq!(value["result"]["runtimeError"]["construct"], want_construct, "{script}");
+        assert_eq!(
+            value["result"]["runtimeError"]["construct"], want_construct,
+            "{script}"
+        );
         let evidence = value["result"]["evidence"].as_array().unwrap();
         if error_code == "capability_unknown" {
             assert!(
@@ -474,62 +520,65 @@ fn c15_cli_reports_the_classification_result_and_steer_matrix() {
                 "{script}"
             );
         }
-            // C56 supersession: `dir` is now an OWNED alias (CD a8), so this
-    // C15-era refusal row executes instead. CD has not observed a
-    // redirect on the owned alias (flagged to the CD owner); ST pins
-    // its own observed shape here.
-    {
-        let output = cli()
-            .args([
-                "--json",
-                "run",
-                "dir > denied.out",
-                "--cwd",
-                workspace.path().to_str().unwrap(),
-                "--state-dir",
-                state.path().to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(0), "dir redirect");
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["ok"], true, "dir redirect");
-        assert_eq!(value["result"]["outcome"], "completed", "dir redirect");
-        assert!(value["result"]["runtimeError"].is_null(), "dir redirect");
-        assert!(workspace.path().join("denied.out").exists(), "redirect target must exist");
-    }
+        // C56 supersession: `dir` is now an OWNED alias (CD a8), so this
+        // C15-era refusal row executes instead. CD has not observed a
+        // redirect on the owned alias (flagged to the CD owner); ST pins
+        // its own observed shape here.
+        {
+            let output = cli()
+                .args([
+                    "--json",
+                    "run",
+                    "dir > denied.out",
+                    "--cwd",
+                    workspace.path().to_str().unwrap(),
+                    "--state-dir",
+                    state.path().to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "dir redirect");
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["ok"], true, "dir redirect");
+            assert_eq!(value["result"]["outcome"], "completed", "dir redirect");
+            assert!(value["result"]["runtimeError"].is_null(), "dir redirect");
+            assert!(
+                workspace.path().join("denied.out").exists(),
+                "redirect target must exist"
+            );
+        }
 
-    // C56 supplement (receipt a9eaff0b): `DEL` dispatches the owned del
-    // builtin -- CD's executor lowercases the head before registry lookup
-    // (executor.rs:2702) and the supplement observed DEL executing on CD.
-    // The C15-era refusal row is superseded by the observed cross-side
-    // dispatch shape.
-    {
-        std::fs::write(workspace.path().join("file.txt"), "D\n").unwrap();
-        let output = cli()
-            .args([
-                "--json",
-                "run",
-                "DEL file.txt",
-                "--cwd",
-                workspace.path().to_str().unwrap(),
-                "--state-dir",
-                state.path().to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(0), "DEL dispatch");
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["ok"], true, "DEL dispatch");
-        assert_eq!(value["result"]["outcome"], "completed", "DEL dispatch");
-        assert!(value["result"]["runtimeError"].is_null(), "DEL dispatch");
-        assert!(
-            !workspace.path().join("file.txt").exists(),
-            "DEL must delete its target"
-        );
-    }
+        // C56 supplement (receipt a9eaff0b): `DEL` dispatches the owned del
+        // builtin -- CD's executor lowercases the head before registry lookup
+        // (executor.rs:2702) and the supplement observed DEL executing on CD.
+        // The C15-era refusal row is superseded by the observed cross-side
+        // dispatch shape.
+        {
+            std::fs::write(workspace.path().join("file.txt"), "D\n").unwrap();
+            let output = cli()
+                .args([
+                    "--json",
+                    "run",
+                    "DEL file.txt",
+                    "--cwd",
+                    workspace.path().to_str().unwrap(),
+                    "--state-dir",
+                    state.path().to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "DEL dispatch");
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["ok"], true, "DEL dispatch");
+            assert_eq!(value["result"]["outcome"], "completed", "DEL dispatch");
+            assert!(value["result"]["runtimeError"].is_null(), "DEL dispatch");
+            assert!(
+                !workspace.path().join("file.txt").exists(),
+                "DEL must delete its target"
+            );
+        }
 
-    if error_code == "unsupported_construct" && suggested_command.is_none() {
+        if error_code == "unsupported_construct" && suggested_command.is_none() {
             assert_eq!(
                 value["result"]["runtimeError"]["steer"]["details"]["supportedAlternative"],
                 "rewrite using Flint's supported shell subset",
@@ -598,7 +647,9 @@ fn c15_cli_reports_the_alias_redirect_matrix() {
         // never have produced a grant card.
         let evidence = value["result"]["evidence"].as_array().unwrap();
         assert!(
-            evidence.iter().all(|event| event["kind"] != "authorization_decision"),
+            evidence
+                .iter()
+                .all(|event| event["kind"] != "authorization_decision"),
             "{script}"
         );
     }
@@ -694,6 +745,10 @@ fn c15_cli_reports_the_alias_redirect_matrix() {
     // construct and not a capability denial.
     let preference_state = tempfile::tempdir().unwrap();
     let executable = std::env::current_exe().unwrap();
+    // A Windows readiness probe requires a matching pin. An all-zero digest
+    // represents drift, not the actionable preference this receipt exercises.
+    let pin =
+        flint_runtime::OutputDescriptor::from_bytes(&std::fs::read(&executable).unwrap(), 0).sha256;
     std::fs::write(
         preference_state.path().join("capabilities-v1.json"),
         serde_json::to_vec(&serde_json::json!({
@@ -701,7 +756,7 @@ fn c15_cli_reports_the_alias_redirect_matrix() {
             "commands": {
                 "bun": {
                     "executable": executable,
-                    "sha256": "0".repeat(64),
+                    "sha256": pin,
                     "environment": {}
                 }
             }
@@ -745,7 +800,11 @@ fn ambient_path_cannot_alter_classification() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let planted = tempfile::tempdir().unwrap();
-    std::fs::write(planted.path().join("frobnicate-3000.exe"), b"not a real exe").unwrap();
+    std::fs::write(
+        planted.path().join("frobnicate-3000.exe"),
+        b"not a real exe",
+    )
+    .unwrap();
     std::fs::write(planted.path().join("dir.cmd"), b"@echo fake\r\n").unwrap();
     std::fs::write(planted.path().join("Get-Content.exe"), b"not a real exe").unwrap();
 
@@ -768,7 +827,10 @@ fn ambient_path_cannot_alter_classification() {
     let unknown = run("frobnicate-3000");
     assert_eq!(unknown.status.code(), Some(77));
     let value: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
-    assert_eq!(value["result"]["runtimeError"]["code"], "capability_unknown");
+    assert_eq!(
+        value["result"]["runtimeError"]["code"],
+        "capability_unknown"
+    );
     assert_eq!(
         value["result"]["runtimeError"]["steer"]["kind"],
         "unknown_command"
@@ -791,18 +853,15 @@ fn ambient_path_cannot_alter_classification() {
     assert_eq!(refused.status.code(), Some(64), "Get-Content notes.txt");
     let value: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
     assert_eq!(
-        value["result"]["runtimeError"]["code"],
-        "unsupported_construct",
+        value["result"]["runtimeError"]["code"], "unsupported_construct",
         "Get-Content notes.txt"
     );
     assert_eq!(
-        value["result"]["runtimeError"]["steer"]["kind"],
-        "unsupported_construct",
+        value["result"]["runtimeError"]["steer"]["kind"], "unsupported_construct",
         "Get-Content notes.txt"
     );
     assert_eq!(
-        value["result"]["runtimeError"]["steer"]["command"],
-        "cat",
+        value["result"]["runtimeError"]["steer"]["command"], "cat",
         "Get-Content notes.txt"
     );
 }

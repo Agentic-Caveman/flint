@@ -12,8 +12,9 @@ use crate::host::{
 };
 use async_trait::async_trait;
 use flint_core::{
-    assignment_name, check, expand_word_with, parse, CommandSubstitution, ErrorCode,
-    ExpansionContext, ExpansionStatus, FlintError, RedirectionKind, Steer, SubstitutionResult,
+    assignment_name, check_profile, expand_word_with, CommandSubstitution, ErrorCode,
+    ExpansionContext, ExpansionStatus, FlintError, LanguageProfile, RedirectionKind, Steer,
+    SubstitutionResult,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,6 +27,9 @@ use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, oneshot};
+
+mod language;
+use language::{Language, Scope};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -237,6 +241,15 @@ impl FlintRuntime {
     }
 
     pub async fn start(&self, request: ExecutionRequest) -> Result<ExecutionHandle, FlintError> {
+        self.start_profile(request, LanguageProfile::default())
+            .await
+    }
+
+    pub async fn start_profile(
+        &self,
+        request: ExecutionRequest,
+        profile: LanguageProfile,
+    ) -> Result<ExecutionHandle, FlintError> {
         let id = execution_id(&request);
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (result_tx, result_rx) = oneshot::channel();
@@ -247,20 +260,15 @@ impl FlintRuntime {
         tokio::spawn(async move {
             let host_events = services.events.clone();
             let limits = request.limits.clone();
-            let budget = ExecutionBudget::default();
+            let budget = Arc::new(ExecutionBudget::default());
             let started = RuntimeEvent::Started {
                 execution_id: task_id.clone(),
             };
             let _ = public_events.send(started.clone());
             let startup_error = host_events.emit(started).await.err().map(host_error);
-            let mut result = if let Some(error) = startup_error {
-                failed_result(
-                    task_id.clone(),
-                    ExecutionOutcome::Failed,
-                    error.cleanup(true),
-                    &limits,
-                )
-            } else if let Err(error) = check(&request.script) {
+            let checked =
+                startup_error.map_or_else(|| check_profile(&request.script, profile), Err);
+            let mut result = if let Err(error) = checked {
                 failed_result(
                     task_id.clone(),
                     ExecutionOutcome::Failed,
@@ -288,6 +296,8 @@ impl FlintRuntime {
                     }
                     let _ = execution_cancel_tx.send(());
                 });
+                let mut shell = Language::new(profile);
+                shell.prepared = checked.ok();
                 let execution = execute_request(
                     request,
                     task_id.clone(),
@@ -302,23 +312,15 @@ impl FlintRuntime {
                     0,
                     None,
                     None,
+                    &mut shell,
+                    None,
                 )
                 .await;
                 coordinator.abort();
                 match execution {
                     Ok(outcome) => outcome.result,
                     Err(error) => {
-                        let execution_outcome = match error.code {
-                            ErrorCode::PolicyDenied
-                            | ErrorCode::ApprovalRequired
-                            | ErrorCode::CapabilityRequired
-                            | ErrorCode::CapabilityUnknown
-                            | ErrorCode::NetworkDenied
-                            | ErrorCode::SecretEgressDenied => ExecutionOutcome::Denied,
-                            ErrorCode::TimedOut => ExecutionOutcome::TimedOut,
-                            ErrorCode::Cancelled => ExecutionOutcome::Cancelled,
-                            _ => ExecutionOutcome::Failed,
-                        };
+                        let execution_outcome = error_outcome(&error);
                         let (stdout, stderr) = budget.output_snapshot();
                         let error = if error.cleanup_complete.is_none() {
                             let cleanup_complete = error.partial_mutations.is_empty();
@@ -466,6 +468,14 @@ impl FlintRuntime {
 
     pub async fn execute(&self, request: ExecutionRequest) -> Result<ExecutionResult, FlintError> {
         self.start(request).await?.wait().await
+    }
+
+    pub async fn execute_profile(
+        &self,
+        request: ExecutionRequest,
+        profile: LanguageProfile,
+    ) -> Result<ExecutionResult, FlintError> {
+        self.start_profile(request, profile).await?.wait().await
     }
 }
 
@@ -649,7 +659,7 @@ async fn execute_request(
     mut cancel: oneshot::Receiver<()>,
     cancel_reason: Arc<AtomicU8>,
     events: broadcast::Sender<RuntimeEvent>,
-    budget: &ExecutionBudget,
+    budget: &Arc<ExecutionBudget>,
     operation_prefix: String,
     parent_operation_id: Option<String>,
     capture_partial: bool,
@@ -659,10 +669,35 @@ async fn execute_request(
     initial_status: i32,
     inherited_exports: Option<BTreeSet<String>>,
     inherited_logical_cwd: Option<PathBuf>,
+    shell: &mut Language,
+    block: Option<&flint_core::Script>,
 ) -> Result<InternalExecutionOutcome, FlintError> {
-    let ast = parse(&request.script)?;
-    let filesystem =
-        crate::filesystem::FileSystem::for_execution(&request.cwd, &request.state_root)?;
+    let parsed;
+    let ast = if let Some(body) = block {
+        body
+    } else {
+        parsed = match shell.prepared.take() {
+            Some(checked) => checked,
+            None => check_profile(&request.script, shell.profile)?,
+        };
+        &parsed
+    };
+    if shell.agent() && block.is_none() {
+        let serialized = serde_json::to_vec(ast)
+            .map_err(|_| FlintError::new(ErrorCode::ExecutionFailed, "cannot encode script AST"))?;
+        shell.origin = Some(Arc::from(format!("{:x}", Sha256::digest(&serialized))));
+    }
+    let filesystem = match &shell.broker {
+        Some(broker) => broker.clone(),
+        None => {
+            let broker =
+                crate::filesystem::FileSystem::for_execution(&request.cwd, &request.state_root)?;
+            if shell.agent() {
+                shell.broker = Some(broker.clone());
+            }
+            broker
+        }
+    };
     // Parent variables seed each pipeline. Only a one-command pipeline
     // commits its command-local mutations; multi-stage members stay isolated.
     // FLINT-ENV-001: the filter marker is part of the shell's own environment
@@ -671,6 +706,21 @@ async fn execute_request(
     // an explicit request value still wins, exactly as embedded orders
     // seed -> marker -> additions.
     let mut variables = BTreeMap::from([(String::from("FLINT_ENV_FILTERED"), String::from("1"))]);
+    if block.is_some() {
+        variables.clear();
+    }
+    let mut logical_cwd = inherited_logical_cwd.unwrap_or_else(|| {
+        if shell.agent() && parent_operation_id.is_none() {
+            filesystem.logical_root().to_path_buf()
+        } else {
+            request.cwd.clone()
+        }
+    });
+    // Seed from the approved starting directory, not the host environment.
+    // Request values win. Nested frames must also preserve an explicit unset.
+    if shell.agent() && parent_operation_id.is_none() {
+        variables.insert("PWD".into(), logical_cwd.to_string_lossy().into_owned());
+    }
     variables.extend(
         request
             .environment
@@ -679,7 +729,6 @@ async fn execute_request(
     );
     let mut exports = inherited_exports.unwrap_or_else(|| variables.keys().cloned().collect());
     let mut cwd = request.cwd.clone();
-    let mut logical_cwd = inherited_logical_cwd.unwrap_or_else(|| request.cwd.clone());
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut last_code = initial_status;
@@ -690,7 +739,8 @@ async fn execute_request(
     let mut pending_exit: Option<i32> = None;
     let mut evidence = Vec::new();
     if parent_operation_id.is_none() {
-        if let Some(serde_json::Value::Object(metadata)) = services.policy.policy_metadata() {
+        if let Some(serde_json::Value::Object(mut metadata)) = services.policy.policy_metadata() {
+            metadata.insert("languageProfile".into(), shell.profile.name().into());
             let operation = OperationIdentity::new(operation_prefix.clone(), None);
             record_evidence(
                 &services,
@@ -725,7 +775,7 @@ async fn execute_request(
             if !should_run {
                 continue;
             }
-            if cancel.try_recv().is_ok() {
+            if cancel_reason.load(Ordering::Acquire) != 0 || cancel.try_recv().is_ok() {
                 return Ok(InternalExecutionOutcome {
                     result: cancellation_result(
                         id,
@@ -737,7 +787,8 @@ async fn execute_request(
                     ),
                 });
             }
-            let mut pipeline_input = Vec::new();
+            let mut pipeline_input = shell.input.remaining();
+            let mut pipeline_failure = None;
             let pipeline_cwd = cwd.clone();
             let pipeline_logical_cwd = logical_cwd.clone();
             let mut pipeline_code = 0;
@@ -748,9 +799,24 @@ async fn execute_request(
                 );
                 budget.set_active_operation(operation.clone());
                 let mut command_variables = variables.clone();
+                let mut stage_shell;
+                let stage = if pipeline.commands.len() == 1 {
+                    &mut *shell
+                } else {
+                    stage_shell = shell.clone();
+                    &mut stage_shell
+                };
                 let mut command_exports = exports.clone();
                 // One status per COMMAND, shared by every word it expands: a
                 // substitution in word one is visible to `$?` in word two
+                // Only an explicit test consumes a failure. In particular
+                // neither local/export nor assignment may mask a failed
+                // substitution under agent-shell-1 errexit.
+                let stop_on_failure = stage.errexit
+                    && !stage.tested
+                    && !pipeline.negated
+                    && index == list.rest.len()
+                    && pipeline.commands.len() == 1;
                 let mut expansion_status = ExpansionStatus {
                     current: last_code,
                     last_substitution: None,
@@ -771,6 +837,7 @@ async fn execute_request(
                     let declaration = assignment_name(&word.raw).is_some()
                         && words.first().is_some_and(|head| {
                             head.eq_ignore_ascii_case("export")
+                                || (stage.agent() && head == "local")
                                 || (head.eq_ignore_ascii_case("env")
                                     && words
                                         .iter()
@@ -778,6 +845,8 @@ async fn execute_request(
                                         .all(|word| assignment_name(word).is_some()))
                         });
                     let mut substitution = RuntimeSubstitution {
+                        shell: stage,
+                        stop_on_failure,
                         id: &id,
                         request: &request,
                         services: &services,
@@ -811,6 +880,12 @@ async fn execute_request(
                     let failure = substitution.failure;
                     let expanded = match expansion {
                         Ok(expanded) => expanded,
+                        Err(error) if language::aborted(&error) => {
+                            stderr.extend(substitution_stderr);
+                            pipeline_input.clear();
+                            pipeline_code = error.shell_exit_code.unwrap_or(1);
+                            break 'stages;
+                        }
                         Err(error) => {
                             stderr.extend(substitution_stderr);
                             if error.code == ErrorCode::CleanupFailed
@@ -848,6 +923,7 @@ async fn execute_request(
                                 if pipeline.commands.len() > 1 {
                                     pipeline_input.clear();
                                     pipeline_code = 1;
+                                    pipeline_failure = Some(pipeline_code);
                                     continue 'stages;
                                 }
                                 return Ok(required_parameter_result(
@@ -988,7 +1064,10 @@ async fn execute_request(
                 let name =
                     canonical_fetch_head(words.first().map(String::as_str).unwrap_or_default());
                 let args = words.into_iter().skip(1).collect::<Vec<_>>();
-                let external_grant = if !name.is_empty()
+                let dispatch_shell =
+                    stage.agent() && (command.compound.is_some() || stage.handles(&raw_head));
+                let external_grant = if !dispatch_shell
+                    && !name.is_empty()
                     && !FOUNDATION_BUILTINS.contains(&name.as_str())
                 {
                     if let Some(error) = head_refusal(&raw_head) {
@@ -1170,22 +1249,51 @@ async fn execute_request(
                     variables: &mut command_variables,
                     home: None,
                 };
+                let mut here_substitution = RuntimeSubstitution {
+                    shell: stage,
+                    stop_on_failure,
+                    id: &id,
+                    request: &request,
+                    services: &services,
+                    events: &events,
+                    cancel_reason: &cancel_reason,
+                    evidence: &mut evidence,
+                    budget,
+                    operation: &operation,
+                    word_index: command.words.len(),
+                    body_index: 0,
+                    cwd: &pipeline_cwd,
+                    logical_cwd: &pipeline_logical_cwd,
+                    exports: &command_exports,
+                    stderr: &mut substitution_stderr,
+                    operation_ids: &mut substitution_operation_ids,
+                    stderr_operation_ids: &mut forwarded_stderr_operation_ids,
+                    failure: None,
+                };
                 let redirections = match prepare_redirections(
                     command,
                     &mut redirect_context,
                     &pipeline_cwd,
                     &filesystem,
                     &expansion_status,
+                    &mut here_substitution,
                 )
                 .await
                 {
                     Ok(redirections) => redirections,
+                    Err(error) if language::aborted(&error) => {
+                        stderr.extend(substitution_stderr);
+                        pipeline_input.clear();
+                        pipeline_code = error.shell_exit_code.unwrap_or(1);
+                        break 'stages;
+                    }
                     Err(error) if is_required_parameter_error(&error) => {
                         stderr.extend(substitution_stderr);
                         stderr.extend_from_slice(format!("flint: {}\n", error.message).as_bytes());
                         if pipeline.commands.len() > 1 {
                             pipeline_input.clear();
                             pipeline_code = 1;
+                            pipeline_failure = Some(pipeline_code);
                             continue 'stages;
                         }
                         return Ok(required_parameter_result(
@@ -1204,6 +1312,7 @@ async fn execute_request(
                         stderr.extend_from_slice(format!("flint: {}\n", error.message).as_bytes());
                         pipeline_input.clear();
                         pipeline_code = 1;
+                        pipeline_failure = Some(1);
                         continue 'stages;
                     }
                     Err(error) => return Err(error),
@@ -1284,6 +1393,7 @@ async fn execute_request(
                         stderr.extend_from_slice(format!("flint: {}\n", error.message).as_bytes());
                         pipeline_input.clear();
                         pipeline_code = 1;
+                        pipeline_failure = Some(1);
                         continue 'stages;
                     }
                     Err(error) => return Err(error),
@@ -1294,7 +1404,97 @@ async fn execute_request(
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect();
                 let mut command_cd_logical = None;
-                let (result, command_kind) = if name.is_empty() {
+                if stage.trace && !raw_head.is_empty() {
+                    substitution_stderr
+                        .extend_from_slice(language::trace(&raw_head, &args).as_bytes());
+                }
+                let mut shell_logical = None;
+                let (result, command_kind) = if dispatch_shell {
+                    let input_override =
+                        command_index > 0 || redirections.iter().any(|r| r.fd == 0);
+                    let old_input = input_override.then(|| {
+                        std::mem::replace(&mut stage.input, language::Input::new(command_input))
+                    });
+                    let mut scope = Scope {
+                        vars: command_variables,
+                        exports: command_exports,
+                        cwd: pipeline_cwd.clone(),
+                        logical: pipeline_logical_cwd.clone(),
+                    };
+                    let broker = filesystem.with_redirected_reads(
+                        routes
+                            .files
+                            .iter()
+                            .filter(|file| file.truncate)
+                            .map(|file| file.target.path.clone()),
+                    );
+                    let outer_broker = stage.broker.replace(broker.clone());
+                    let interpreter = language::Interpreter::new(
+                        &request,
+                        &id,
+                        &services,
+                        &events,
+                        &cancel_reason,
+                        &mut cancel,
+                        &mut evidence,
+                        budget,
+                        &operation,
+                        &broker,
+                        stage,
+                        &mut scope,
+                        last_code,
+                    );
+                    let completed = Box::pin(interpreter.run(command, &raw_head, &args)).await;
+                    stage.broker = outer_broker;
+                    if let Some(old) = old_input {
+                        stage.input = old;
+                    }
+                    let output = match completed {
+                        Ok(output) => output,
+                        Err(language::Failure::Terminal(mut result)) => {
+                            // An interrupted compound never publishes prepared
+                            // files. Retain only bytes routed to visible streams.
+                            stderr.extend(substitution_stderr);
+                            for (bytes, sink) in [
+                                (&result.stdout.retained, &routes.stdout),
+                                (&result.stderr.retained, &routes.stderr),
+                            ] {
+                                match sink {
+                                    OutputSink::Stdout
+                                        if command_index + 1 == pipeline.commands.len() =>
+                                    {
+                                        stdout.extend_from_slice(bytes)
+                                    }
+                                    OutputSink::Stderr => stderr.extend_from_slice(bytes),
+                                    _ => {}
+                                }
+                            }
+                            result.stdout = OutputDescriptor::from_bytes(
+                                &stdout,
+                                request.limits.stdout_retained_bytes,
+                            );
+                            result.stderr = OutputDescriptor::from_bytes(
+                                &stderr,
+                                request.limits.stderr_retained_bytes,
+                            );
+                            evidence.append(&mut result.evidence);
+                            result.evidence = evidence;
+                            return Ok(result.into());
+                        }
+                        Err(language::Failure::Error(error)) if language::aborted(&error) => {
+                            stderr.extend(substitution_stderr);
+                            pipeline_input.clear();
+                            pipeline_code = error.shell_exit_code.unwrap_or(1);
+                            break 'stages;
+                        }
+                        Err(language::Failure::Error(error)) => return Err(error),
+                    };
+                    command_variables = scope.vars;
+                    command_exports = scope.exports;
+                    shell_logical = Some(scope.logical);
+                    budget.set_active_operation(operation.clone());
+                    (output, "builtin")
+                } else if name.is_empty() {
                     // An assignment-only command has no command of its own, so
                     // it reports the status of the last substitution that
                     // produced its value:
@@ -1307,27 +1507,8 @@ async fn execute_request(
                     // other reasons — every word expanded to nothing — lands
                     // here too, exactly as embedded's `if argv.is_empty()`.)
                     let status = expansion_status.last_substitution.unwrap_or(0);
-                    record_evidence(
-                        &services,
-                        &events,
-                        &mut evidence,
-                        budget,
-                        &operation,
-                        EvidenceEvent {
-                            execution_id: id.clone(),
-                            sequence: 0,
-                            kind: "command_finished".into(),
-                            fields: BTreeMap::from([
-                                (
-                                    "command".into(),
-                                    serde_json::Value::String("assignment".into()),
-                                ),
-                                ("kind".into(), serde_json::Value::String("builtin".into())),
-                                ("exitCode".into(), serde_json::Value::from(status)),
-                            ]),
-                        },
-                    )
-                    .await?;
+                    // As with every other stage, the common post-redirection
+                    // completion below owns this operation's single receipt.
                     (
                         BuiltinOutput {
                             stdout: Vec::new(),
@@ -1564,9 +1745,14 @@ async fn execute_request(
                                 &pipeline_logical_cwd,
                                 target,
                             );
-                            plan.logical = crate::filesystem::lexically_normalize(
-                                &filesystem.lexical(&pipeline_cwd, &plan.logical),
-                            );
+                            // A broker identity can carry a Windows verbatim prefix whose
+                            // '?' would turn an ordinary unquoted $PWD into a glob. Keep
+                            // the logical spelling; only plan.path drives physical access.
+                            if !stage.agent() || !plan.logical.is_absolute() {
+                                plan.logical = crate::filesystem::lexically_normalize(
+                                    &filesystem.lexical(&pipeline_cwd, &plan.logical),
+                                );
+                            }
                             command_cd_logical = Some(plan.logical.clone());
                             let virtual_path = target.replace('\\', "/").to_ascii_lowercase();
                             if !virtual_path.starts_with("/dev/") {
@@ -1986,15 +2172,15 @@ async fn execute_request(
                             {
                                 let invocation_operation =
                                     operation.child(format!("xargs:{batch_index}"));
-                                let result = match run_builtin_child(
-                                    &xargs_head,
-                                    &invocation,
-                                    &pipeline_cwd,
-                                    command_variables.get("HOME").map(String::as_str),
-                                    &filesystem,
-                                    &[],
-                                    None,
-                                    ChildContext {
+                                let result = match run_builtin_child(BuiltinChildInvocation {
+                                    command: &xargs_head,
+                                    invocation: &invocation,
+                                    pipeline_cwd: &pipeline_cwd,
+                                    home: command_variables.get("HOME").map(String::as_str),
+                                    filesystem: &filesystem,
+                                    input: &[],
+                                    deadline: None,
+                                    context: ChildContext {
                                         id: &id,
                                         request: &request,
                                         services: &services,
@@ -2003,7 +2189,7 @@ async fn execute_request(
                                         budget,
                                         operation: &invocation_operation,
                                     },
-                                )
+                                })
                                 .await
                                 {
                                     Ok(result) => result,
@@ -2050,15 +2236,15 @@ async fn execute_request(
                             {
                                 let invocation_operation =
                                     operation.child(format!("xargs:{batch_index}"));
-                                let result = match run_xargs_capability(
-                                    &plan.command,
-                                    &invocation,
-                                    &pipeline_cwd,
-                                    &exported_environment,
-                                    &mut cancel,
-                                    &cancel_reason,
-                                    None,
-                                    ChildContext {
+                                let result = match run_xargs_capability(XargsChildInvocation {
+                                    command: &plan.command,
+                                    args: &invocation,
+                                    cwd: &pipeline_cwd,
+                                    shell_environment: &exported_environment,
+                                    cancel: &mut cancel,
+                                    cancel_reason: &cancel_reason,
+                                    deadline: None,
+                                    context: ChildContext {
                                         id: &id,
                                         request: &request,
                                         services: &services,
@@ -2067,8 +2253,9 @@ async fn execute_request(
                                         budget,
                                         operation: &invocation_operation,
                                     },
-                                    (&filesystem, &mut routes),
-                                )
+                                    filesystem: &filesystem,
+                                    routes: &mut routes,
+                                })
                                 .await
                                 {
                                     Ok(result) => result,
@@ -2195,15 +2382,15 @@ async fn execute_request(
                             // the raw spelling.
                             let child_canonical = child_head.to_ascii_lowercase();
                             if FOUNDATION_BUILTINS.contains(&child_canonical.as_str()) {
-                                match run_builtin_child(
-                                    &child_canonical,
-                                    &child_args,
-                                    &pipeline_cwd,
-                                    overlay.get("HOME").map(String::as_str),
-                                    &filesystem,
-                                    &command_input,
-                                    None,
-                                    ChildContext {
+                                match run_builtin_child(BuiltinChildInvocation {
+                                    command: &child_canonical,
+                                    invocation: &child_args,
+                                    pipeline_cwd: &pipeline_cwd,
+                                    home: overlay.get("HOME").map(String::as_str),
+                                    filesystem: &filesystem,
+                                    input: &command_input,
+                                    deadline: None,
+                                    context: ChildContext {
                                         id: &id,
                                         request: &request,
                                         services: &services,
@@ -2212,7 +2399,7 @@ async fn execute_request(
                                         budget,
                                         operation: &operation,
                                     },
-                                )
+                                })
                                 .await
                                 {
                                     Ok(mut result) => {
@@ -2233,15 +2420,15 @@ async fn execute_request(
                             } else {
                                 // The overlay reaches external children through
                                 // the same capability path any command uses.
-                                match run_xargs_capability(
-                                    &child_canonical,
-                                    &child_args,
-                                    &pipeline_cwd,
-                                    &overlay,
-                                    &mut cancel,
-                                    &cancel_reason,
-                                    None,
-                                    ChildContext {
+                                match run_xargs_capability(XargsChildInvocation {
+                                    command: &child_canonical,
+                                    args: &child_args,
+                                    cwd: &pipeline_cwd,
+                                    shell_environment: &overlay,
+                                    cancel: &mut cancel,
+                                    cancel_reason: &cancel_reason,
+                                    deadline: None,
+                                    context: ChildContext {
                                         id: &id,
                                         request: &request,
                                         services: &services,
@@ -2250,8 +2437,9 @@ async fn execute_request(
                                         budget,
                                         operation: &operation,
                                     },
-                                    (&filesystem, &mut routes),
-                                )
+                                    filesystem: &filesystem,
+                                    routes: &mut routes,
+                                })
                                 .await
                                 {
                                     Ok(result) => result,
@@ -2357,15 +2545,15 @@ async fn execute_request(
                                 result.stderr = b"timeout: missing command operand\n".to_vec();
                                 result
                             } else if FOUNDATION_BUILTINS.contains(&head_canonical.as_str()) {
-                                match run_builtin_child(
-                                    &head_canonical,
-                                    &child_args,
-                                    &pipeline_cwd,
-                                    command_variables.get("HOME").map(String::as_str),
-                                    &filesystem,
-                                    &command_input,
-                                    effective,
-                                    ChildContext {
+                                match run_builtin_child(BuiltinChildInvocation {
+                                    command: &head_canonical,
+                                    invocation: &child_args,
+                                    pipeline_cwd: &pipeline_cwd,
+                                    home: command_variables.get("HOME").map(String::as_str),
+                                    filesystem: &filesystem,
+                                    input: &command_input,
+                                    deadline: effective,
+                                    context: ChildContext {
                                         id: &id,
                                         request: &request,
                                         services: &services,
@@ -2374,7 +2562,7 @@ async fn execute_request(
                                         budget,
                                         operation: &operation.child("timeout:child"),
                                     },
-                                )
+                                })
                                 .await
                                 {
                                     Ok(mut result) => {
@@ -2396,15 +2584,15 @@ async fn execute_request(
                                 }
                             } else {
                                 let child_operation = operation.child("timeout:child");
-                                let child = run_xargs_capability(
-                                    &head,
-                                    &child_args,
-                                    &pipeline_cwd,
-                                    &exported_environment,
-                                    &mut cancel,
-                                    &cancel_reason,
-                                    effective,
-                                    ChildContext {
+                                let child = run_xargs_capability(XargsChildInvocation {
+                                    command: &head,
+                                    args: &child_args,
+                                    cwd: &pipeline_cwd,
+                                    shell_environment: &exported_environment,
+                                    cancel: &mut cancel,
+                                    cancel_reason: &cancel_reason,
+                                    deadline: effective,
+                                    context: ChildContext {
                                         id: &id,
                                         request: &request,
                                         services: &services,
@@ -2413,8 +2601,9 @@ async fn execute_request(
                                         budget,
                                         operation: &child_operation,
                                     },
-                                    (&filesystem, &mut routes),
-                                );
+                                    filesystem: &filesystem,
+                                    routes: &mut routes,
+                                });
                                 match child.await {
                                     Ok(result) => result,
                                     Err(error) => {
@@ -2528,8 +2717,19 @@ async fn execute_request(
                     };
                     (result, "builtin")
                 };
+                if !dispatch_shell
+                    && command_index == 0
+                    && !redirections.iter().any(|r| r.fd == 0)
+                    && matches!(
+                        name.as_str(),
+                        "cat" | "wc" | "sort" | "uniq" | "rev" | "nl" | "tail" | "tee" | "xargs"
+                    )
+                    && (args.is_empty() || args.iter().any(|arg| arg == "-"))
+                {
+                    stage.input.drain();
+                }
                 let mut result = result;
-                let mut logical_cwd_after_command = None;
+                let mut logical_cwd_after_command = shell_logical;
                 // C23/D-09: a successful `cd` publishes the new directory into
                 // the shell's PWD as part of the builtin itself. The write is
                 // keyed on cd's success, not on the directory having changed:
@@ -2538,7 +2738,7 @@ async fn execute_request(
                 // embedded behaves. Nothing else writes PWD: `PWD=x` and
                 // `export PWD=x` are ordinary assignments that never move the
                 // real directory.
-                if name == "cd" && result.code == 0 {
+                if !dispatch_shell && name == "cd" && result.code == 0 {
                     command_exports.extend(["PWD".to_owned(), "OLDPWD".to_owned()]);
                     if let Some(previous_pwd) = command_variables.get("PWD").cloned() {
                         command_variables.insert(String::from("OLDPWD"), previous_pwd);
@@ -2607,7 +2807,7 @@ async fn execute_request(
                             (
                                 "command".into(),
                                 serde_json::Value::String(if name.is_empty() {
-                                    "assignment".into()
+                                    language::command_label(command).into()
                                 } else {
                                     name
                                 }),
@@ -2617,6 +2817,13 @@ async fn execute_request(
                                 serde_json::Value::String(command_kind.into()),
                             ),
                             ("exitCode".into(), serde_json::Value::from(result.code)),
+                            ("nodeId".into(), command.id.into()),
+                            (
+                                "sourceAstSha256".into(),
+                                serde_json::json!(stage.origin.as_deref()),
+                            ),
+                            ("sourceSpan".into(), serde_json::json!(command.span)),
+                            ("languageProfile".into(), stage.profile.name().into()),
                             (
                                 "stdoutBytes".into(),
                                 serde_json::Value::from(result.stdout.len()),
@@ -2674,6 +2881,9 @@ async fn execute_request(
                 pipeline_input = result.stdout;
                 stderr.extend(result.stderr);
                 pipeline_code = result.code;
+                if pipeline_code != 0 {
+                    pipeline_failure = Some(pipeline_code);
+                }
                 if pipeline.commands.len() == 1 {
                     variables = command_variables;
                     exports = command_exports;
@@ -2682,6 +2892,9 @@ async fn execute_request(
                         logical_cwd = logical;
                     }
                 }
+            }
+            if shell.pipefail && pipeline_code == 0 {
+                pipeline_code = pipeline_failure.unwrap_or(0);
             }
             stdout.extend(pipeline_input);
             last_code = if pipeline.negated {
@@ -2695,17 +2908,76 @@ async fn execute_request(
             };
             if let Some(code) = pending_exit {
                 last_code = code;
+                if shell.agent() {
+                    shell.transfer = Some(language::Transfer::Exit(code));
+                }
+                break 'lists;
+            }
+            if let Some(transfer) = shell.transfer {
+                if let language::Transfer::Exit(code)
+                | language::Transfer::Abort(code)
+                | language::Transfer::Return(code) = transfer
+                {
+                    last_code = code;
+                }
+                break 'lists;
+            }
+            if shell.errexit
+                && !shell.tested
+                && !pipeline.negated
+                && index == list.rest.len()
+                && last_code != 0
+            {
+                let boundary = OperationIdentity::new(
+                    format!("{operation_prefix}/list:{list_position}/pipeline:{index}/errexit"),
+                    parent_operation_id.clone(),
+                );
+                record_evidence(
+                    &services,
+                    &events,
+                    &mut evidence,
+                    budget,
+                    &boundary,
+                    EvidenceEvent {
+                        execution_id: id.clone(),
+                        sequence: 0,
+                        kind: "language_divergence".into(),
+                        fields: BTreeMap::from([
+                            ("id".into(), language::ERREXIT_ID.into()),
+                            ("exitCode".into(), last_code.into()),
+                        ]),
+                    },
+                )
+                .await?;
+                shell.transfer = Some(language::Transfer::Abort(last_code));
                 break 'lists;
             }
             if capture_partial {
                 budget.update_partial_output(&stdout, &stderr);
+            } else if block.is_some() {
+                if let Some(partial) = &shell.partial {
+                    let mut completed = partial
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let start = completed.0.len();
+                    completed.0.extend_from_slice(&stdout[start..]);
+                    let start = completed.1.len();
+                    completed.1.extend_from_slice(&stderr[start..]);
+                }
             }
         }
     }
     let observed = stdout.len() as u64 + stderr.len() as u64;
     // The check is against the REQUEST-wide total: nested executions already
     // debited their observed bytes while running.
-    let total_observed = budget.observed_bytes.fetch_add(observed, Ordering::Relaxed) + observed;
+    let total_observed = if block.is_some() {
+        budget
+            .observed_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(observed)
+    } else {
+        budget.observed_bytes.fetch_add(observed, Ordering::Relaxed) + observed
+    };
     if total_observed > request.limits.combined_observed_bytes {
         return Ok(InternalExecutionOutcome {
             result: failed_result_with_output_evidence(
@@ -2748,6 +3020,15 @@ async fn execute_request(
         evidence,
         runtime_error: None,
     };
+    if block.is_some() {
+        shell.completed = Some(Scope {
+            vars: variables,
+            exports,
+            cwd,
+            logical: logical_cwd,
+        });
+        return Ok(InternalExecutionOutcome { result });
+    }
     let _ = events.send(RuntimeEvent::Stdout {
         execution_id: id.clone(),
         bytes: result.stdout.retained.clone(),
@@ -2784,13 +3065,15 @@ struct SubstitutionOutput {
 }
 
 struct RuntimeSubstitution<'a> {
+    shell: &'a Language,
+    stop_on_failure: bool,
     id: &'a str,
     request: &'a ExecutionRequest,
     services: &'a RuntimeServices,
     events: &'a broadcast::Sender<RuntimeEvent>,
     cancel_reason: &'a Arc<AtomicU8>,
     evidence: &'a mut Vec<EvidenceEvent>,
-    budget: &'a ExecutionBudget,
+    budget: &'a Arc<ExecutionBudget>,
     operation: &'a OperationIdentity,
     word_index: usize,
     body_index: usize,
@@ -2804,6 +3087,15 @@ struct RuntimeSubstitution<'a> {
 }
 
 impl CommandSubstitution for RuntimeSubstitution<'_> {
+    fn positional(&self) -> &[String] {
+        &self.shell.args
+    }
+    fn nounset(&self) -> bool {
+        self.shell.nounset
+    }
+    fn option_flags(&self) -> Option<String> {
+        self.shell.flags()
+    }
     fn substitute<'a>(
         &'a mut self,
         body: &'a str,
@@ -2830,6 +3122,7 @@ impl CommandSubstitution for RuntimeSubstitution<'_> {
                 variables,
                 status,
                 self.exports,
+                self.shell,
             )
             .await
             {
@@ -2838,6 +3131,14 @@ impl CommandSubstitution for RuntimeSubstitution<'_> {
                     if !output.stderr.is_empty() {
                         self.stderr.extend(output.stderr);
                         self.stderr_operation_ids.push(output.operation_id);
+                    }
+                    if self.stop_on_failure && output.result.status != 0 {
+                        return Err(FlintError::new(
+                            ErrorCode::ExecutionFailed,
+                            "unconsumed substitution failure",
+                        )
+                        .construct(language::ERREXIT_ID)
+                        .with_shell_exit_code(output.result.status));
                     }
                     Ok(output.result)
                 }
@@ -2888,7 +3189,7 @@ async fn run_command_substitution(
     events: &broadcast::Sender<RuntimeEvent>,
     cancel_reason: &Arc<AtomicU8>,
     evidence: &mut Vec<EvidenceEvent>,
-    budget: &ExecutionBudget,
+    budget: &Arc<ExecutionBudget>,
     operation: &OperationIdentity,
     word_index: usize,
     body_index: usize,
@@ -2897,6 +3198,7 @@ async fn run_command_substitution(
     variables: &BTreeMap<String, String>,
     status: i32,
     exports: &BTreeSet<String>,
+    shell: &Language,
 ) -> Result<SubstitutionOutput, SubstitutionFailure> {
     // Nested output is CONSUMED semantically — spliced into command text
     // and forwarded as stderr — never merely presented. Its retention
@@ -2948,6 +3250,8 @@ async fn run_command_substitution(
         "{}/substitution:{word_index}:body:{body_index}",
         operation.id
     );
+    let mut child_shell = shell.clone();
+    child_shell.tested = false;
     let nested = Box::pin(execute_request(
         nested_request,
         id.to_string(),
@@ -2962,6 +3266,8 @@ async fn run_command_substitution(
         status,
         Some(exports.clone()),
         Some(logical_cwd.to_path_buf()),
+        &mut child_shell,
+        None,
     ))
     .await;
     relay_done.store(true, Ordering::Release);
@@ -3157,7 +3463,10 @@ async fn run_command_substitution(
 
 fn is_required_parameter_error(error: &FlintError) -> bool {
     error.code == ErrorCode::InvalidExpansion
-        && error.construct.as_deref() == Some("required_parameter")
+        && matches!(
+            error.construct.as_deref(),
+            Some("required_parameter" | "unbound_variable")
+        )
 }
 
 fn required_parameter_result(
@@ -3191,6 +3500,20 @@ fn required_parameter_result(
         stderr,
         evidence,
     )
+}
+
+fn error_outcome(error: &FlintError) -> ExecutionOutcome {
+    match error.code {
+        ErrorCode::PolicyDenied
+        | ErrorCode::ApprovalRequired
+        | ErrorCode::CapabilityRequired
+        | ErrorCode::CapabilityUnknown
+        | ErrorCode::NetworkDenied
+        | ErrorCode::SecretEgressDenied => ExecutionOutcome::Denied,
+        ErrorCode::TimedOut => ExecutionOutcome::TimedOut,
+        ErrorCode::Cancelled => ExecutionOutcome::Cancelled,
+        _ => ExecutionOutcome::Failed,
+    }
 }
 
 fn failed_result(
@@ -3316,8 +3639,8 @@ fn capability_resolution_name(resolution: &CapabilityResolution) -> &'static str
 ///   refused with a rewrite steer.
 /// - DOS/CMD verbs (move/ren/rename/copy/del/erase/md/dir/findstr) are owned
 ///   builtins as of C56: they dispatch through FOUNDATION_BUILTINS and never
-///   reach this classification (CD executed reference,
-///   the_cave/convergence_reference/c56/). ST's registry match is
+///   reach this classification (as in Code Dweller's executed C56 reference).
+///   Flint's registry match is
 ///   case-sensitive, so uppercase spellings (FINDSTR) stay external
 ///   candidates -- the C15-executed casing pin, kept.
 ///
@@ -3431,8 +3754,8 @@ fn unsupported_command_error(command: &str) -> Option<FlintError> {
 
     // C56: the DOS/CMD verbs (move/ren/rename/copy/del/erase/md/dir/findstr)
     // are owned builtins now -- they dispatch through FOUNDATION_BUILTINS and
-    // never reach this classification (CD executed reference,
-    // the_cave/convergence_reference/c56/).
+    // never reach this classification (as in Code Dweller's executed C56
+    // reference).
 
     let shell_form = matches!(
         command,
@@ -5553,6 +5876,30 @@ struct ChildContext<'a> {
     operation: &'a OperationIdentity,
 }
 
+struct BuiltinChildInvocation<'a> {
+    command: &'a str,
+    invocation: &'a [String],
+    pipeline_cwd: &'a Path,
+    home: Option<&'a str>,
+    filesystem: &'a crate::filesystem::FileSystem,
+    input: &'a [u8],
+    deadline: Option<std::time::Instant>,
+    context: ChildContext<'a>,
+}
+
+struct XargsChildInvocation<'a> {
+    command: &'a str,
+    args: &'a [String],
+    cwd: &'a Path,
+    shell_environment: &'a BTreeMap<String, String>,
+    cancel: &'a mut oneshot::Receiver<()>,
+    cancel_reason: &'a AtomicU8,
+    deadline: Option<std::time::Instant>,
+    context: ChildContext<'a>,
+    filesystem: &'a crate::filesystem::FileSystem,
+    routes: &'a mut OutputRoutes,
+}
+
 async fn prepare_transfer_paths(
     command: &str,
     effects: &mut BuiltinEffects,
@@ -5643,15 +5990,18 @@ async fn prepare_transfer_paths(
 }
 
 async fn run_builtin_child(
-    command: &str,
-    invocation: &[String],
-    pipeline_cwd: &Path,
-    home: Option<&str>,
-    filesystem: &crate::filesystem::FileSystem,
-    input: &[u8],
-    deadline: Option<std::time::Instant>,
-    context: ChildContext<'_>,
+    child: BuiltinChildInvocation<'_>,
 ) -> Result<BuiltinOutput, ChildRefusal> {
+    let BuiltinChildInvocation {
+        command,
+        invocation,
+        pipeline_cwd,
+        home,
+        filesystem,
+        input,
+        deadline,
+        context,
+    } = child;
     let ChildContext {
         id,
         request,
@@ -5810,15 +6160,15 @@ async fn run_builtin_child(
         for (index, args) in plan.invocations.into_iter().enumerate() {
             let child_operation = operation.child(format!("xargs:{index}"));
             let child_name = plan.command.to_ascii_lowercase();
-            let result = Box::pin(run_builtin_child(
-                &child_name,
-                &args,
+            let result = Box::pin(run_builtin_child(BuiltinChildInvocation {
+                command: &child_name,
+                invocation: &args,
                 pipeline_cwd,
                 home,
                 filesystem,
-                &[],
+                input: &[],
                 deadline,
-                ChildContext {
+                context: ChildContext {
                     id,
                     request,
                     services,
@@ -5827,7 +6177,7 @@ async fn run_builtin_child(
                     budget,
                     operation: &child_operation,
                 },
-            ))
+            }))
             .await?;
             combined.stdout.extend(result.stdout);
             combined.stderr.extend(result.stderr);
@@ -5889,16 +6239,20 @@ fn timeout_deadline(
 }
 
 async fn run_xargs_capability(
-    command: &str,
-    args: &[String],
-    cwd: &std::path::Path,
-    shell_environment: &BTreeMap<String, String>,
-    cancel: &mut oneshot::Receiver<()>,
-    cancel_reason: &AtomicU8,
-    deadline: Option<std::time::Instant>,
-    context: ChildContext<'_>,
-    redirections: (&crate::filesystem::FileSystem, &mut OutputRoutes),
+    child: XargsChildInvocation<'_>,
 ) -> Result<BuiltinOutput, FlintError> {
+    let XargsChildInvocation {
+        command,
+        args,
+        cwd,
+        shell_environment,
+        cancel,
+        cancel_reason,
+        deadline,
+        context,
+        filesystem,
+        routes,
+    } = child;
     let ChildContext {
         id: execution_id,
         request,
@@ -6045,7 +6399,6 @@ async fn run_xargs_capability(
     }
     budget.processes.fetch_add(1, Ordering::Relaxed);
     let environment = external_process_environment(shell_environment, &grant.environment);
-    let (filesystem, routes) = redirections;
     routes.open_native_redirects(filesystem, cwd)?;
     let process = crate::process::run_until(
         crate::process::ProcessSpec {
@@ -6218,9 +6571,18 @@ impl OutputRoutes {
     }
 }
 
-struct RedirectionSubstitution;
+struct RedirectionSubstitution<'a>(&'a Language);
 
-impl CommandSubstitution for RedirectionSubstitution {
+impl CommandSubstitution for RedirectionSubstitution<'_> {
+    fn positional(&self) -> &[String] {
+        &self.0.args
+    }
+    fn nounset(&self) -> bool {
+        self.0.nounset
+    }
+    fn option_flags(&self) -> Option<String> {
+        self.0.flags()
+    }
     fn substitute<'a>(
         &'a mut self,
         _body: &'a str,
@@ -6240,20 +6602,78 @@ async fn prepare_redirections(
     cwd: &Path,
     filesystem: &crate::filesystem::FileSystem,
     status: &ExpansionStatus,
+    substitute: &mut RuntimeSubstitution<'_>,
 ) -> Result<Vec<PreparedRedirection>, FlintError> {
     let mut prepared = Vec::with_capacity(command.redirections.len());
     for redirection in &command.redirections {
-        let expanded = expand_word_with(
-            &redirection.target,
-            context,
-            false,
-            &mut ExpansionStatus {
-                current: status.current,
-                last_substitution: None,
-            },
-            &mut RedirectionSubstitution,
-        )
-        .await?;
+        if matches!(
+            redirection.kind,
+            RedirectionKind::HereDoc | RedirectionKind::HereLiteral | RedirectionKind::HereString
+        ) {
+            let target = match redirection.kind {
+                RedirectionKind::HereLiteral => redirection.target.raw.clone(),
+                RedirectionKind::HereDoc => {
+                    let raw = flint_core::heredoc::prepare_body(
+                        &redirection.target.raw,
+                        flint_core::expand::dollar_expansion_end_bytes,
+                    )?;
+                    let raw = flint_core::parser::normalize_word_substitutions(&raw)?;
+                    flint_core::expand::expand_scalar(
+                        &raw,
+                        context.variables,
+                        &mut status.clone(),
+                        substitute,
+                    )
+                    .await?
+                    .0
+                }
+                RedirectionKind::HereString => {
+                    let mut value = flint_core::expand::expand_scalar(
+                        &redirection.target.raw,
+                        context.variables,
+                        &mut status.clone(),
+                        substitute,
+                    )
+                    .await?
+                    .0;
+                    value.push('\n');
+                    value
+                }
+                _ => unreachable!(),
+            };
+            prepared.push(PreparedRedirection {
+                fd: redirection.fd.unwrap_or(0),
+                kind: redirection.kind.clone(),
+                target,
+                path: None,
+            });
+            continue;
+        }
+        let mut redirect_status = ExpansionStatus {
+            current: status.current,
+            last_substitution: None,
+        };
+        let expanded = if substitute.shell.agent() {
+            // Expand to a scalar filename first. The original file-read/write
+            // decision below still applies to the exact resulting path.
+            expand_word_with(
+                &redirection.target,
+                context,
+                false,
+                &mut redirect_status,
+                substitute,
+            )
+            .await?
+        } else {
+            expand_word_with(
+                &redirection.target,
+                context,
+                false,
+                &mut redirect_status,
+                &mut RedirectionSubstitution(substitute.shell),
+            )
+            .await?
+        };
         let [target] = expanded.fields.as_slice() else {
             return Err(FlintError::new(
                 ErrorCode::InvalidExpansion,
@@ -6331,6 +6751,14 @@ fn apply_input_redirections(
     };
     for (descriptor, redirection) in redirections.iter().enumerate() {
         match redirection.kind {
+            RedirectionKind::HereDoc
+            | RedirectionKind::HereLiteral
+            | RedirectionKind::HereString
+                if redirection.fd == 0 =>
+            {
+                command_input = redirection.target.as_bytes().to_vec();
+                input_path = None;
+            }
             RedirectionKind::Read if redirection.fd == 0 => {
                 if let Some(path) = &redirection.path {
                     match filesystem.resolve_existing(cwd, path, EffectKind::Read) {
@@ -6439,7 +6867,11 @@ fn apply_input_redirections(
                     }
                 }
             }
-            RedirectionKind::Read | RedirectionKind::DuplicateInput => {
+            RedirectionKind::HereDoc
+            | RedirectionKind::HereLiteral
+            | RedirectionKind::HereString
+            | RedirectionKind::Read
+            | RedirectionKind::DuplicateInput => {
                 return Err(FlintError::new(
                     ErrorCode::UnsupportedConstruct,
                     "unsupported input descriptor",

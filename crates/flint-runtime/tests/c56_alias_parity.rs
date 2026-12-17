@@ -1,6 +1,6 @@
 //! C56: DOS/Windows alias dispatch pinned to Code Dweller's EXECUTED reference.
 //!
-//! Pinned reference: `the_cave/convergence_reference/c56/`
+//! Cases preserve Code Dweller's executed reference results.
 //! `c56_matrix.json` (15,350 B, sha256 46f0a2f0...), `observed_c56_results.json`
 //! (14,371 B, sha256 f4ea4c01...), `probe_raw_c56.txt` (6,857 B, sha256
 //! 798d8cf0...), `probe_source_insert.rs.txt` (8,014 B, sha256 7d04bd0b...).
@@ -32,6 +32,16 @@ fn request(script: String, cwd: &Path, state: &Path) -> ExecutionRequest {
         limits: ExecutionLimits::default(),
         correlation: BTreeMap::new(),
     }
+}
+
+#[cfg(windows)]
+fn copy_native_fixture(path: &Path) {
+    let system_probe = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .map(|root| root.join("System32").join("where.exe"))
+        .filter(|source| source.is_file());
+    let source = system_probe.unwrap_or_else(|| std::env::current_exe().unwrap());
+    std::fs::copy(source, path).unwrap();
 }
 
 enum Expect {
@@ -112,7 +122,11 @@ async fn check(id: &str, script: &str, expect: Expect, effects: &[EffectCheck]) 
     } else {
         "powershell"
     };
-    // An inert presence fixture, not a capability grant or a launched tool.
+    // Inert evidence: the Windows fixture is a real PE image, not text with
+    // an .exe suffix. It is never approved or executed.
+    #[cfg(windows)]
+    copy_native_fixture(&path_dir.path().join(fixture_name));
+    #[cfg(not(windows))]
     std::fs::write(path_dir.path().join(fixture_name), b"").unwrap();
     let host = LocalHost::open_with_path_entries(
         LocalHostOptions {
@@ -223,6 +237,116 @@ async fn check(id: &str, script: &str, expect: Expect, effects: &[EffectCheck]) 
             }
         }
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_host_injected_path_evidence_requires_a_native_image() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let earlier = tempfile::tempdir().unwrap();
+    let later = tempfile::tempdir().unwrap();
+    std::fs::write(earlier.path().join("bad-image.exe"), b"not an image").unwrap();
+    std::fs::write(
+        earlier.path().join("batch-probe.cmd"),
+        b"@rem inert fixture\r\n",
+    )
+    .unwrap();
+    std::fs::write(earlier.path().join("native-probe"), b"#!/bin/sh\nexit 0\n").unwrap();
+    copy_native_fixture(&later.path().join("native-probe.exe"));
+
+    let options = || LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    };
+    let host = LocalHost::open_with_path_entries(
+        options(),
+        Some(vec![earlier.path().into(), later.path().into()]),
+    )
+    .await
+    .unwrap();
+    for (head, code) in [
+        ("bad-image", ErrorCode::CapabilityUnknown),
+        ("batch-probe.cmd", ErrorCode::CapabilityUnknown),
+        ("native-probe", ErrorCode::CapabilityRequired),
+    ] {
+        let result = host
+            .runtime()
+            .execute(request(head.to_string(), workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Denied, "{head}");
+        assert_eq!(result.runtime_error.unwrap().code, code, "{head}");
+    }
+
+    // The ordinary local host still has no PATH discovery source.
+    let host = LocalHost::open(options()).await.unwrap();
+    let result = host
+        .runtime()
+        .execute(request(
+            "native-probe".to_string(),
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.runtime_error.unwrap().code,
+        ErrorCode::CapabilityUnknown
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn matching_windows_pin_is_not_ready_if_the_image_cannot_launch() {
+    use sha2::{Digest, Sha256};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let invalid = state.path().join("invalid.exe");
+    let content = b"readable but not an executable";
+    std::fs::write(&invalid, content).unwrap();
+    let registry = state.path().join("capabilities-v1.json");
+    let record = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 1,
+        "commands": {
+            "bun": { "executable": invalid, "sha256": format!("{:x}", Sha256::digest(content)) }
+        }
+    }))
+    .unwrap();
+    std::fs::write(&registry, &record).unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+
+    for command in ["which bun", "type bun"] {
+        let result = host
+            .runtime()
+            .execute(request(command.to_string(), workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.shell_exit_code, Some(1), "{command}");
+    }
+
+    let result = host
+        .runtime()
+        .execute(request(
+            "npm install".to_string(),
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.runtime_error.unwrap().code,
+        ErrorCode::CapabilityUnknown
+    );
+    assert_eq!(std::fs::read(&registry).unwrap(), record);
 }
 
 #[tokio::test]

@@ -1,6 +1,8 @@
 use crate::api::FlintRuntime;
 use crate::evidence::EvidenceEvent;
 use crate::host::*;
+#[cfg(windows)]
+use crate::process::windows::windows_pinned_native;
 use async_trait::async_trait;
 use flint_core::FlintError;
 use serde_json::Value;
@@ -87,9 +89,16 @@ impl LocalHost {
             lock: Mutex::new(()),
         });
         let events = event_tee.unwrap_or_else(|| Arc::new(LocalEventSink));
-        let policy: Arc<dyn PolicyEngine> = configured_policy.unwrap_or_else(||
-            Arc::new(LocalPolicy { workspace: workspace.clone(), contained }));
-        let resolver = Arc::new(LocalCapabilities { capabilities, path_entries });
+        let policy: Arc<dyn PolicyEngine> = configured_policy.unwrap_or_else(|| {
+            Arc::new(LocalPolicy {
+                workspace: workspace.clone(),
+                contained,
+            })
+        });
+        let resolver = Arc::new(LocalCapabilities {
+            capabilities,
+            path_entries,
+        });
         let mutations = Arc::new(LocalMutationSink);
         let runtime = FlintRuntime::builder()
             .policy_engine(policy)
@@ -101,7 +110,9 @@ impl LocalHost {
             // project-evidence walk is bounded to it. Standalone expresses no user
             // intent of its own, so that half stays `None` and the canonical
             // preference applies unless the embedding host overrides it.
-            .preference(crate::preference::PreferenceContext::none().with_workspace_root(&workspace))
+            .preference(
+                crate::preference::PreferenceContext::none().with_workspace_root(&workspace),
+            )
             .build()
             .map_err(|e| {
                 FlintError::new(
@@ -148,96 +159,99 @@ fn load_capabilities(path: &Path) -> Result<BTreeMap<String, CapabilityGrant>, F
     let commands = object
         .get("commands")
         .and_then(Value::as_object)
-        .ok_or_else(|| FlintError::new(flint_core::ErrorCode::InternalError, "capability commands must be an object"))?;
+        .ok_or_else(|| {
+            FlintError::new(
+                flint_core::ErrorCode::InternalError,
+                "capability commands must be an object",
+            )
+        })?;
     let mut result = BTreeMap::new();
     for (name, item) in commands {
-            let item = item.as_object().ok_or_else(|| {
+        let item = item.as_object().ok_or_else(|| {
+            FlintError::new(
+                flint_core::ErrorCode::InternalError,
+                "capability entry must be an object",
+            )
+        })?;
+        if item
+            .keys()
+            .any(|key| key != "executable" && key != "sha256" && key != "environment")
+        {
+            return Err(FlintError::new(
+                flint_core::ErrorCode::InternalError,
+                "unknown capability field",
+            ));
+        }
+        let executable = PathBuf::from(item.get("executable").and_then(Value::as_str).ok_or_else(
+            || {
                 FlintError::new(
                     flint_core::ErrorCode::InternalError,
-                    "capability entry must be an object",
+                    "capability executable missing",
                 )
-            })?;
-            if item
-                .keys()
-                .any(|key| key != "executable" && key != "sha256" && key != "environment")
-            {
+            },
+        )?);
+        if !executable.is_absolute() {
+            return Err(FlintError::new(
+                flint_core::ErrorCode::InvalidPath,
+                "capability executable must be absolute",
+            ));
+        }
+        let sha256 = item
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                FlintError::new(
+                    flint_core::ErrorCode::InternalError,
+                    "capability digest missing",
+                )
+            })?
+            .to_string();
+        if sha256.len() != 64
+            || !sha256
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
+            return Err(FlintError::new(
+                flint_core::ErrorCode::InternalError,
+                "capability digest must be lowercase SHA-256",
+            ));
+        }
+        let environment = match item.get("environment") {
+            None => BTreeMap::new(),
+            Some(Value::Object(values)) => values
+                .iter()
+                .map(|(key, value)| {
+                    value
+                        .as_str()
+                        .map(|value| (key.clone(), value.to_string()))
+                        .ok_or_else(|| {
+                            FlintError::new(
+                                flint_core::ErrorCode::InternalError,
+                                "capability environment values must be strings",
+                            )
+                        })
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => {
                 return Err(FlintError::new(
                     flint_core::ErrorCode::InternalError,
-                    "unknown capability field",
-                ));
+                    "capability environment must be an object",
+                ))
             }
-            let executable = PathBuf::from(
-                item.get("executable")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        FlintError::new(
-                            flint_core::ErrorCode::InternalError,
-                            "capability executable missing",
-                        )
-                    })?,
-            );
-            if !executable.is_absolute() {
-                return Err(FlintError::new(
-                    flint_core::ErrorCode::InvalidPath,
-                    "capability executable must be absolute",
-                ));
-            }
-            let sha256 = item
-                .get("sha256")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    FlintError::new(
-                        flint_core::ErrorCode::InternalError,
-                        "capability digest missing",
-                    )
-                })?
-                .to_string();
-            if sha256.len() != 64
-                || !sha256
-                    .bytes()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-            {
-                return Err(FlintError::new(
-                    flint_core::ErrorCode::InternalError,
-                    "capability digest must be lowercase SHA-256",
-                ));
-            }
-            let environment = match item.get("environment") {
-                None => BTreeMap::new(),
-                Some(Value::Object(values)) => values
-                    .iter()
-                    .map(|(key, value)| {
-                        value
-                            .as_str()
-                            .map(|value| (key.clone(), value.to_string()))
-                            .ok_or_else(|| {
-                                FlintError::new(
-                                    flint_core::ErrorCode::InternalError,
-                                    "capability environment values must be strings",
-                                )
-                            })
-                    })
-                    .collect::<Result<_, _>>()?,
-                Some(_) => {
-                    return Err(FlintError::new(
-                        flint_core::ErrorCode::InternalError,
-                        "capability environment must be an object",
-                    ))
-                }
-            };
-            // C56 supplement (receipt a9eaff0b): grant keys canonicalize to
-            // lowercase at load time, matching CD's canonicalized manifest
-            // resolution; the grant's  keeps the authored spelling
-            // for evidence.
-            result.insert(
-                name.to_ascii_lowercase(),
-                CapabilityGrant {
-                    command: name.clone(),
-                    executable,
-                    sha256,
-                    environment,
-                },
-            );
+        };
+        // C56 supplement (receipt a9eaff0b): grant keys canonicalize to
+        // lowercase at load time, matching CD's canonicalized manifest
+        // resolution; the grant's  keeps the authored spelling
+        // for evidence.
+        result.insert(
+            name.to_ascii_lowercase(),
+            CapabilityGrant {
+                command: name.clone(),
+                executable,
+                sha256,
+                environment,
+            },
+        );
     }
     Ok(result)
 }
@@ -258,9 +272,9 @@ impl PolicyEngine for LocalPolicy {
             // runtime rule. The runtime authorizes the exact operand path a
             // command declares and its filesystem enforces exactly those
             // granted effect boundaries; undeclared effects still refuse as
-            // IoDenied. `open` builds this permissive reference host (CD WS-0
-            // parity); `open_contained` builds a containing host for callers
-            // that require the workspace boundary at the host layer.
+            // IoDenied. `open` builds this permissive reference host;
+            // `open_contained` builds a containing host for callers that
+            // require the workspace boundary at the host layer.
             AuthorizationRequest::FileRead { path, .. }
             | AuthorizationRequest::FileWrite { path, .. }
             | AuthorizationRequest::FileDelete { path, .. } => {
@@ -329,12 +343,17 @@ impl CapabilityResolver for LocalCapabilities {
             .unwrap_or(CapabilityResolution::Unknown))
     }
 
-    /// C15: a plain map lookup, used to decide whether a preference row's
-    /// destination is actionable without recording a capability request.
+    /// C15: check whether a preference destination is actionable without
+    /// requesting a capability. Windows readiness requires the matching pin
+    /// to name a native application; the grant map itself is unchanged.
     fn probe(&self, command: &str) -> CapabilityProbe {
-        // C56 supplement: the grant lookup is case-insensitive, matching CD's
-        // canonicalized manifest resolution.
-        if self.capabilities.contains_key(&command.to_ascii_lowercase()) {
+        #[cfg(windows)]
+        let ready = self.approved_executable_path(command).is_some();
+        #[cfg(not(windows))]
+        let ready = self
+            .capabilities
+            .contains_key(&command.to_ascii_lowercase());
+        if ready {
             CapabilityProbe::Granted
         } else {
             CapabilityProbe::Unknown
@@ -342,15 +361,18 @@ impl CapabilityResolver for LocalCapabilities {
     }
 
     fn approved_executable_path(&self, command: &str) -> Option<std::path::PathBuf> {
-        self.capabilities
-            .get(&command.to_ascii_lowercase())
-            .filter(|grant| crate::api::verify_capability_digest(grant).is_ok())
-            .map(|grant| grant.executable.clone())
+        let grant = self.capabilities.get(&command.to_ascii_lowercase())?;
+        crate::api::verify_capability_digest(grant).ok()?;
+        #[cfg(windows)]
+        if !windows_pinned_native(&grant.executable) {
+            return None;
+        }
+        Some(grant.executable.clone())
     }
 
     /// C56: the real PATH search. A bare command name (never a path) is
     /// looked up in every HOST-PROVIDED PATH directory, with the platform
-    /// executable suffix tried as well; the first hit wins. This mirrors
+    /// executable suffix tried as well; the first eligible hit wins. This mirrors
     /// CD's manifest resolution, whose host-provided PATH evidence is what
     /// makes an ungranted `powershell` CapabilityRequired while `cls` stays
     /// honestly unknown (C56 g3/g5). The ambient process PATH is never
@@ -361,15 +383,15 @@ impl CapabilityResolver for LocalCapabilities {
         if command.is_empty() || command.contains(['\\', '/']) {
             return None;
         }
-        let entries = self.path_entries.clone().unwrap_or_default();
+        let entries = self.path_entries.as_deref()?;
         for dir in entries {
             let direct = dir.join(command);
-            if direct.is_file() {
+            if executable_path_evidence(&direct) {
                 return Some(direct);
             }
-            if cfg!(windows) {
+            if cfg!(windows) && Path::new(command).extension().is_none() {
                 let suffixed = dir.join(format!("{command}.exe"));
-                if suffixed.is_file() {
+                if executable_path_evidence(&suffixed) {
                     return Some(suffixed);
                 }
             }
@@ -377,6 +399,18 @@ impl CapabilityResolver for LocalCapabilities {
         None
     }
 }
+
+fn executable_path_evidence(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows_pinned_native(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path.is_file()
+    }
+}
+
 struct LocalEvidenceSink {
     path: PathBuf,
     lock: Mutex<()>,
@@ -389,11 +423,10 @@ impl EvidenceSink for LocalEvidenceSink {
             code: "internal_error".into(),
             message: e.to_string(),
         })?;
-        crate::filesystem::append_host_line(&self.path, &line)
-            .map_err(|e| HostError {
-                code: "io_denied".into(),
-                message: e.to_string(),
-            })
+        crate::filesystem::append_host_line(&self.path, &line).map_err(|e| HostError {
+            code: "io_denied".into(),
+            message: e.to_string(),
+        })
     }
 }
 struct LocalEventSink;

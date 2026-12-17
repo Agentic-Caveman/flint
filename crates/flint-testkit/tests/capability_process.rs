@@ -423,8 +423,10 @@ async fn real_installed_external_capabilities() {
 
     let host = host(workspace.path(), state.path()).await;
     let mut environment = BTreeMap::new();
-    if let Some(path) = std::env::var_os("PATH") {
-        environment.insert("PATH".into(), path.to_string_lossy().into_owned());
+    for name in ["PATH", "SYSTEMROOT"] {
+        if let Some(value) = std::env::var_os(name) {
+            environment.insert(name.into(), value.to_string_lossy().into_owned());
+        }
     }
 
     for (name, executable) in [("ruff", ruff), ("pip", pip)] {

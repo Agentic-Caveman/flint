@@ -49,11 +49,18 @@ fn request(script: &str, cwd: &Path, state_root: &Path) -> ExecutionRequest {
 async fn run(script: &str) -> flint_runtime::ExecutionResult {
     let (host, workspace, state) = host().await;
     host.runtime()
-        .execute(request(
-            script,
-            workspace.path(),
-            state.path(),
-        ))
+        .execute(request(script, workspace.path(), state.path()))
+        .await
+        .unwrap()
+}
+
+async fn run_foundation(script: &str) -> flint_runtime::ExecutionResult {
+    let (host, workspace, state) = host().await;
+    host.runtime()
+        .execute_profile(
+            request(script, workspace.path(), state.path()),
+            flint_core::LanguageProfile::Foundation,
+        )
         .await
         .unwrap()
 }
@@ -182,7 +189,7 @@ async fn substitution_can_supply_the_command_name() {
 async fn single_quotes_and_escapes_suppress_substitution() {
     let result = run(r"echo '$(printf x)'").await;
     assert_eq!(stdout(&result), "$(printf x)\n");
-    let result = run(r"echo \$(printf x)").await;
+    let result = run_foundation(r"echo \$(printf x)").await;
     assert_eq!(stdout(&result), "$(printf x)\n");
     let result = run(r#"echo "\$(printf x)""#).await;
     assert_eq!(stdout(&result), "$(printf x)\n");
@@ -199,7 +206,10 @@ async fn unclosed_substitution_refuses_the_execution() {
         .await
         .expect("pre-dispatch parse refusal is returned in the execution envelope");
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
-    assert_eq!(result.runtime_error.as_ref().unwrap().code, ErrorCode::ParseError);
+    assert_eq!(
+        result.runtime_error.as_ref().unwrap().code,
+        ErrorCode::ParseError
+    );
     assert_eq!(result.evidence.len(), 1);
     assert_eq!(result.evidence[0].kind, "execution_failed");
     assert!(!result.evidence[0].fields["operationId"].is_null());
@@ -207,7 +217,7 @@ async fn unclosed_substitution_refuses_the_execution() {
 
 #[tokio::test]
 async fn redirection_targets_refuse_substitution() {
-    let result = run(r"echo hi > $(printf f)").await;
+    let result = run_foundation(r"echo hi > $(printf f)").await;
     let error = result.runtime_error.expect("structured refusal");
     assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
     assert_eq!(error.message, "command substitution in redirection targets");
@@ -217,7 +227,7 @@ async fn redirection_targets_refuse_substitution() {
 async fn unsupported_inner_construct_refuses_the_outer_command() {
     // The inner body is parsed with the same grammar: control flow stays
     // outside the language, even wrapped in a substitution.
-    let result = run("echo $(if true; then echo x; fi)").await;
+    let result = run_foundation("echo $(if true; then echo x; fi)").await;
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
     let error = result.runtime_error.as_ref().expect("structured refusal");
     assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
@@ -251,8 +261,10 @@ async fn inner_commands_leave_evidence_in_the_outer_run() {
     let mut sorted = sequences.clone();
     sorted.sort_unstable();
     assert_eq!(sequences, sorted, "evidence sequence stays monotonic");
-    assert!(result.evidence.iter().all(|event| event.execution_id
-        == result.execution_id));
+    assert!(result
+        .evidence
+        .iter()
+        .all(|event| event.execution_id == result.execution_id));
 }
 
 #[tokio::test]
@@ -275,7 +287,10 @@ async fn c18_operation_identity_and_tiny_retention_preserve_nested_pipeline_sema
     assert!(workspace.path().join("marker").exists());
     assert_eq!(result.stdout.retained, b"in");
     assert_eq!(result.stdout.observed_bytes, 5);
-    assert_eq!(result.stdout.sha256, format!("{:x}", Sha256::digest(b"inner")));
+    assert_eq!(
+        result.stdout.sha256,
+        format!("{:x}", Sha256::digest(b"inner"))
+    );
     assert!(result.stdout.truncated);
 
     let commands: Vec<_> = result
@@ -289,7 +304,10 @@ async fn c18_operation_identity_and_tiny_retention_preserve_nested_pipeline_sema
         .collect();
     assert_eq!(command_names, ["touch", "printf", "printf", "cat"]);
 
-    assert!(result.evidence.iter().all(|event| event.execution_id == result.execution_id));
+    assert!(result
+        .evidence
+        .iter()
+        .all(|event| event.execution_id == result.execution_id));
     assert!(result.evidence.iter().all(|event| {
         event.fields["operationId"]
             .as_str()
@@ -300,17 +318,32 @@ async fn c18_operation_identity_and_tiny_retention_preserve_nested_pipeline_sema
         .iter()
         .find(|event| event.kind == "substitution_completed")
         .expect("the captured substitution has an explicit completion record");
-    assert_eq!(commands[1].fields["parentOperationId"], substitution.fields["operationId"]);
-    assert_eq!(substitution.fields["parentOperationId"], commands[2].fields["operationId"]);
+    assert_eq!(
+        commands[1].fields["parentOperationId"],
+        substitution.fields["operationId"]
+    );
+    assert_eq!(
+        substitution.fields["parentOperationId"],
+        commands[2].fields["operationId"]
+    );
     assert_eq!(
         commands[2].fields["consumedSubstitutionOperationIds"],
         serde_json::json!([substitution.fields["operationId"]])
     );
-    assert_eq!(commands[2].fields["forwardedStderrOperationIds"], serde_json::json!([]));
+    assert_eq!(
+        commands[2].fields["forwardedStderrOperationIds"],
+        serde_json::json!([])
+    );
     assert_eq!(commands[2].fields["stdoutSha256"], result.stdout.sha256);
     assert_eq!(commands[3].fields["stdoutSha256"], result.stdout.sha256);
-    assert_ne!(commands[0].fields["operationId"], commands[1].fields["operationId"]);
-    assert_ne!(commands[2].fields["operationId"], commands[3].fields["operationId"]);
+    assert_ne!(
+        commands[0].fields["operationId"],
+        commands[1].fields["operationId"]
+    );
+    assert_ne!(
+        commands[2].fields["operationId"],
+        commands[3].fields["operationId"]
+    );
 }
 
 #[tokio::test]
@@ -327,11 +360,17 @@ async fn c18_fatal_nested_expansion_keeps_partial_output_and_prior_effect_eviden
     let result = host.runtime().execute(execution).await.unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
     assert_eq!(result.shell_exit_code, None);
-    assert_eq!(result.runtime_error.as_ref().unwrap().code, ErrorCode::ArithmeticError);
+    assert_eq!(
+        result.runtime_error.as_ref().unwrap().code,
+        ErrorCode::ArithmeticError
+    );
     assert!(workspace.path().join("marker").exists());
     assert_eq!(result.stdout.retained, b"be");
     assert_eq!(result.stdout.observed_bytes, 10);
-    assert_eq!(result.stdout.sha256, format!("{:x}", Sha256::digest(b"before\nok\n")));
+    assert_eq!(
+        result.stdout.sha256,
+        format!("{:x}", Sha256::digest(b"before\nok\n"))
+    );
 
     let completed: Vec<_> = result
         .evidence
@@ -341,8 +380,14 @@ async fn c18_fatal_nested_expansion_keeps_partial_output_and_prior_effect_eviden
         .collect();
     assert_eq!(completed, ["touch", "echo", "printf", "echo"]);
     assert_eq!(result.evidence.last().unwrap().kind, "execution_failed");
-    assert!(result.evidence.iter().all(|event| !event.fields["operationId"].is_null()));
-    assert_eq!(result.runtime_error.as_ref().unwrap().cleanup_complete, Some(true));
+    assert!(result
+        .evidence
+        .iter()
+        .all(|event| !event.fields["operationId"].is_null()));
+    assert_eq!(
+        result.runtime_error.as_ref().unwrap().cleanup_complete,
+        Some(true)
+    );
 }
 
 #[tokio::test]
@@ -350,13 +395,19 @@ async fn c18_pre_dispatch_refusal_returns_an_identified_terminal_result() {
     let (host, workspace, state) = host().await;
     let result = host
         .runtime()
-        .execute(request("if true; then echo no; fi", workspace.path(), state.path()))
+        .execute_profile(
+            request("if true; then echo no; fi", workspace.path(), state.path()),
+            flint_core::LanguageProfile::Foundation,
+        )
         .await
         .expect("pre-dispatch refusal is represented by the authoritative result");
 
     assert!(!result.execution_id.is_empty());
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
-    assert_eq!(result.runtime_error.as_ref().unwrap().code, ErrorCode::UnsupportedConstruct);
+    assert_eq!(
+        result.runtime_error.as_ref().unwrap().code,
+        ErrorCode::UnsupportedConstruct
+    );
     assert_eq!(result.stdout.observed_bytes, 0);
     assert_eq!(result.stderr.observed_bytes, 0);
     assert_eq!(result.evidence.len(), 1);
@@ -376,12 +427,21 @@ async fn c18_pipeline_refusal_keeps_prior_output_and_resolution_identity() {
 
     let result = host.runtime().execute(execution).await.unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Denied);
-    assert_eq!(result.runtime_error.as_ref().unwrap().code, ErrorCode::CapabilityUnknown);
-    assert_eq!(result.runtime_error.as_ref().unwrap().cleanup_complete, Some(true));
+    assert_eq!(
+        result.runtime_error.as_ref().unwrap().code,
+        ErrorCode::CapabilityUnknown
+    );
+    assert_eq!(
+        result.runtime_error.as_ref().unwrap().cleanup_complete,
+        Some(true)
+    );
     assert!(workspace.path().join("marker").exists());
     assert_eq!(result.stdout.retained, b"bef");
     assert_eq!(result.stdout.observed_bytes, 7);
-    assert_eq!(result.stdout.sha256, format!("{:x}", Sha256::digest(b"before\n")));
+    assert_eq!(
+        result.stdout.sha256,
+        format!("{:x}", Sha256::digest(b"before\n"))
+    );
 
     let resolution = result
         .evidence
@@ -398,7 +458,10 @@ async fn c18_pipeline_refusal_keeps_prior_output_and_resolution_identity() {
         .collect();
     assert_eq!(completed, ["touch", "echo", "printf"]);
     assert!(!completed.contains(&"frobnicate-3000"));
-    assert!(result.evidence.iter().any(|event| event.kind == "execution_denied"));
+    assert!(result
+        .evidence
+        .iter()
+        .any(|event| event.kind == "execution_denied"));
 }
 
 #[tokio::test]
@@ -474,7 +537,12 @@ async fn c18_evidence_sink_failure_returns_only_persisted_records() {
         .unwrap();
 
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
-    assert!(result.runtime_error.as_ref().unwrap().message.contains("evidence persistence unavailable"));
+    assert!(result
+        .runtime_error
+        .as_ref()
+        .unwrap()
+        .message
+        .contains("evidence persistence unavailable"));
     assert_eq!(result.stdout.retained, b"prior\n");
     assert!(!workspace.path().join("must-not-run").exists());
     let persisted = persisted.lock().unwrap().clone();
@@ -518,12 +586,11 @@ async fn nested_observed_bytes_debit_the_request_budget() {
     std::fs::write(workspace.path().join("f.txt"), "x".repeat(90)).unwrap();
     // Nested `cat` observes 90 bytes; the outer `echo` re-emits 91. The
     // request-wide total is 181 — no fresh budget for work inside $().
-    let limits = ExecutionLimits { combined_observed_bytes: 100, ..ExecutionLimits::default() };
-    let mut execution = request(
-        r#"echo "$(cat f.txt)""#,
-        workspace.path(),
-        state.path(),
-    );
+    let limits = ExecutionLimits {
+        combined_observed_bytes: 100,
+        ..ExecutionLimits::default()
+    };
+    let mut execution = request(r#"echo "$(cat f.txt)""#, workspace.path(), state.path());
     execution.limits = limits;
     let result = host.runtime().execute(execution).await.unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
@@ -536,12 +603,11 @@ async fn observed_budget_boundary_counts_nested_and_outer_together() {
     let (host, workspace, state) = host().await;
     std::fs::write(workspace.path().join("f.txt"), "x".repeat(90)).unwrap();
     let make = |budget: u64| {
-        let limits = ExecutionLimits { combined_observed_bytes: budget, ..ExecutionLimits::default() };
-        let mut execution = request(
-            r#"echo "$(cat f.txt)""#,
-            workspace.path(),
-            state.path(),
-        );
+        let limits = ExecutionLimits {
+            combined_observed_bytes: budget,
+            ..ExecutionLimits::default()
+        };
+        let mut execution = request(r#"echo "$(cat f.txt)""#, workspace.path(), state.path());
         execution.limits = limits;
         execution
     };
@@ -637,8 +703,10 @@ async fn mutation_epochs_are_request_wide_and_monotonic() {
     // unique per mutation batch.
     let epochs: Vec<u64> = events.iter().map(|event| event.epoch).collect();
     assert_eq!(epochs, vec![1, 2, 3]);
-    let mut operation_ids: Vec<&str> =
-        events.iter().map(|event| event.operation_id.as_str()).collect();
+    let mut operation_ids: Vec<&str> = events
+        .iter()
+        .map(|event| event.operation_id.as_str())
+        .collect();
     operation_ids.sort_unstable();
     operation_ids.dedup();
     assert_eq!(operation_ids.len(), 3);
@@ -727,8 +795,18 @@ async fn evidence_sequences_agree_across_result_sink_and_events() {
 
     let expected: Vec<u64> = (1..=8).collect();
     let returned: Vec<u64> = result.evidence.iter().map(|event| event.sequence).collect();
-    let sink: Vec<u64> = persisted.lock().unwrap().iter().map(|event| event.sequence).collect();
-    let events: Vec<u64> = emitted.lock().unwrap().iter().map(|event| event.sequence).collect();
+    let sink: Vec<u64> = persisted
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|event| event.sequence)
+        .collect();
+    let events: Vec<u64> = emitted
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|event| event.sequence)
+        .collect();
 
     assert_eq!(returned, expected, "result.evidence must be 1..=6 in order");
     assert_eq!(
@@ -793,7 +871,10 @@ async fn policy_denial_inside_a_substitution_denies_the_whole_command() {
     struct NeverAsked;
     #[async_trait]
     impl CapabilityResolver for NeverAsked {
-        async fn resolve(&self, _request: CapabilityRequest) -> Result<CapabilityResolution, HostError> {
+        async fn resolve(
+            &self,
+            _request: CapabilityRequest,
+        ) -> Result<CapabilityResolution, HostError> {
             Ok(CapabilityResolution::Unknown)
         }
     }
@@ -839,7 +920,10 @@ async fn policy_denial_inside_a_substitution_denies_the_whole_command() {
     // execution, no substituted output.
     assert_eq!(result.outcome, ExecutionOutcome::Denied);
     assert_eq!(stdout(&result), "");
-    let error = result.runtime_error.as_ref().expect("denial carries the reason");
+    let error = result
+        .runtime_error
+        .as_ref()
+        .expect("denial carries the reason");
     assert_eq!(error.code, ErrorCode::PolicyDenied);
 }
 

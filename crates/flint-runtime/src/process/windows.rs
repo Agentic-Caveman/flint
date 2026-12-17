@@ -30,6 +30,52 @@ use windows_sys::Win32::System::Threading::{
 
 pub const OWNERSHIP_INVARIANT: &str = "every spawned child belongs to the Flint-owned Job Object";
 
+// The Standalone Windows process route gives CreateProcessW an exact
+// application filename. Recognize native images, not shell associations,
+// PATHEXT wrappers, or execution aliases. This is advice only: it does not
+// launch, change a grant, or replace spawn-time OS/policy/digest checks.
+#[cfg(windows)]
+pub(crate) fn windows_pinned_native(path: &std::path::Path) -> bool {
+    use std::{fs, os::windows::fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{GetBinaryTypeW, FILE_ATTRIBUTE_REPARSE_POINT};
+
+    if !path.is_absolute()
+        || path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("cmd")
+                || ext.eq_ignore_ascii_case("bat")
+                || ext.eq_ignore_ascii_case("ps1")
+        })
+    {
+        return false;
+    }
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && !metadata.file_type().is_symlink()
+    {
+        return false;
+    }
+    if !path.is_file() {
+        return false;
+    }
+    let mut magic = [0u8; 2];
+    if fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_err()
+        || &magic != b"MZ"
+    {
+        return false;
+    }
+    let filename: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut kind = 0;
+    // SAFETY: filename is NUL-terminated and both it and the output pointer
+    // are valid for this call. GetBinaryTypeW only inspects the image.
+    // Ownership invariant: both filename and the writable output slot outlive the call.
+    (unsafe { GetBinaryTypeW(filename.as_ptr(), &mut kind) }) != 0 && matches!(kind, 0 | 6)
+    // SCS_32BIT_BINARY / SCS_64BIT_BINARY
+}
+
 pub(crate) fn publish_file(
     source: &[u16],
     destination: &[u16],
@@ -189,11 +235,11 @@ pub async fn run(
     // removes the entry on every completion path, so a finished child is
     // never signalable and a recycled pid is never mistaken for a live one.
     // Ownership invariant: `spawned.process` is the live HANDLE uniquely owned by `spawned`; GetProcessId only reads it.
-    let pid = unsafe { windows_sys::Win32::System::Threading::GetProcessId(spawned.process as HANDLE) };
+    let pid =
+        unsafe { windows_sys::Win32::System::Threading::GetProcessId(spawned.process as HANDLE) };
     let _registration = super::registry::Registration::new(
         pid,
-        spec
-            .executable
+        spec.executable
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default(),

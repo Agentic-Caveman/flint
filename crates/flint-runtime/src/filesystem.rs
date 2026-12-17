@@ -1,5 +1,5 @@
-use flint_core::{ErrorCode, FlintError, IoFailure, Steer};
 use crate::archive::ArchiveEntry;
+use flint_core::{ErrorCode, FlintError, IoFailure, Steer};
 use std::borrow::Cow;
 #[cfg(windows)]
 use std::ffi::OsStr;
@@ -279,7 +279,10 @@ fn windows_filesystem_wide(path: &Path) -> io::Result<Vec<u16>> {
 
     let raw = path.as_os_str().encode_wide().collect::<Vec<_>>();
     if raw.contains(&0) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in filesystem path"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NUL in filesystem path",
+        ));
     }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -305,7 +308,10 @@ fn windows_filesystem_wide(path: &Path) -> io::Result<Vec<u16>> {
                 "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
             ) || ["COM", "LPT"].iter().any(|prefix| {
                 stem.strip_prefix(*prefix).is_some_and(|suffix| {
-                    matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+                    matches!(
+                        suffix,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
                 })
             });
             if units.last().is_some_and(|unit| *unit == 32 || *unit == 46)
@@ -382,9 +388,11 @@ fn windows_component_equal(left: &OsStr, right: &OsStr) -> bool {
     crate::process::windows_ordinal_equal(&left, &right)
 }
 
-fn output_write_lock(path: &Path) -> Arc<Mutex<()>> {
-    type OutputWriteLock = Mutex<()>;
-    static LOCKS: OnceLock<Mutex<Vec<(PathBuf, Weak<OutputWriteLock>)>>> = OnceLock::new();
+type OutputWriteLock = Mutex<()>;
+type OutputWriteLockRegistry = Mutex<Vec<(PathBuf, Weak<OutputWriteLock>)>>;
+
+fn output_write_lock(path: &Path) -> Arc<OutputWriteLock> {
+    static LOCKS: OnceLock<OutputWriteLockRegistry> = OnceLock::new();
     let mut locks = LOCKS
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
@@ -413,13 +421,28 @@ pub(crate) fn canonicalize_or_create(path: &Path) -> Result<PathBuf, std::io::Er
 
 pub(crate) fn canonicalize_for_create(path: &Path) -> Result<PathBuf, std::io::Error> {
     let path = filesystem_spelling(path);
-    let candidate = if path.is_absolute() { path.into_owned() } else { std::env::current_dir()?.join(path) };
-    if candidate.exists() { return fs::canonicalize(candidate); }
+    let candidate = if path.is_absolute() {
+        path.into_owned()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if candidate.exists() {
+        return fs::canonicalize(candidate);
+    }
     let mut ancestor = candidate.as_path();
     while !ancestor.exists() {
-        ancestor = ancestor.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no existing ancestor"))?;
+        ancestor = ancestor.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path has no existing ancestor",
+            )
+        })?;
     }
-    Ok(fs::canonicalize(ancestor)?.join(candidate.strip_prefix(ancestor).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?))
+    Ok(fs::canonicalize(ancestor)?.join(
+        candidate
+            .strip_prefix(ancestor)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?,
+    ))
 }
 
 pub(crate) fn create_host_directory(path: &Path) -> Result<(), std::io::Error> {
@@ -457,20 +480,39 @@ impl FileSystem {
     pub fn new(root: &Path) -> Result<Self, FlintError> {
         let spelling = filesystem_spelling(root);
         let root = spelling.as_ref();
-        let lexical_root = lexically_normalize(&if root.is_absolute() { root.to_path_buf() } else { std::env::current_dir().map_err(io_error)?.join(root) });
+        let lexical_root = lexically_normalize(&if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::env::current_dir().map_err(io_error)?.join(root)
+        });
         let root = fs::canonicalize(root).map_err(io_error)?;
-        Ok(Self { root, lexical_root, protected_state: None, granted: Arc::new(Mutex::new(Vec::new())), redirected_reads: Vec::new() })
+        Ok(Self {
+            root,
+            lexical_root,
+            protected_state: None,
+            granted: Arc::new(Mutex::new(Vec::new())),
+            redirected_reads: Vec::new(),
+        })
     }
 
     /// Command effects cannot administer runtime-owned state.
     pub(crate) fn for_execution(root: &Path, state: &Path) -> Result<Self, FlintError> {
         let mut broker = Self::new(root)?;
-        broker.protected_state = Some(lexically_normalize(&canonicalize_for_create(state).map_err(io_error)?));
+        broker.protected_state = Some(lexically_normalize(
+            &canonicalize_for_create(state).map_err(io_error)?,
+        ));
         broker.recover_redirect_outputs();
         Ok(broker)
     }
 
-    pub fn root(&self) -> &Path { &self.root }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Original absolute workspace spelling for shell display only.
+    pub(crate) fn logical_root(&self) -> &Path {
+        &self.lexical_root
+    }
 
     /// Whether `path` lives inside this broker's workspace root.
     pub fn contains(&self, path: &Path) -> bool {
@@ -503,18 +545,25 @@ impl FileSystem {
     /// allowed at all. Grants match by exact canonical identity and effect
     /// kind — no prefix or substring matching.
     pub fn permit_effect(&self, kind: EffectKind, identity: &Path) {
-        if is_null(identity) { return; }
+        if is_null(identity) {
+            return;
+        }
         let canonical = canonicalize_for_create(identity)
             .unwrap_or_else(|_| lexically_normalize(&absolute(&self.root, identity)));
         if let Ok(mut granted) = self.granted.lock() {
-            if !granted.iter().any(|(existing, path)| *existing == kind && *path == canonical) {
+            if !granted
+                .iter()
+                .any(|(existing, path)| *existing == kind && *path == canonical)
+            {
                 granted.push((kind, canonical));
             }
         }
     }
 
     pub fn lexical(&self, cwd: &Path, path: &Path) -> PathBuf {
-        if is_null(path) { return PathBuf::from("NUL"); }
+        if is_null(path) {
+            return PathBuf::from("NUL");
+        }
         let normalized = lexically_normalize(&absolute(cwd, path));
         if normalized.starts_with(&self.root) {
             normalized
@@ -525,16 +574,31 @@ impl FileSystem {
         }
     }
 
-    pub fn resolve_existing(&self, cwd: &Path, path: &Path, kind: EffectKind) -> Result<PathBuf, FlintError> {
-        if is_null(path) { return Ok(PathBuf::from("NUL")); }
+    pub fn resolve_existing(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        kind: EffectKind,
+    ) -> Result<PathBuf, FlintError> {
+        if is_null(path) {
+            return Ok(PathBuf::from("NUL"));
+        }
         let candidate = absolute(cwd, path);
-        let canonical = fs::canonicalize(&candidate).map_err(|error| io_error_for_path(&candidate, error))?;
+        let canonical =
+            fs::canonicalize(&candidate).map_err(|error| io_error_for_path(&candidate, error))?;
         self.ensure_effect(kind, &canonical)?;
         Ok(canonical)
     }
 
-    pub fn resolve_entry(&self, cwd: &Path, path: &Path, kind: EffectKind) -> Result<PathBuf, FlintError> {
-        if is_null(path) { return Ok(PathBuf::from("NUL")); }
+    pub fn resolve_entry(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        kind: EffectKind,
+    ) -> Result<PathBuf, FlintError> {
+        if is_null(path) {
+            return Ok(PathBuf::from("NUL"));
+        }
         let spelling = filesystem_spelling(path);
         let path = spelling.as_ref();
         if !matches!(path.components().next_back(), Some(Component::Normal(_))) {
@@ -545,7 +609,8 @@ impl FileSystem {
             return Ok(self.root.clone());
         }
         let parent = candidate.parent().ok_or_else(|| denied(&candidate))?;
-        let canonical_parent = fs::canonicalize(parent).map_err(|error| io_error_for_path(parent, error))?;
+        let canonical_parent =
+            fs::canonicalize(parent).map_err(|error| io_error_for_path(parent, error))?;
         let name = candidate.file_name().expect("checked above");
         let target = canonical_parent.join(name);
         self.ensure_effect(kind, &target)?;
@@ -553,8 +618,15 @@ impl FileSystem {
         Ok(target)
     }
 
-    pub fn resolve_for_create(&self, cwd: &Path, path: &Path, kind: EffectKind) -> Result<PathBuf, FlintError> {
-        if is_null(path) { return Ok(PathBuf::from("NUL")); }
+    pub fn resolve_for_create(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        kind: EffectKind,
+    ) -> Result<PathBuf, FlintError> {
+        if is_null(path) {
+            return Ok(PathBuf::from("NUL"));
+        }
         // `..` is resolved through the real filesystem, not rejected on sight:
         // canonicalization walks symlinks, so the containment decision lands on
         // the true target. The grant model authorizes that exact identity —
@@ -566,6 +638,35 @@ impl FileSystem {
         Ok(target)
     }
 
+    /// Source through the same authorized read view as file builtins. Bind
+    /// each invocation's bytes to its own checked open object, not a later
+    /// path lookup or the identity or contents of an earlier inclusion.
+    pub(crate) fn read_script(
+        &self,
+        cwd: &Path,
+        path: &Path,
+    ) -> Result<(PathBuf, Vec<u8>), FlintError> {
+        let Some(target) = self.read_source(cwd, path)? else {
+            return Ok((path.to_owned(), Vec::new()));
+        };
+        let expected = output_file_identity(&target).map_err(io_error)?;
+        let mut file = fs::File::open(&target).map_err(io_error)?;
+        let identity = opened_output_identity(&file).map_err(io_error)?;
+        if identity != expected {
+            return Err(denied(&target));
+        }
+        #[cfg(windows)]
+        if !same_path_identity(
+            &crate::process::canonical_file_path(&file).map_err(io_error)?,
+            &target,
+        ) {
+            return Err(denied(&target));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(io_error)?;
+        Ok((target, bytes))
+    }
+
     pub fn read(&self, cwd: &Path, path: &Path) -> Result<Vec<u8>, FlintError> {
         match self.read_source(cwd, path)? {
             Some(target) => fs::read(target).map_err(io_error),
@@ -573,22 +674,40 @@ impl FileSystem {
         }
     }
 
-    pub(crate) fn read_limited(&self, cwd: &Path, path: &Path, limit: usize) -> Result<Vec<u8>, FlintError> {
-        let Some(target) = self.read_source(cwd, path)? else { return Ok(Vec::new()); };
+    pub(crate) fn read_limited(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        limit: usize,
+    ) -> Result<Vec<u8>, FlintError> {
+        let Some(target) = self.read_source(cwd, path)? else {
+            return Ok(Vec::new());
+        };
         let mut bytes = Vec::new();
-        fs::File::open(target).map_err(io_error)?
-            .take((limit as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(io_error)?;
+        fs::File::open(target)
+            .map_err(io_error)?
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
         if bytes.len() > limit {
-            return Err(FlintError::new(ErrorCode::ExecutionFailed, format!("input exceeds {limit} bytes")));
+            return Err(FlintError::new(
+                ErrorCode::ExecutionFailed,
+                format!("input exceeds {limit} bytes"),
+            ));
         }
         Ok(bytes)
     }
 
     fn read_source(&self, cwd: &Path, path: &Path) -> Result<Option<PathBuf>, FlintError> {
-        if is_null(path) { return Ok(None); }
+        if is_null(path) {
+            return Ok(None);
+        }
         let target = match self.resolve_existing(cwd, path, EffectKind::Read) {
             Ok(target) => target,
-            Err(error) if !self.redirected_reads.is_empty() && error.io_failure == Some(IoFailure::NotFound) => {
+            Err(error)
+                if !self.redirected_reads.is_empty()
+                    && error.io_failure == Some(IoFailure::NotFound) =>
+            {
                 let target = self.resolve_for_create(cwd, path, EffectKind::Read)?;
                 if self.redirected_reads.contains(&target) {
                     return Ok(None);
@@ -597,7 +716,11 @@ impl FileSystem {
             }
             Err(error) => return Err(error),
         };
-        if self.redirected_reads.iter().any(|path| Self::same_file(path, &target)) {
+        if self
+            .redirected_reads
+            .iter()
+            .any(|path| Self::same_file(path, &target))
+        {
             return Ok(None);
         }
         Ok(Some(target))
@@ -605,10 +728,15 @@ impl FileSystem {
 
     pub fn read_dir(&self, cwd: &Path, path: &Path) -> Result<Vec<PathBuf>, FlintError> {
         let directory = self.resolve_existing(cwd, path, EffectKind::Read)?;
-        let mut entries = fs::read_dir(directory).map_err(io_error)?
+        let mut entries = fs::read_dir(directory)
+            .map_err(io_error)?
             .map(|entry| entry.map(|entry| entry.path()).map_err(io_error))
             .collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by(|a, b| a.to_string_lossy().as_bytes().cmp(b.to_string_lossy().as_bytes()));
+        entries.sort_by(|a, b| {
+            a.to_string_lossy()
+                .as_bytes()
+                .cmp(b.to_string_lossy().as_bytes())
+        });
         Ok(entries)
     }
 
@@ -627,7 +755,12 @@ impl FileSystem {
         fs::read_link(&target).map_err(io_error)
     }
 
-    pub fn create_dir(&self, cwd: &Path, path: &Path, parents: bool) -> Result<PathBuf, FlintError> {
+    pub fn create_dir(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        parents: bool,
+    ) -> Result<PathBuf, FlintError> {
         let target = self.resolve_for_create(cwd, path, EffectKind::Write)?;
         if let Some(blocker) = target.parent().and_then(first_non_directory_ancestor) {
             let mut error = io_error(io::ErrorKind::NotADirectory.into());
@@ -692,7 +825,11 @@ impl FileSystem {
         let file = match open_existing() {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                match OpenOptions::new().write(true).create_new(true).open(&target) {
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)
+                {
                     Ok(file) => file,
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                         open_existing().map_err(|error| io_error_for_path(&target, error))?
@@ -708,11 +845,18 @@ impl FileSystem {
         Ok(target)
     }
 
-    pub fn recursive_delete_targets(&self, cwd: &Path, path: &Path) -> Result<Vec<PathBuf>, FlintError> {
+    pub fn recursive_delete_targets(
+        &self,
+        cwd: &Path,
+        path: &Path,
+    ) -> Result<Vec<PathBuf>, FlintError> {
         let target = match self.resolve_entry(cwd, path, EffectKind::Delete) {
             Ok(target) => target,
             Err(error)
-                if matches!(error.io_failure, Some(IoFailure::NotFound | IoFailure::NotADirectory)) =>
+                if matches!(
+                    error.io_failure,
+                    Some(IoFailure::NotFound | IoFailure::NotADirectory)
+                ) =>
             {
                 return Ok(vec![absolute(cwd, path)]);
             }
@@ -747,29 +891,58 @@ impl FileSystem {
         Ok(())
     }
 
-    pub fn write(&self, cwd: &Path, path: &Path, bytes: &[u8], append: bool) -> Result<PathBuf, FlintError> {
+    pub fn write(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        bytes: &[u8],
+        append: bool,
+    ) -> Result<PathBuf, FlintError> {
         let prepared = self.prepare_output(cwd, path)?;
-        if is_null(&prepared.path) { return Ok(prepared.path); }
+        if is_null(&prepared.path) {
+            return Ok(prepared.path);
+        }
         let target = prepared.path.clone();
         let lock = output_write_lock(&target);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let current = self.prepare_output(cwd, path)?;
         if !same_path_identity(&current.path, &target) || current.parent != prepared.parent {
-            return Err(FlintError::new(ErrorCode::IoDenied, "write target changed before publication"));
+            return Err(FlintError::new(
+                ErrorCode::IoDenied,
+                "write target changed before publication",
+            ));
         }
         self.write_contents(&current, bytes, append)?;
         Ok(target)
     }
 
-    pub fn remove(&self, cwd: &Path, path: &Path, recursive: bool, force: bool) -> Result<PathBuf, FlintError> {
+    pub fn remove(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        recursive: bool,
+        force: bool,
+    ) -> Result<PathBuf, FlintError> {
         self.remove_inner(cwd, path, recursive, force, true)
     }
 
-    pub(crate) fn remove_operand(&self, cwd: &Path, path: &Path, allow_directory: bool) -> Result<PathBuf, FlintError> {
+    pub(crate) fn remove_operand(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        allow_directory: bool,
+    ) -> Result<PathBuf, FlintError> {
         self.remove_inner(cwd, path, false, false, allow_directory)
     }
 
-    fn remove_inner(&self, cwd: &Path, path: &Path, recursive: bool, force: bool, allow_directory: bool) -> Result<PathBuf, FlintError> {
+    fn remove_inner(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        recursive: bool,
+        force: bool,
+        allow_directory: bool,
+    ) -> Result<PathBuf, FlintError> {
         let target = match self.resolve_entry(cwd, path, EffectKind::Delete) {
             Ok(target) => target,
             Err(error)
@@ -783,13 +956,18 @@ impl FileSystem {
             }
             Err(error) => return Err(error),
         };
-        if target == self.root { return Err(denied(&target)); }
+        if target == self.root {
+            return Err(denied(&target));
+        }
         let metadata = fs::symlink_metadata(&target).map_err(io_error)?;
         if has_trailing_separator(path) && !metadata.is_dir() {
             return Err(io_error(io::ErrorKind::NotADirectory.into()));
         }
         if !allow_directory && metadata.is_dir() && !is_reparse_point(&metadata) {
-            return Err(io_error_for_path(&target, io::ErrorKind::IsADirectory.into()));
+            return Err(io_error_for_path(
+                &target,
+                io::ErrorKind::IsADirectory.into(),
+            ));
         }
         if recursive && metadata.is_dir() && !is_reparse_point(&metadata) {
             let targets = self.recursive_delete_targets(cwd, &target)?;
@@ -816,17 +994,32 @@ impl FileSystem {
         Ok(target)
     }
 
-    pub(crate) fn transfer_destination(&self, cwd: &Path, destination: &Path) -> Result<(PathBuf, bool), FlintError> {
+    pub(crate) fn transfer_destination(
+        &self,
+        cwd: &Path,
+        destination: &Path,
+    ) -> Result<(PathBuf, bool), FlintError> {
         let target = self.resolve_for_create(cwd, destination, EffectKind::Write)?;
         let directory = match fs::symlink_metadata(&target) {
             Ok(metadata) => metadata.is_dir() && !is_reparse_point(&metadata),
-            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => false,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                false
+            }
             Err(error) => return Err(io_error_for_path(&target, error)),
         };
         Ok((target, directory))
     }
 
-    pub(crate) fn check_transfer_target(&self, cwd: &Path, expected: &Path) -> Result<(), FlintError> {
+    pub(crate) fn check_transfer_target(
+        &self,
+        cwd: &Path,
+        expected: &Path,
+    ) -> Result<(), FlintError> {
         let actual = self.resolve_for_create(cwd, expected, EffectKind::Write)?;
         if !same_path_identity(&actual, expected) {
             return Err(denied(expected));
@@ -834,12 +1027,24 @@ impl FileSystem {
         Ok(())
     }
 
-    pub fn copy(&self, cwd: &Path, source: &Path, destination: &Path, recursive: bool) -> Result<Vec<PathBuf>, FlintError> {
+    pub fn copy(
+        &self,
+        cwd: &Path,
+        source: &Path,
+        destination: &Path,
+        recursive: bool,
+    ) -> Result<Vec<PathBuf>, FlintError> {
         let source_trailing_separator = has_trailing_separator(source);
         let destination_trailing_separator = has_trailing_separator(destination);
-        let source = self.resolve_entry(cwd, source, EffectKind::Read).map_err(|error| {
-            if error.io_failure.is_some() { error.construct("copy_source") } else { error }
-        })?;
+        let source = self
+            .resolve_entry(cwd, source, EffectKind::Read)
+            .map_err(|error| {
+                if error.io_failure.is_some() {
+                    error.construct("copy_source")
+                } else {
+                    error
+                }
+            })?;
         let source_metadata = fs::symlink_metadata(&source).map_err(io_error)?;
         if source_trailing_separator && !source_metadata.is_dir() {
             return Err(io_error(io::ErrorKind::NotADirectory.into()).construct("copy_source"));
@@ -849,8 +1054,11 @@ impl FileSystem {
         }
         let destination = self.resolve_for_create(cwd, destination, EffectKind::Write)?;
         if Self::same_file(&source, &destination) {
-            return Err(FlintError::new(ErrorCode::ExecutionFailed, "source and destination are the same file")
-                .with_io_failure(IoFailure::SameFile));
+            return Err(FlintError::new(
+                ErrorCode::ExecutionFailed,
+                "source and destination are the same file",
+            )
+            .with_io_failure(IoFailure::SameFile));
         }
         let destination_metadata = match fs::symlink_metadata(&destination) {
             Ok(metadata) => Some(metadata),
@@ -865,7 +1073,9 @@ impl FileSystem {
             Err(error) => return Err(io_error_for_path(&destination, error)),
         };
         if destination_trailing_separator
-            && !destination_metadata.as_ref().is_some_and(fs::Metadata::is_dir)
+            && !destination_metadata
+                .as_ref()
+                .is_some_and(fs::Metadata::is_dir)
         {
             let error = io_error(io::ErrorKind::NotADirectory.into());
             return Err(if source_metadata.is_dir() {
@@ -875,7 +1085,10 @@ impl FileSystem {
             });
         }
         if source_metadata.is_dir() && !is_reparse_point(&source_metadata) {
-            if destination_metadata.as_ref().is_some_and(|metadata| !metadata.is_dir()) {
+            if destination_metadata
+                .as_ref()
+                .is_some_and(|metadata| !metadata.is_dir())
+            {
                 return Err(io_error(io::ErrorKind::AlreadyExists.into())
                     .construct("copy_directory_destination"));
             }
@@ -894,16 +1107,20 @@ impl FileSystem {
             .and_then(first_non_directory_ancestor)
             .is_some()
         {
-            return Err(io_error(io::ErrorKind::NotADirectory.into())
-                .construct("copy_destination_access"));
+            return Err(
+                io_error(io::ErrorKind::NotADirectory.into()).construct("copy_destination_access")
+            );
         }
         if recursive
             && source_metadata.is_dir()
             && !is_reparse_point(&source_metadata)
             && identity_starts_with(&destination, &source)
         {
-            return Err(FlintError::new(ErrorCode::ExecutionFailed, "cannot copy a directory into itself")
-                .construct("copy_self_tree"));
+            return Err(FlintError::new(
+                ErrorCode::ExecutionFailed,
+                "cannot copy a directory into itself",
+            )
+            .construct("copy_self_tree"));
         }
         let mut changed = Vec::new();
         if let Err(error) = self.copy_resolved(&source, &destination, recursive, &mut changed) {
@@ -912,13 +1129,24 @@ impl FileSystem {
         Ok(changed)
     }
 
-    pub fn rename(&self, cwd: &Path, source: &Path, destination: &Path) -> Result<Vec<PathBuf>, FlintError> {
+    pub fn rename(
+        &self,
+        cwd: &Path,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<Vec<PathBuf>, FlintError> {
         let source_trailing_separator = has_trailing_separator(source);
         let destination_trailing_separator = has_trailing_separator(destination);
         let source_spelling = source;
-        let source = self.resolve_entry(cwd, source, EffectKind::Read).map_err(|error| {
-            if error.io_failure.is_some() { error.construct("move_source") } else { error }
-        })?;
+        let source = self
+            .resolve_entry(cwd, source, EffectKind::Read)
+            .map_err(|error| {
+                if error.io_failure.is_some() {
+                    error.construct("move_source")
+                } else {
+                    error
+                }
+            })?;
         self.ensure_effect(EffectKind::Delete, &source)?;
         if same_path_identity(&source, &self.root) {
             return Err(denied(&source));
@@ -930,8 +1158,11 @@ impl FileSystem {
         let destination = self.resolve_for_create(cwd, destination, EffectKind::Write)?;
         if Self::same_file(&source, &destination) {
             if !same_path_identity(&source, &destination) {
-                return Err(FlintError::new(ErrorCode::ExecutionFailed, "source and destination are the same file")
-                    .with_io_failure(IoFailure::SameFile));
+                return Err(FlintError::new(
+                    ErrorCode::ExecutionFailed,
+                    "source and destination are the same file",
+                )
+                .with_io_failure(IoFailure::SameFile));
             }
             if source_metadata.is_dir() && !is_reparse_point(&source_metadata) {
                 return Ok(Vec::new());
@@ -943,8 +1174,11 @@ impl FileSystem {
                 destination.strip_prefix(&cwd).unwrap_or(&destination)
             };
             if source_spelling.as_os_str() == destination_spelling.as_os_str() {
-                return Err(FlintError::new(ErrorCode::ExecutionFailed, "source and destination are the same file")
-                    .with_io_failure(IoFailure::SameFile));
+                return Err(FlintError::new(
+                    ErrorCode::ExecutionFailed,
+                    "source and destination are the same file",
+                )
+                .with_io_failure(IoFailure::SameFile));
             }
             return Ok(Vec::new());
         }
@@ -961,10 +1195,15 @@ impl FileSystem {
             Err(error) => return Err(io_error_for_path(&destination, error)),
         };
         if destination_trailing_separator
-            && !destination_metadata.as_ref().is_some_and(fs::Metadata::is_dir)
+            && !destination_metadata
+                .as_ref()
+                .is_some_and(fs::Metadata::is_dir)
         {
             let failure = if destination_metadata.is_some()
-                || destination.parent().and_then(first_non_directory_ancestor).is_some()
+                || destination
+                    .parent()
+                    .and_then(first_non_directory_ancestor)
+                    .is_some()
             {
                 io::ErrorKind::NotADirectory
             } else {
@@ -973,13 +1212,17 @@ impl FileSystem {
             return Err(io_error(failure.into()));
         }
         if source_metadata.is_dir() && !is_reparse_point(&source_metadata) {
-            if destination_metadata.as_ref().is_some_and(|metadata| !metadata.is_dir()) {
+            if destination_metadata
+                .as_ref()
+                .is_some_and(|metadata| !metadata.is_dir())
+            {
                 return Err(io_error(io::ErrorKind::AlreadyExists.into())
                     .construct("move_directory_destination"));
             }
             if identity_starts_with(&destination, &source) {
-                return Err(io_error(io::ErrorKind::InvalidInput.into())
-                    .construct("move_self_tree"));
+                return Err(
+                    io_error(io::ErrorKind::InvalidInput.into()).construct("move_self_tree")
+                );
             }
         }
         if destination
@@ -987,15 +1230,18 @@ impl FileSystem {
             .and_then(first_non_directory_ancestor)
             .is_some()
         {
-            return Err(io_error(io::ErrorKind::NotADirectory.into())
-                .construct("move_destination_access"));
+            return Err(
+                io_error(io::ErrorKind::NotADirectory.into()).construct("move_destination_access")
+            );
         }
         match fs::rename(&source, &destination) {
             Ok(()) => Ok(vec![source, destination]),
             Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
                 let recursive = fs::metadata(&source).map_err(io_error)?.is_dir();
                 let mut changed = Vec::new();
-                if let Err(error) = self.copy_resolved(&source, &destination, recursive, &mut changed) {
+                if let Err(error) =
+                    self.copy_resolved(&source, &destination, recursive, &mut changed)
+                {
                     return Err(with_completed_mutations(error, changed));
                 }
                 // A recursive cross-volume delete needs a per-entry plan.
@@ -1009,7 +1255,12 @@ impl FileSystem {
         }
     }
 
-    pub fn replace_tree(&self, cwd: &Path, destination: &Path, entries: &[(PathBuf, Vec<u8>)]) -> Result<Vec<PathBuf>, FlintError> {
+    pub fn replace_tree(
+        &self,
+        cwd: &Path,
+        destination: &Path,
+        entries: &[(PathBuf, Vec<u8>)],
+    ) -> Result<Vec<PathBuf>, FlintError> {
         let destination = self.resolve_for_create(cwd, destination, EffectKind::Write)?;
         let parent = destination.parent().ok_or_else(|| denied(&destination))?;
         let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1018,35 +1269,64 @@ impl FileSystem {
         fs::create_dir(&temporary).map_err(io_error)?;
         let prepared = (|| {
             for (relative, bytes) in entries {
-                if relative.is_absolute() || relative.components().any(|part| !matches!(part, Component::Normal(_))) { return Err(denied(relative)); }
+                if relative.is_absolute()
+                    || relative
+                        .components()
+                        .any(|part| !matches!(part, Component::Normal(_)))
+                {
+                    return Err(denied(relative));
+                }
                 let target = temporary.join(relative);
-                if let Some(parent) = target.parent() { fs::create_dir_all(parent).map_err(io_error)?; }
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(io_error)?;
+                }
                 fs::write(target, bytes).map_err(io_error)?;
             }
             Ok(())
         })();
-        if let Err(error) = prepared { let _ = fs::remove_dir_all(&temporary); return Err(error); }
+        if let Err(error) = prepared {
+            let _ = fs::remove_dir_all(&temporary);
+            return Err(error);
+        }
         let had_destination = destination.exists();
-        if had_destination { fs::rename(&destination, &backup).map_err(io_error)?; }
+        if had_destination {
+            fs::rename(&destination, &backup).map_err(io_error)?;
+        }
         if let Err(error) = fs::rename(&temporary, &destination) {
-            if had_destination { let _ = fs::rename(&backup, &destination); }
+            if had_destination {
+                let _ = fs::rename(&backup, &destination);
+            }
             let _ = fs::remove_dir_all(&temporary);
             return Err(io_error(error));
         }
-        if had_destination { fs::remove_dir_all(&backup).map_err(io_error)?; }
-        Ok(entries.iter().map(|(path, _)| destination.join(path)).collect())
+        if had_destination {
+            fs::remove_dir_all(&backup).map_err(io_error)?;
+        }
+        Ok(entries
+            .iter()
+            .map(|(path, _)| destination.join(path))
+            .collect())
     }
 
-    pub(crate) fn commit_entries(&self, cwd: &Path, destination: &Path, entries: &[ArchiveEntry]) -> Result<Vec<PathBuf>, FlintError> {
+    pub(crate) fn commit_entries(
+        &self,
+        cwd: &Path,
+        destination: &Path,
+        entries: &[ArchiveEntry],
+    ) -> Result<Vec<PathBuf>, FlintError> {
         let base = self.lexical(cwd, destination);
         // Scope publication to the exact authorized destination, not later commands.
         let authorized = self.resolve_for_create(cwd, &base, EffectKind::Write)?;
         if let Ok(metadata) = fs::symlink_metadata(&base) {
-            if is_reparse_point(&metadata) { return Err(denied(&base)); }
+            if is_reparse_point(&metadata) {
+                return Err(denied(&base));
+            }
         }
         if !authorized.starts_with(&self.root) {
             let mut anchor = authorized.parent().ok_or_else(|| denied(&authorized))?;
-            while !anchor.exists() { anchor = anchor.parent().ok_or_else(|| denied(&authorized))?; }
+            while !anchor.exists() {
+                anchor = anchor.parent().ok_or_else(|| denied(&authorized))?;
+            }
             let scoped = Self::new(anchor)?;
             return scoped.commit_entries(anchor, &authorized, entries);
         }
@@ -1056,24 +1336,42 @@ impl FileSystem {
         for entry in entries {
             let target = base.join(entry.path());
             let result = match entry {
-                ArchiveEntry::Directory(_) => self.create_confined_directories(&base, &target, &mut changed),
+                ArchiveEntry::Directory(_) => {
+                    self.create_confined_directories(&base, &target, &mut changed)
+                }
                 ArchiveEntry::File(_, bytes) => self
-                    .create_confined_directories(&base, target.parent().expect("archive file has a parent"), &mut changed)
+                    .create_confined_directories(
+                        &base,
+                        target.parent().expect("archive file has a parent"),
+                        &mut changed,
+                    )
                     .and_then(|_| self.atomic_replace_confined(&base, &target, bytes))
                     .map(|_| changed.push(target)),
             };
             if let Err(error) = result {
-                if changed.is_empty() { return Err(error); }
+                if changed.is_empty() {
+                    return Err(error);
+                }
                 return Err(FlintError::new(
                     ErrorCode::ExecutionFailed,
-                    format!("archive extraction partially published {} path(s) before failure: {error}", changed.len()),
-                ).construct("archive_partial_publication").cleanup(false).partial_mutations(changed));
+                    format!(
+                        "archive extraction partially published {} path(s) before failure: {error}",
+                        changed.len()
+                    ),
+                )
+                .construct("archive_partial_publication")
+                .cleanup(false)
+                .partial_mutations(changed));
             }
         }
         Ok(changed)
     }
 
-    fn preflight_archive_entries(&self, base: &Path, entries: &[ArchiveEntry]) -> Result<(), FlintError> {
+    fn preflight_archive_entries(
+        &self,
+        base: &Path,
+        entries: &[ArchiveEntry],
+    ) -> Result<(), FlintError> {
         self.validate_archive_chain(base, true)?;
         for entry in entries {
             let target = base.join(entry.path());
@@ -1081,8 +1379,12 @@ impl FileSystem {
             self.validate_archive_chain(target.parent().unwrap_or(base), true)?;
             match fs::symlink_metadata(&target) {
                 Ok(metadata) if is_reparse_point(&metadata) => return Err(denied(&target)),
-                Ok(metadata) if entry.is_directory() && !metadata.is_dir() => return Err(archive_conflict(&target)),
-                Ok(metadata) if !entry.is_directory() && !metadata.is_file() => return Err(archive_conflict(&target)),
+                Ok(metadata) if entry.is_directory() && !metadata.is_dir() => {
+                    return Err(archive_conflict(&target))
+                }
+                Ok(metadata) if !entry.is_directory() && !metadata.is_file() => {
+                    return Err(archive_conflict(&target))
+                }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(io_error_for_path(&target, error)),
@@ -1091,15 +1393,23 @@ impl FileSystem {
         Ok(())
     }
 
-    fn validate_archive_chain(&self, target: &Path, require_directories: bool) -> Result<(), FlintError> {
+    fn validate_archive_chain(
+        &self,
+        target: &Path,
+        require_directories: bool,
+    ) -> Result<(), FlintError> {
         self.ensure_within(target)?;
-        let relative = target.strip_prefix(&self.root).map_err(|_| denied(target))?;
+        let relative = target
+            .strip_prefix(&self.root)
+            .map_err(|_| denied(target))?;
         let mut current = self.root.clone();
         for component in relative.components() {
             current.push(component.as_os_str());
             match fs::symlink_metadata(&current) {
                 Ok(metadata) if is_reparse_point(&metadata) => return Err(denied(&current)),
-                Ok(metadata) if require_directories && !metadata.is_dir() => return Err(archive_conflict(&current)),
+                Ok(metadata) if require_directories && !metadata.is_dir() => {
+                    return Err(archive_conflict(&current))
+                }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
                 Err(error) => return Err(io_error_for_path(&current, error)),
@@ -1108,9 +1418,16 @@ impl FileSystem {
         Ok(())
     }
 
-    fn create_confined_directories(&self, base: &Path, target: &Path, changed: &mut Vec<PathBuf>) -> Result<(), FlintError> {
+    fn create_confined_directories(
+        &self,
+        base: &Path,
+        target: &Path,
+        changed: &mut Vec<PathBuf>,
+    ) -> Result<(), FlintError> {
         self.ensure_within(target)?;
-        let relative = target.strip_prefix(&self.root).map_err(|_| denied(target))?;
+        let relative = target
+            .strip_prefix(&self.root)
+            .map_err(|_| denied(target))?;
         let mut current = self.root.clone();
         for component in relative.components() {
             current.push(component.as_os_str());
@@ -1121,8 +1438,12 @@ impl FileSystem {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     fs::create_dir(&current).map_err(io_error)?;
                     let metadata = fs::symlink_metadata(&current).map_err(io_error)?;
-                    if is_reparse_point(&metadata) || !metadata.is_dir() { return Err(denied(&current)); }
-                    if current.starts_with(base) { changed.push(current.clone()); }
+                    if is_reparse_point(&metadata) || !metadata.is_dir() {
+                        return Err(denied(&current));
+                    }
+                    if current.starts_with(base) {
+                        changed.push(current.clone());
+                    }
                 }
                 Err(error) => return Err(io_error_for_path(&current, error)),
             }
@@ -1130,12 +1451,21 @@ impl FileSystem {
         Ok(())
     }
 
-    fn atomic_replace_confined(&self, base: &Path, target: &Path, bytes: &[u8]) -> Result<(), FlintError> {
+    fn atomic_replace_confined(
+        &self,
+        base: &Path,
+        target: &Path,
+        bytes: &[u8],
+    ) -> Result<(), FlintError> {
         let parent = target.parent().ok_or_else(|| denied(target))?;
         self.validate_archive_chain(parent, true)?;
-        if !parent.starts_with(base) && parent != base { return Err(denied(parent)); }
+        if !parent.starts_with(base) && parent != base {
+            return Err(denied(parent));
+        }
         if let Ok(metadata) = fs::symlink_metadata(target) {
-            if is_reparse_point(&metadata) || !metadata.is_file() { return Err(denied(target)); }
+            if is_reparse_point(&metadata) || !metadata.is_file() {
+                return Err(denied(target));
+            }
         }
         self.atomic_replace(target, bytes)
     }
@@ -1145,7 +1475,12 @@ impl FileSystem {
         self.glob_with_mask(cwd, pattern, &mask)
     }
 
-    pub fn glob_with_mask(&self, cwd: &Path, pattern: &str, mask: &[bool]) -> Result<Vec<String>, FlintError> {
+    pub fn glob_with_mask(
+        &self,
+        cwd: &Path,
+        pattern: &str,
+        mask: &[bool],
+    ) -> Result<Vec<String>, FlintError> {
         let backslash_separator_mask = vec![true; pattern.chars().count()];
         self.glob_with_masks(cwd, pattern, mask, &backslash_separator_mask)
     }
@@ -1157,7 +1492,9 @@ impl FileSystem {
         mask: &[bool],
         backslash_separator_mask: &[bool],
     ) -> Result<Vec<String>, FlintError> {
-        if !has_active_glob(pattern, mask) { return Ok(vec![pattern.to_string()]); }
+        if !has_active_glob(pattern, mask) {
+            return Ok(vec![pattern.to_string()]);
+        }
         if has_literal_windows_backslash(pattern, backslash_separator_mask) {
             return Ok(vec![pattern.to_string()]);
         }
@@ -1171,7 +1508,12 @@ impl FileSystem {
         let has_wildcard_parent = components
             .iter()
             .take(components.len().saturating_sub(1))
-            .any(|component| component.text.chars().any(|ch| matches!(ch, '*' | '?' | '[')));
+            .any(|component| {
+                component
+                    .text
+                    .chars()
+                    .any(|ch| matches!(ch, '*' | '?' | '['))
+            });
         if has_wildcard_parent && has_protected_glob_syntax(pattern, mask) {
             return Ok(vec![pattern.to_string()]);
         }
@@ -1198,7 +1540,8 @@ impl FileSystem {
                 };
                 if active {
                     for entry in self.glob_read_dir(cwd, Path::new(directory))? {
-                        let Some(entry_name) = entry.file_name().and_then(|value| value.to_str()) else {
+                        let Some(entry_name) = entry.file_name().and_then(|value| value.to_str())
+                        else {
                             continue;
                         };
                         if !glob_match_masked(&component.text, &component.mask, entry_name) {
@@ -1230,7 +1573,9 @@ impl FileSystem {
             }
         }
         matches.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-        if matches.is_empty() { matches.push(pattern.to_string()); }
+        if matches.is_empty() {
+            matches.push(pattern.to_string());
+        }
         Ok(matches)
     }
 
@@ -1238,7 +1583,10 @@ impl FileSystem {
         match self.read_dir(cwd, path) {
             Ok(entries) => Ok(entries),
             Err(error)
-                if matches!(error.io_failure, Some(IoFailure::NotFound | IoFailure::NotADirectory)) =>
+                if matches!(
+                    error.io_failure,
+                    Some(IoFailure::NotFound | IoFailure::NotADirectory)
+                ) =>
             {
                 self.ensure_missing_path_is_confined(cwd, path, EffectKind::Read)?;
                 Ok(Vec::new())
@@ -1251,7 +1599,10 @@ impl FileSystem {
         match self.resolve_existing(cwd, Path::new(path), EffectKind::Read) {
             Ok(_) => Ok(true),
             Err(error)
-                if matches!(error.io_failure, Some(IoFailure::NotFound | IoFailure::NotADirectory)) =>
+                if matches!(
+                    error.io_failure,
+                    Some(IoFailure::NotFound | IoFailure::NotADirectory)
+                ) =>
             {
                 self.ensure_missing_path_is_confined(cwd, Path::new(path), EffectKind::Read)?;
                 Ok(false)
@@ -1261,7 +1612,11 @@ impl FileSystem {
     }
 
     fn ensure_within(&self, candidate: &Path) -> Result<(), FlintError> {
-        if candidate.starts_with(&self.root) { Ok(()) } else { Err(denied(candidate)) }
+        if candidate.starts_with(&self.root) {
+            Ok(())
+        } else {
+            Err(denied(candidate))
+        }
     }
 
     /// The grant-aware containment check. In-root effects keep their
@@ -1273,24 +1628,38 @@ impl FileSystem {
     fn ensure_effect(&self, kind: EffectKind, candidate: &Path) -> Result<(), FlintError> {
         if kind != EffectKind::Read {
             if let Some(state) = &self.protected_state {
-                if crate::policy::identity_starts_with(candidate, state) || crate::policy::identity_starts_with(state, candidate) {
-                    return Err(FlintError::new(ErrorCode::PolicyDenied,
-                        "command-channel mutation of runtime control-plane state is forbidden")
-                        .construct("control_plane").with_steer(Steer::new("ask_operator")));
+                if crate::policy::identity_starts_with(candidate, state)
+                    || crate::policy::identity_starts_with(state, candidate)
+                {
+                    return Err(FlintError::new(
+                        ErrorCode::PolicyDenied,
+                        "command-channel mutation of runtime control-plane state is forbidden",
+                    )
+                    .construct("control_plane")
+                    .with_steer(Steer::new("ask_operator")));
                 }
             }
         }
-        if candidate.starts_with(&self.root) { return Ok(()); }
+        if candidate.starts_with(&self.root) {
+            return Ok(());
+        }
         if let Ok(granted) = self.granted.lock() {
             let covered = granted
                 .iter()
                 .any(|(granted_kind, identity)| *granted_kind == kind && *identity == candidate);
-            if covered { return Ok(()); }
+            if covered {
+                return Ok(());
+            }
         }
         Err(undeclared_effect(kind, candidate))
     }
 
-    fn ensure_missing_path_is_confined(&self, cwd: &Path, path: &Path, kind: EffectKind) -> Result<(), FlintError> {
+    fn ensure_missing_path_is_confined(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        kind: EffectKind,
+    ) -> Result<(), FlintError> {
         let candidate = absolute(cwd, path);
         let mut ancestor = candidate.as_path();
         loop {
@@ -1303,7 +1672,9 @@ impl FileSystem {
                     ) =>
                 {
                     match fs::symlink_metadata(ancestor) {
-                        Ok(metadata) if is_reparse_point(&metadata) => return Err(denied(ancestor)),
+                        Ok(metadata) if is_reparse_point(&metadata) => {
+                            return Err(denied(ancestor))
+                        }
                         Ok(_) if error.kind() == std::io::ErrorKind::NotFound => {
                             return Err(io_error_for_path(ancestor, error))
                         }
@@ -1387,7 +1758,11 @@ impl FileSystem {
             .as_nanos();
         let name = format!(
             "{}-{timestamp}.json",
-            record.stage.file_stem().unwrap_or_default().to_string_lossy()
+            record
+                .stage
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
         );
         let path = directory.join(name);
         let mut journal = OutputJournal {
@@ -1471,7 +1846,9 @@ impl FileSystem {
             #[cfg(windows)]
             if let Some(native) = &record.native {
                 if native.path == record.stage
-                    || self.ensure_effect(EffectKind::Delete, &native.path).is_err()
+                    || self
+                        .ensure_effect(EffectKind::Delete, &native.path)
+                        .is_err()
                     || remove_native_placeholder(&record, &mut None).is_err()
                 {
                     continue;
@@ -1573,7 +1950,12 @@ impl FileSystem {
         Ok(())
     }
 
-    fn write_contents(&self, prepared: &PreparedOutputPath, bytes: &[u8], append: bool) -> Result<(), FlintError> {
+    fn write_contents(
+        &self,
+        prepared: &PreparedOutputPath,
+        bytes: &[u8],
+        append: bool,
+    ) -> Result<(), FlintError> {
         if !append {
             return self.atomic_replace(&prepared.path, bytes);
         }
@@ -1596,17 +1978,32 @@ impl FileSystem {
         let mut file = options.open(&prepared.path).map_err(io_error)?;
         if let Some(expected) = prepared.target {
             if opened_output_identity(&file).map_err(io_error)? != expected {
-                return Err(FlintError::new(ErrorCode::IoDenied, "append target changed before publication"));
+                return Err(FlintError::new(
+                    ErrorCode::IoDenied,
+                    "append target changed before publication",
+                ));
             }
         }
-        file.write_all(bytes).and_then(|_| file.sync_data()).map_err(|error| {
-            io_error(error).cleanup(false).partial_mutations(vec![prepared.path.clone()])
-        })
+        file.write_all(bytes)
+            .and_then(|_| file.sync_data())
+            .map_err(|error| {
+                io_error(error)
+                    .cleanup(false)
+                    .partial_mutations(vec![prepared.path.clone()])
+            })
     }
 
-    fn copy_resolved(&self, source: &Path, destination: &Path, recursive: bool, changed: &mut Vec<PathBuf>) -> Result<(), FlintError> {
+    fn copy_resolved(
+        &self,
+        source: &Path,
+        destination: &Path,
+        recursive: bool,
+        changed: &mut Vec<PathBuf>,
+    ) -> Result<(), FlintError> {
         let metadata = fs::symlink_metadata(source).map_err(io_error)?;
-        if is_reparse_point(&metadata) { return Err(denied(source)); }
+        if is_reparse_point(&metadata) {
+            return Err(denied(source));
+        }
         if metadata.is_dir() {
             if !recursive {
                 return Err(io_error(io::ErrorKind::IsADirectory.into()).construct("copy_source"));
@@ -1615,14 +2012,28 @@ impl FileSystem {
                 Ok(()) => changed.push(destination.to_path_buf()),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     let metadata = fs::symlink_metadata(destination).map_err(io_error)?;
-                    if is_reparse_point(&metadata) { return Err(denied(destination)); }
-                    if !metadata.is_dir() { return Err(io_error(error)); }
+                    if is_reparse_point(&metadata) {
+                        return Err(denied(destination));
+                    }
+                    if !metadata.is_dir() {
+                        return Err(io_error(error));
+                    }
                 }
                 Err(error) => return Err(io_error(error)),
             }
-            let mut entries = fs::read_dir(source).map_err(io_error)?.map(|entry| entry.map(|entry| entry.path()).map_err(io_error)).collect::<Result<Vec<_>, _>>()?;
+            let mut entries = fs::read_dir(source)
+                .map_err(io_error)?
+                .map(|entry| entry.map(|entry| entry.path()).map_err(io_error))
+                .collect::<Result<Vec<_>, _>>()?;
             entries.sort();
-            for entry in entries { self.copy_resolved(&entry, &destination.join(entry.file_name().unwrap()), true, changed)?; }
+            for entry in entries {
+                self.copy_resolved(
+                    &entry,
+                    &destination.join(entry.file_name().unwrap()),
+                    true,
+                    changed,
+                )?;
+            }
         } else {
             match fs::symlink_metadata(destination) {
                 Ok(metadata) if is_reparse_point(&metadata) => return Err(denied(destination)),
@@ -1631,8 +2042,11 @@ impl FileSystem {
                 Err(error) => return Err(io_error(error)),
             }
             if Self::same_file(source, destination) {
-                return Err(FlintError::new(ErrorCode::ExecutionFailed, "source and destination are the same file")
-                    .with_io_failure(IoFailure::SameFile));
+                return Err(FlintError::new(
+                    ErrorCode::ExecutionFailed,
+                    "source and destination are the same file",
+                )
+                .with_io_failure(IoFailure::SameFile));
             }
             fs::copy(source, destination).map_err(io_error)?;
             changed.push(destination.to_path_buf());
@@ -1667,21 +2081,33 @@ impl PreparedOutputPath {
 impl FileSystem {
     pub(crate) fn with_redirected_reads(&self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut view = self.clone();
-        view.redirected_reads = paths.into_iter().collect();
+        view.redirected_reads.extend(paths);
         view
     }
 
     /// Resolve and inspect every output target before dispatch, without
     /// creating any of the requested outputs or their parent directories.
-    pub(crate) fn prepare_output(&self, cwd: &Path, original: &Path) -> Result<PreparedOutputPath, FlintError> {
+    pub(crate) fn prepare_output(
+        &self,
+        cwd: &Path,
+        original: &Path,
+    ) -> Result<PreparedOutputPath, FlintError> {
         let path = self.resolve_for_create(cwd, original, EffectKind::Write)?;
         if is_null(&path) {
-            return Ok(PreparedOutputPath { path, target: None, parent: None });
+            return Ok(PreparedOutputPath {
+                path,
+                target: None,
+                parent: None,
+            });
         }
         let parent = path.parent().ok_or_else(|| denied(&path))?;
-        let parent_metadata = fs::metadata(parent).map_err(|error| io_error_for_path(parent, error))?;
+        let parent_metadata =
+            fs::metadata(parent).map_err(|error| io_error_for_path(parent, error))?;
         if !parent_metadata.is_dir() {
-            return Err(io_error_for_path(parent, std::io::ErrorKind::NotADirectory.into()));
+            return Err(io_error_for_path(
+                parent,
+                std::io::ErrorKind::NotADirectory.into(),
+            ));
         }
         let target = match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_file() && !is_reparse_point(&metadata) => {
@@ -1694,13 +2120,21 @@ impl FileSystem {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(io_error_for_path(&path, error)),
         };
-        let parent = Some(output_file_identity(parent).map_err(|error| io_error_for_path(parent, error))?);
-        Ok(PreparedOutputPath { path, target, parent })
+        let parent =
+            Some(output_file_identity(parent).map_err(|error| io_error_for_path(parent, error))?);
+        Ok(PreparedOutputPath {
+            path,
+            target,
+            parent,
+        })
     }
 
     pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
         crate::policy::identity_starts_with(a, b) && crate::policy::identity_starts_with(b, a)
-            || output_file_identity(a).ok().zip(output_file_identity(b).ok()).is_some_and(|(a, b)| a == b)
+            || output_file_identity(a)
+                .ok()
+                .zip(output_file_identity(b).ok())
+                .is_some_and(|(a, b)| a == b)
     }
 
     #[cfg(not(windows))]
@@ -1862,7 +2296,6 @@ impl FileSystem {
         }
         Ok(prepared.path.clone())
     }
-
 }
 
 #[cfg(unix)]
@@ -1887,9 +2320,13 @@ fn opened_output_identity(file: &fs::File) -> std::io::Result<(u64, u64)> {
 #[cfg(windows)]
 fn output_file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
-    let file = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    };
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
     crate::process::file_identity(&file)
 }
 
@@ -1921,8 +2358,16 @@ fn filesystem_spelling(path: &Path) -> Cow<'_, Path> {
                     if matches!(prefix.kind(), Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..))
             )
         {
-            let wide: Vec<_> = path.as_os_str().encode_wide()
-                .map(|unit| if unit == u16::from(b'/') { u16::from(b'\\') } else { unit })
+            let wide: Vec<_> = path
+                .as_os_str()
+                .encode_wide()
+                .map(|unit| {
+                    if unit == u16::from(b'/') {
+                        u16::from(b'\\')
+                    } else {
+                        unit
+                    }
+                })
                 .collect();
             return Cow::Owned(PathBuf::from(OsString::from_wide(&wide)));
         }
@@ -1962,17 +2407,24 @@ pub(crate) fn lexically_normalize(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => { normalized.pop(); }
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => normalized.push(component.as_os_str()),
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str())
+            }
         }
     }
     normalized
 }
 
 fn denied(path: &Path) -> FlintError {
-    FlintError::new(ErrorCode::PolicyDenied, format!("path escapes workspace: {}", path.display()))
-        .construct("path")
-        .with_steer(Steer::new("use_workspace_path"))
+    FlintError::new(
+        ErrorCode::PolicyDenied,
+        format!("path escapes workspace: {}", path.display()),
+    )
+    .construct("path")
+    .with_steer(Steer::new("use_workspace_path"))
 }
 
 fn undeclared_effect(kind: EffectKind, path: &Path) -> FlintError {
@@ -1983,15 +2435,24 @@ fn undeclared_effect(kind: EffectKind, path: &Path) -> FlintError {
     };
     FlintError::new(
         ErrorCode::IoDenied,
-        format!("FlintIo rejected an undeclared {kind} effect on {}", path.display()),
+        format!(
+            "FlintIo rejected an undeclared {kind} effect on {}",
+            path.display()
+        ),
     )
     .construct("path")
     .with_steer(Steer::new("use_workspace_path"))
 }
 
 fn archive_conflict(path: &Path) -> FlintError {
-    FlintError::new(ErrorCode::ExecutionFailed, format!("archive entry conflicts with existing filesystem object: {}", path.display()))
-        .construct("archive_entry")
+    FlintError::new(
+        ErrorCode::ExecutionFailed,
+        format!(
+            "archive entry conflicts with existing filesystem object: {}",
+            path.display()
+        ),
+    )
+    .construct("archive_entry")
 }
 
 fn io_error(error: std::io::Error) -> FlintError {
@@ -2001,9 +2462,7 @@ fn io_error(error: std::io::Error) -> FlintError {
 
 fn io_error_for_path(path: &Path, error: std::io::Error) -> FlintError {
     let failure = if error.kind() == std::io::ErrorKind::NotFound
-        && path
-            .parent()
-            .is_some_and(has_non_directory_ancestor)
+        && path.parent().is_some_and(has_non_directory_ancestor)
     {
         IoFailure::NotADirectory
     } else {
@@ -2084,9 +2543,7 @@ fn glob_components(pattern: &str, mask: &[bool], separator_mask: &[bool]) -> Vec
     let mut component_mask = Vec::new();
     for (index, ch) in pattern.chars().enumerate() {
         let separator = ch == '/'
-            || (cfg!(windows)
-                && ch == '\\'
-                && separator_mask.get(index).copied().unwrap_or(false));
+            || (cfg!(windows) && ch == '\\' && separator_mask.get(index).copied().unwrap_or(false));
         if separator {
             if !text.is_empty() {
                 components.push(GlobComponent {
@@ -2112,10 +2569,9 @@ fn glob_components(pattern: &str, mask: &[bool], separator_mask: &[bool]) -> Vec
 }
 
 fn has_active_glob(pattern: &str, mask: &[bool]) -> bool {
-    pattern
-        .chars()
-        .enumerate()
-        .any(|(index, ch)| mask.get(index).copied().unwrap_or(false) && matches!(ch, '*' | '?' | '['))
+    pattern.chars().enumerate().any(|(index, ch)| {
+        mask.get(index).copied().unwrap_or(false) && matches!(ch, '*' | '?' | '[')
+    })
 }
 
 fn has_protected_glob_syntax(pattern: &str, mask: &[bool]) -> bool {
@@ -2164,7 +2620,10 @@ mod tests {
         let target = broker.root().join("result");
         fs::write(&target, b"original").unwrap();
         let (stage, mut file) = create_staged_file(broker.root()).unwrap();
-        let journal = broker.journal_redirect_output(&stage, &file).unwrap().unwrap();
+        let journal = broker
+            .journal_redirect_output(&stage, &file)
+            .unwrap()
+            .unwrap();
         let journal_path = journal.path.clone();
         file.write_all(b"partial payload").unwrap();
         drop(file);
@@ -2196,7 +2655,10 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let broker = FileSystem::for_execution(workspace.path(), state.path()).unwrap();
         let (stage, file) = create_staged_file(broker.root()).unwrap();
-        let journal = broker.journal_redirect_output(&stage, &file).unwrap().unwrap();
+        let journal = broker
+            .journal_redirect_output(&stage, &file)
+            .unwrap()
+            .unwrap();
         let journal_path = journal.path.clone();
         drop(file);
         drop(journal);
@@ -2215,7 +2677,10 @@ mod tests {
         let broker = FileSystem::for_execution(workspace.path(), state.path()).unwrap();
         let target = broker.root().join("result");
         let (stage, mut file) = create_staged_file(broker.root()).unwrap();
-        let journal = broker.journal_redirect_output(&stage, &file).unwrap().unwrap();
+        let journal = broker
+            .journal_redirect_output(&stage, &file)
+            .unwrap()
+            .unwrap();
         let journal_path = journal.path.clone();
         file.write_all(b"published").unwrap();
         file.sync_all().unwrap();
@@ -2227,7 +2692,9 @@ mod tests {
             workspace_root: workspace.path().into(),
             state_root: state.path().into(),
             noninteractive: true,
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
 
         assert!(!journal_path.exists());
         assert_eq!(fs::read(target).unwrap(), b"published");

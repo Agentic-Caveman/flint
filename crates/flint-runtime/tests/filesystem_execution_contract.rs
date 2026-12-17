@@ -14,6 +14,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_attribute(permissions: &mut std::fs::Permissions) {
+    permissions.set_readonly(false);
+}
+
 /// Create a Windows directory junction for a fixture.
 ///
 /// `cmd` is resolved through COMSPEC rather than PATH: under the test
@@ -1219,7 +1225,13 @@ async fn c29_touch_updates_read_only_files_and_directories() {
     let directory_accessed = directory_metadata.accessed().unwrap();
     let contents = std::fs::read(&readonly).unwrap();
     let mut permissions = std::fs::metadata(&readonly).unwrap().permissions();
-    permissions.set_readonly(false);
+    #[cfg(windows)]
+    clear_readonly_attribute(&mut permissions);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
     std::fs::set_permissions(&readonly, permissions).unwrap();
 
     assert_eq!(result.shell_exit_code, Some(0), "{result:?}");

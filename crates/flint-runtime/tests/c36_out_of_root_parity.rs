@@ -1,7 +1,4 @@
-//! C36 out-of-root parity (CD -> ST), per the 2026-10-13 containment ruling.
-//!
-//! Reference: CD_C40_CTX_C36_ROOT_RECEIPT.md (OBSERVED, CD main `0be9b8f6`,
-//! receipt SHA256 f3e1721adefd0f3c5b831b13f0b8722a8ab65ce1de6dada4972cc6bc91f6e01f).
+//! C36 out-of-root parity based on Code Dweller's executed reference.
 //!
 //! The ruling: containment belongs in the host application layer. The runtime
 //! enforces granted capability/effect boundaries, so declared out-of-root
@@ -13,9 +10,9 @@ use async_trait::async_trait;
 use flint_core::ErrorCode;
 use flint_runtime::evidence::EvidenceEvent;
 use flint_runtime::{
-    AuthorizationRequest, CapabilityResolution, CapabilityRequest, CapabilityResolver,
-    EventSink, EvidenceSink, ExecutionLimits, ExecutionOutcome, ExecutionRequest, FlintRuntime,
-    HostError, LocalHost, LocalHostOptions, PolicyDecision, PolicyEngine, RuntimeEvent,
+    AuthorizationRequest, CapabilityRequest, CapabilityResolution, CapabilityResolver, EventSink,
+    EvidenceSink, ExecutionLimits, ExecutionOutcome, ExecutionRequest, FlintRuntime, HostError,
+    LocalHost, LocalHostOptions, PolicyDecision, PolicyEngine, RuntimeEvent,
     WorkspaceMutationEvent, WorkspaceMutationSink,
 };
 use std::collections::BTreeMap;
@@ -32,10 +29,30 @@ async fn c36_out_of_root_declared_effects_match_cd() {
 
     let cases: Vec<(&str, &str, i32, &str)> = vec![
         ("read_in_root_control", "sort in.txt", 0, "a\nb\n"),
-        ("read_out_of_root_sort", "sort ../outside_r.txt", 0, "alpha\nomega\nroot\n"),
-        ("read_out_of_root_head", "head -n 2 ../outside_r.txt", 0, "root\nalpha\n"),
-        ("read_out_of_root_grep", "grep root ../outside_r.txt", 0, "root\n"),
-        ("write_out_of_root_tee", "printf 'w\\n' | tee ../outside_w.txt", 0, "w\n"),
+        (
+            "read_out_of_root_sort",
+            "sort ../outside_r.txt",
+            0,
+            "alpha\nomega\nroot\n",
+        ),
+        (
+            "read_out_of_root_head",
+            "head -n 2 ../outside_r.txt",
+            0,
+            "root\nalpha\n",
+        ),
+        (
+            "read_out_of_root_grep",
+            "grep root ../outside_r.txt",
+            0,
+            "root\n",
+        ),
+        (
+            "write_out_of_root_tee",
+            "printf 'w\\n' | tee ../outside_w.txt",
+            0,
+            "w\n",
+        ),
     ];
 
     for (id, script, status, stdout) in cases {
@@ -91,7 +108,11 @@ async fn c36_out_of_root_declared_effects_match_cd() {
             }
         }
     }
-    assert!(mismatches.is_empty(), "c36 parity mismatches:\n{}", mismatches.join("\n"));
+    assert!(
+        mismatches.is_empty(),
+        "c36 parity mismatches:\n{}",
+        mismatches.join("\n")
+    );
 }
 
 // --- host containment is retained and honored --------------------------------
@@ -125,10 +146,7 @@ struct NoCapabilities;
 
 #[async_trait]
 impl CapabilityResolver for NoCapabilities {
-    async fn resolve(
-        &self,
-        request: CapabilityRequest,
-    ) -> Result<CapabilityResolution, HostError> {
+    async fn resolve(&self, request: CapabilityRequest) -> Result<CapabilityResolution, HostError> {
         Ok(CapabilityResolution::KnownUnavailable(request))
     }
 }

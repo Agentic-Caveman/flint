@@ -33,14 +33,14 @@ fn foundation_language_contract() {
 #[test]
 fn unquoted_windows_path_may_end_in_a_backslash() {
     let script = parse(r"cat E:\").expect("a trailing native separator is literal");
-    assert_eq!(
-        script.lists[0].first.commands[0].words[1].raw,
-        r"E:\"
-    );
+    assert_eq!(script.lists[0].first.commands[0].words[1].raw, r"E:\");
 }
 
 #[test]
 fn foundation_rejects_unsupported_constructs() {
+    let check = |script: &str| {
+        flint_core::check_profile(script, flint_core::LanguageProfile::Foundation).map_err(Box::new)
+    };
     for script in [
         "if true; then echo x; fi",
         "echo x &",
@@ -64,17 +64,22 @@ fn foundation_rejects_unsupported_constructs() {
 
 #[test]
 fn foundation_refuses_active_process_substitution() {
-    for (script, start) in [
-        ("diff <(printf a) <(printf b)", 5),
-        ("printf a >(cat)", 9),
-    ] {
+    let check = |script: &str| {
+        flint_core::check_profile(script, flint_core::LanguageProfile::Foundation).map_err(Box::new)
+    };
+    for (script, start) in [("diff <(printf a) <(printf b)", 5), ("printf a >(cat)", 9)] {
         let error = check(script).unwrap_err();
         assert_eq!(error.code, ErrorCode::UnsupportedConstruct);
         assert_eq!(error.construct.as_deref(), Some("process_substitution"));
         let span = error.span.unwrap();
         assert_eq!((span.start, span.end), (start, start + 2));
     }
-    for script in ["echo '<(literal)'", r"echo \>(literal)", "cat < '(file)'", "echo ok # >(comment)"] {
+    for script in [
+        "echo '<(literal)'",
+        r"echo \>(literal)",
+        "cat < '(file)'",
+        "echo ok # >(comment)",
+    ] {
         assert!(check(script).is_ok(), "{script}");
     }
 }
@@ -167,7 +172,10 @@ fn c02_negation_and_redirect_forms_are_accepted() {
     let pipeline = &script.lists[0].first;
     assert!(pipeline.negated);
     assert_eq!(pipeline.commands[0].redirections.len(), 4);
-    assert_eq!(pipeline.commands[0].redirections[2].kind, RedirectionKind::WriteBoth);
+    assert_eq!(
+        pipeline.commands[0].redirections[2].kind,
+        RedirectionKind::WriteBoth
+    );
 }
 
 #[test]
@@ -175,7 +183,10 @@ fn c03_escaped_shell_tokens_remain_argv_text() {
     let script = parse(r"echo \| \& \; \( \) \#").unwrap();
     let command = &script.lists[0].first.commands[0];
     let words: Vec<&str> = command.words.iter().map(|word| word.raw.as_str()).collect();
-    assert_eq!(words, vec!["echo", r"\|", r"\&", r"\;", r"\(", r"\)", r"\#"]);
+    assert_eq!(
+        words,
+        vec!["echo", r"\|", r"\&", r"\;", r"\(", r"\)", r"\#"]
+    );
 
     let find = parse(r"find . \( -name '*.rs' \)").unwrap();
     let words: Vec<&str> = find.lists[0].first.commands[0]
@@ -192,5 +203,10 @@ fn c03_escaped_shell_tokens_remain_argv_text() {
         .map(|word| word.raw.as_str())
         .collect();
     assert_eq!(words, vec!["echo", r"C:\Program", r"Files\x"]);
-    assert_eq!(parse("echo # comment").unwrap().lists[0].first.commands[0].words.len(), 1);
+    assert_eq!(
+        parse("echo # comment").unwrap().lists[0].first.commands[0]
+            .words
+            .len(),
+        1
+    );
 }

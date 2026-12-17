@@ -53,6 +53,7 @@ struct MarkedChar {
     backslash_separator: bool,
     empty: bool,
     pattern_active: bool,
+    argument_boundary: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -78,75 +79,13 @@ fn scan_dollar_expansion(
     depth: usize,
     get: impl Fn(usize) -> Option<char> + Copy,
 ) -> Result<usize, FlintError> {
-    if depth >= 128 {
-        return Err(FlintError::new(
-            ErrorCode::InvalidExpansion,
-            "shell expansion nesting limit exceeded",
-        ));
-    }
-    let open = get(start + 1).ok_or_else(|| scan_error("incomplete expansion", start))?;
-    let close = if open == '{' { '}' } else { ')' };
-    let mut nesting = 1usize;
-    let mut quote = None;
-    let mut i = start + 2;
-    while let Some(ch) = get(i) {
-        if quote == Some('\'') {
-            if ch == '\'' {
-                quote = None;
-            }
-            i += 1;
-            continue;
+    crate::substitution::scan(len, start, depth, get).map_err(|message| {
+        if message == "shell expansion nesting limit exceeded" {
+            FlintError::new(ErrorCode::InvalidExpansion, message)
+        } else {
+            scan_error(message, start)
         }
-        if ch == '\\' {
-            i = (i + 2).min(len);
-            continue;
-        }
-        if ch == '$' && quote.is_none() && get(i + 1) == Some('\'') {
-            // The recursive lexer/selected-word expander rejects this
-            // construct if reached. Skip its quoted body for balancing,
-            // without rejecting an unused parameter alternative.
-            i += 2;
-            let mut closed = false;
-            while let Some(ch) = get(i) {
-                if ch == '\\' {
-                    i = (i + 2).min(len);
-                } else if ch == '\'' {
-                    i += 1;
-                    closed = true;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            if !closed {
-                return Err(scan_error("unterminated ANSI-C quote", start));
-            }
-            continue;
-        }
-        if ch == '$' && matches!(get(i + 1), Some('{' | '(')) {
-            i = scan_dollar_expansion(len, i, depth + 1, get)?;
-            continue;
-        }
-        if quote == Some('"') {
-            if ch == '"' {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if matches!(ch, '\'' | '"') {
-            quote = Some(ch);
-        } else if ch == open && open == '(' {
-            nesting += 1;
-        } else if ch == close {
-            nesting -= 1;
-            if nesting == 0 {
-                return Ok(i + 1);
-            }
-        }
-        i += 1;
-    }
-    Err(scan_error("unterminated substitution", start))
+    })
 }
 
 pub fn assignment_name(raw: &str) -> Option<&str> {
@@ -166,7 +105,7 @@ fn scan_error(message: &str, at: usize) -> FlintError {
     })
 }
 
-pub(crate) fn dollar_expansion_end_bytes(raw: &str, start: usize) -> Result<usize, FlintError> {
+pub fn dollar_expansion_end_bytes(raw: &str, start: usize) -> Result<usize, FlintError> {
     let bytes = raw.as_bytes();
     scan_dollar_expansion(bytes.len(), start, 0, |index| {
         bytes.get(index).copied().map(char::from)
@@ -203,6 +142,15 @@ pub fn command_substitutions(raw: &str) -> Result<Vec<String>, FlintError> {
 /// Execute a substitution when expansion selects it. Each call sees the
 /// variables and status at that position in the enclosing word.
 pub trait CommandSubstitution: Send {
+    fn positional(&self) -> &[String] {
+        &[]
+    }
+    fn nounset(&self) -> bool {
+        false
+    }
+    fn option_flags(&self) -> Option<String> {
+        None
+    }
     fn substitute<'a>(
         &'a mut self,
         body: &'a str,
@@ -251,6 +199,33 @@ pub fn expand_word(
     }
 }
 
+/// Expand without brace, field or path generation; preserve quote masks for case/[[.
+pub async fn expand_scalar(
+    raw: &str,
+    variables: &mut BTreeMap<String, String>,
+    status: &mut ExpansionStatus,
+    substitute: &mut impl CommandSubstitution,
+) -> Result<(String, Vec<bool>), FlintError> {
+    let mut context = ExpansionContext {
+        variables,
+        home: None,
+    };
+    let marked = expand_marked(raw, &mut context, status, substitute, false, false, 0).await?;
+    let mut text = String::new();
+    let mut pattern = Vec::new();
+    for m in marked {
+        if m.argument_boundary {
+            text.push(' ');
+            pattern.push(false);
+        }
+        if !m.empty {
+            text.push(m.ch);
+            pattern.push(m.pattern_active);
+        }
+    }
+    Ok((text, pattern))
+}
+
 pub async fn expand_word_with(
     word: &Word,
     context: &mut ExpansionContext<'_>,
@@ -270,7 +245,10 @@ pub async fn expand_word_with(
         brace_words(&word.raw).map_err(|error| expansion_error(error).at(word.span.clone()))?
     };
     for alternative in alternatives {
-        if !assignment && matches!(alternative.as_str(), "$@" | "\"$@\"" | "${@}" | "\"${@}\"") {
+        if !assignment
+            && substitute.positional().is_empty()
+            && matches!(alternative.as_str(), "$@" | "\"$@\"" | "${@}" | "\"${@}\"")
+        {
             continue;
         }
         let (prefix, raw) = if assignment {
@@ -279,26 +257,17 @@ pub async fn expand_word_with(
         } else {
             (None, alternative.as_str())
         };
-        let marked = expand_marked(
-            raw,
-            context.variables,
-            context.home,
-            status,
-            substitute,
-            false,
-            assignment,
-            0,
-        )
-        .await
-        .map_err(|mut error| {
-            error.span = Some(if let Some(span) = error.span {
-                let relative = prefix.map_or(0, |name| name.len() + 1);
-                word.span_at(relative + span.start, span.end - span.start)
-            } else {
-                word.span.clone()
-            });
-            expansion_error(error)
-        })?;
+        let marked = expand_marked(raw, context, status, substitute, false, assignment, 0)
+            .await
+            .map_err(|mut error| {
+                error.span = Some(if let Some(span) = error.span {
+                    let relative = prefix.map_or(0, |name| name.len() + 1);
+                    word.span_at(relative + span.start, span.end - span.start)
+                } else {
+                    word.span.clone()
+                });
+                expansion_error(error)
+            })?;
         if let Some(name) = prefix {
             let value: String = marked.iter().filter(|m| !m.empty).map(|m| m.ch).collect();
             expanded.fields.push(format!("{name}={value}"));
@@ -332,8 +301,7 @@ fn expansion_error(mut error: FlintError) -> FlintError {
 /// second shell or by reinterpreting a variable's resolved contents.
 async fn expand_marked(
     raw: &str,
-    env: &mut BTreeMap<String, String>,
-    home: Option<&str>,
+    context: &mut ExpansionContext<'_>,
     status: &mut ExpansionStatus,
     command_substitute: &mut impl CommandSubstitution,
     outer_quoted: bool,
@@ -346,6 +314,8 @@ async fn expand_marked(
             "shell expansion nesting limit exceeded",
         ));
     }
+    let env = &mut *context.variables;
+    let home = context.home;
     let chars = raw.chars().collect::<Vec<_>>();
     let windows_drive_word =
         chars.len() >= 3 && chars[0].is_ascii_alphabetic() && chars[1] == ':' && chars[2] == '\\';
@@ -491,13 +461,22 @@ async fn expand_marked(
                 continue;
             }
             if let Some(next) = chars.get(index + 1).copied() {
-                if let Some(value) = special_parameter(next, status.current).map_err(|error| {
-                    let start = raw.char_indices().nth(index).map_or(raw.len(), |(i, _)| i);
-                    error.at(Span {
-                        start,
-                        end: start + 2,
-                    })
-                })? {
+                if next == '@' {
+                    positional_fields(&mut out, command_substitute.positional(), quoted);
+                    index += 2;
+                    continue;
+                }
+                if let Some(value) =
+                    special_parameter(next, status.current, command_substitute, env).map_err(
+                        |error| {
+                            let start = raw.char_indices().nth(index).map_or(raw.len(), |(i, _)| i);
+                            error.at(Span {
+                                start,
+                                end: start + 2,
+                            })
+                        },
+                    )?
+                {
                     push_expansion(&mut out, &value, quoted);
                     index += 2;
                     continue;
@@ -509,7 +488,7 @@ async fn expand_marked(
             }
             if end > index + 1 {
                 let name = chars[index + 1..end].iter().collect::<String>();
-                let value = env.get(&name).map(String::as_str).unwrap_or_default();
+                let value = named_parameter(env, &name, command_substitute.nounset())?;
                 push_expansion(&mut out, value, quoted);
                 index = end;
                 continue;
@@ -545,6 +524,7 @@ impl MarkedChar {
             backslash_separator: false,
             empty: true,
             pattern_active: false,
+            argument_boundary: false,
         }
     }
 }
@@ -567,6 +547,7 @@ fn push_text_with_separator(
         backslash_separator: ch == '\\' && backslash_is_separator,
         empty: false,
         pattern_active: glob,
+        argument_boundary: false,
     }));
 }
 
@@ -584,6 +565,18 @@ fn split_fields(chars: &[MarkedChar], ifs: &str) -> Vec<(String, Vec<bool>, Vec<
     let mut i = 0;
     while i < chars.len() {
         let m = &chars[i];
+        if m.argument_boundary {
+            if present {
+                fields.push((
+                    std::mem::take(&mut current),
+                    std::mem::take(&mut glob),
+                    std::mem::take(&mut separators),
+                ));
+            }
+            present = false;
+            i += 1;
+            continue;
+        }
         if delimiter(m) {
             let mut nonwhite = !whitespace(m);
             i += 1;
@@ -637,13 +630,22 @@ async fn expand_parameter_marked(
     let mut out = Vec::new();
     let mut chars = expression.chars();
     if let (Some(only), None) = (chars.next(), chars.next()) {
-        if let Some(value) = special_parameter(only, status.current)? {
+        if only == '@' {
+            positional_fields(&mut out, substitute.positional(), quoted);
+            return Ok(out);
+        }
+        if let Some(value) = special_parameter(only, status.current, substitute, env)? {
             push_expansion(&mut out, &value, quoted);
             return Ok(out);
         }
     }
     if let Some(name) = expression.strip_prefix('#') {
+        if substitute.option_flags().is_some() && matches!(name, "@" | "*") {
+            push_expansion(&mut out, &substitute.positional().len().to_string(), quoted);
+            return Ok(out);
+        }
         validate_variable_name(name)?;
+        named_parameter(env, name, substitute.nounset())?;
         let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
             .iter()
             .find_map(|key| env.get(*key).filter(|v| !v.is_empty()));
@@ -666,13 +668,23 @@ async fn expand_parameter_marked(
         .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
         .count();
     let (name, tail) = expression.split_at(name_end);
-    validate_variable_name(name)?;
+    let positional = name
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n != 0 && substitute.option_flags().is_some());
+    if positional.is_none() {
+        validate_variable_name(name)?;
+    }
+    let parameter = |env: &BTreeMap<String, String>| match positional {
+        Some(n) => substitute.positional().get(n - 1).cloned(),
+        None => env.get(name).cloned(),
+    };
     if tail.is_empty() {
-        push_expansion(
-            &mut out,
-            env.get(name).map(String::as_str).unwrap_or_default(),
-            quoted,
-        );
+        let value = parameter(env);
+        if value.is_none() && substitute.nounset() {
+            return Err(unbound(name));
+        }
+        push_expansion(&mut out, value.as_deref().unwrap_or_default(), quoted);
         return Ok(out);
     }
     let (colon, operator_word) = if let Some(rest) = tail.strip_prefix(':') {
@@ -685,7 +697,13 @@ async fn expand_parameter_marked(
         .next()
         .filter(|c| matches!(c, '-' | '=' | '+' | '?'))
     {
-        let current = env.get(name).cloned();
+        let current = parameter(env);
+        if op == '=' && positional.is_some() {
+            return Err(FlintError::new(
+                ErrorCode::InvalidExpansion,
+                "cannot assign positional parameter",
+            ));
+        }
         let missing = current.is_none() || (colon && current.as_deref() == Some(""));
         let selected = if op == '+' { !missing } else { missing };
         if selected {
@@ -699,7 +717,16 @@ async fn expand_parameter_marked(
                     }
                 } else {
                     let values = Box::pin(expand_marked(
-                        word, env, home, status, substitute, false, false, depth,
+                        word,
+                        &mut ExpansionContext {
+                            variables: &mut *env,
+                            home,
+                        },
+                        status,
+                        substitute,
+                        false,
+                        false,
+                        depth,
                     ))
                     .await?;
                     let ifs = env.get("IFS").map(String::as_str).unwrap_or(" \t\n");
@@ -720,7 +747,16 @@ async fn expand_parameter_marked(
             }
             let word = &operator_word[1..];
             let mut values = Box::pin(expand_marked(
-                word, env, home, status, substitute, quoted, true, depth,
+                word,
+                &mut ExpansionContext {
+                    variables: &mut *env,
+                    home,
+                },
+                status,
+                substitute,
+                quoted,
+                true,
+                depth,
             ))
             .await?;
             if op == '=' {
@@ -745,8 +781,19 @@ async fn expand_parameter_marked(
         return Ok(out);
     }
     if tail.starts_with(['%', '#', '/']) {
-        return expand_pattern_parameter(name, tail, env, home, status, substitute, quoted, depth)
-            .await;
+        return expand_pattern_parameter(
+            name,
+            tail,
+            &mut ExpansionContext {
+                variables: env,
+                home,
+            },
+            status,
+            substitute,
+            quoted,
+            depth,
+        )
+        .await;
     }
     Err(FlintError::new(
         ErrorCode::InvalidExpansion,
@@ -844,8 +891,7 @@ fn append_parameter_replacement(
 async fn expand_pattern_parameter(
     name: &str,
     tail: &str,
-    env: &mut BTreeMap<String, String>,
-    home: Option<&str>,
+    context: &mut ExpansionContext<'_>,
     status: &mut ExpansionStatus,
     substitute: &mut impl CommandSubstitution,
     quoted: bool,
@@ -875,8 +921,7 @@ async fn expand_pattern_parameter(
     // inside the operator word protect wildcard syntax and replacement '&'.
     let marked = Box::pin(expand_marked(
         pattern_raw,
-        env,
-        home,
+        context,
         status,
         substitute,
         false,
@@ -888,8 +933,7 @@ async fn expand_pattern_parameter(
     let replacement = if op == b'/' {
         Box::pin(expand_marked(
             replacement_raw,
-            env,
-            home,
+            context,
             status,
             substitute,
             false,
@@ -900,7 +944,7 @@ async fn expand_pattern_parameter(
     } else {
         Vec::new()
     };
-    let Some(value) = env.get(name) else {
+    let Some(value) = context.variables.get(name) else {
         push_expansion(&mut out, "", quoted);
         return Ok(out);
     };
@@ -1197,7 +1241,8 @@ async fn eval_arithmetic_source(
             "shell expansion nesting limit exceeded",
         ));
     }
-    if !expression.contains("$(") {
+    let active = substitute.option_flags().is_some();
+    if !expression.contains("$(") && !(active && expression.contains('$')) {
         return Arithmetic::new(expression, env)
             .eval()
             .map_err(|message| FlintError::new(ErrorCode::ArithmeticError, message));
@@ -1242,6 +1287,55 @@ async fn eval_arithmetic_source(
                 expanded.push_str(output.trim_end_matches(['\r', '\n']));
             }
             i = end;
+        } else if active && chars[i] == '$' {
+            // Positional and named values enter the arithmetic evaluator as
+            // operands only, never as another expansion or shell program.
+            let (name, end) = if chars.get(i + 1) == Some(&'{') {
+                let end = dollar_expansion_end(&chars, i)?;
+                (chars[i + 2..end - 1].iter().collect::<String>(), end)
+            } else {
+                let mut end = i + 1;
+                if chars
+                    .get(end)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+                {
+                    while chars
+                        .get(end)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    {
+                        end += 1;
+                    }
+                } else if end < chars.len() {
+                    end += 1;
+                }
+                (chars[i + 1..end].iter().collect::<String>(), end)
+            };
+            let value = match name.as_str() {
+                "#" => substitute.positional().len().to_string(),
+                "?" => status.current.to_string(),
+                _ if crate::compound::shell_identifier(&name) => {
+                    named_parameter(env, &name, substitute.nounset())?.to_owned()
+                }
+                _ => {
+                    let index = name
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| {
+                            FlintError::new(
+                                ErrorCode::InvalidExpansion,
+                                "expected arithmetic parameter",
+                            )
+                        })?;
+                    match substitute.positional().get(index - 1) {
+                        Some(value) => value.clone(),
+                        None if substitute.nounset() => return Err(unbound(&name)),
+                        None => String::new(),
+                    }
+                }
+            };
+            expanded.push_str(&value);
+            i = end;
         } else {
             expanded.push(chars[i]);
             i += 1;
@@ -1252,7 +1346,45 @@ async fn eval_arithmetic_source(
         .map_err(|message| FlintError::new(ErrorCode::ArithmeticError, message))
 }
 
-fn special_parameter(name: char, status: i32) -> Result<Option<String>, FlintError> {
+fn unbound(name: &str) -> FlintError {
+    FlintError::new(
+        ErrorCode::InvalidExpansion,
+        format!("{name}: unbound variable"),
+    )
+    .construct("unbound_variable")
+    .with_shell_exit_code(127)
+}
+
+fn named_parameter<'a>(
+    env: &'a BTreeMap<String, String>,
+    name: &str,
+    nounset: bool,
+) -> Result<&'a str, FlintError> {
+    match env.get(name) {
+        Some(value) => Ok(value),
+        None if nounset => Err(unbound(name)),
+        None => Ok(""),
+    }
+}
+
+fn positional_fields(out: &mut Vec<MarkedChar>, args: &[String], quoted: bool) {
+    for (n, arg) in args.iter().enumerate() {
+        if n != 0 {
+            out.push(MarkedChar {
+                argument_boundary: true,
+                ..MarkedChar::empty()
+            });
+        }
+        push_expansion(out, arg, quoted);
+    }
+}
+
+fn special_parameter(
+    name: char,
+    status: i32,
+    context: &impl CommandSubstitution,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<String>, FlintError> {
     let refuse = |what: &str| {
         Err(FlintError::new(
             ErrorCode::UnsupportedConstruct,
@@ -1262,19 +1394,32 @@ fn special_parameter(name: char, status: i32) -> Result<Option<String>, FlintErr
     Ok(match name {
         // The exit status of the most recent foreground pipeline.
         '?' => Some(status.to_string()),
-        // No positional parameters: none can be passed to a Flint script.
-        '#' => Some("0".to_string()),
-        '@' | '*' => Some(String::new()),
+        '#' => Some(context.positional().len().to_string()),
+        '*' => Some(
+            context.positional().join(
+                &env.get("IFS")
+                    .map_or_else(|| " ".into(), |ifs| ifs.chars().take(1).collect::<String>()),
+            ),
+        ),
+        '0' if context.option_flags().is_some() => Some("flint".into()),
         '0' => return refuse("the shell's own name"),
-        digit if digit.is_ascii_digit() => Some(String::new()),
+        digit if digit.is_ascii_digit() => {
+            match context.positional().get(digit as usize - '1' as usize) {
+                Some(value) => Some(value.clone()),
+                None if context.nounset() => return Err(unbound(&digit.to_string())),
+                None => Some(String::new()),
+            }
+        }
         // A process identity Flint does not have. The host PID belongs to a
         // different process than the shell being emulated, and is not
         // reproducible either.
         '$' => return refuse("shell process id"),
         // Job control: Flint has no background jobs to report.
         '!' => return refuse("last background job id"),
-        // Shell option flags: Flint has no option model to report.
-        '-' => return refuse("shell option flags"),
+        '-' => match context.option_flags() {
+            Some(flags) => Some(flags),
+            None => return refuse("shell option flags"),
+        },
         _ => None,
     })
 }

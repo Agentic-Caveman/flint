@@ -40,12 +40,16 @@ async fn loopback_fetch_reauthorizes_redirects_and_enforces_body_and_time_limits
             let read = stream.read(&mut bytes).await.unwrap();
             if String::from_utf8_lossy(&bytes[..read]).starts_with("GET /redirect ") {
                 stream
-                    .write_all(b"HTTP/1.1 302 Found\r\nLocation: /body\r\nContent-Length: 0\r\n\r\n")
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: /body\r\nContent-Length: 0\r\n\r\n",
+                    )
                     .await
                     .unwrap();
             } else {
                 stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nFlint")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nFlint",
+                    )
                     .await
                     .unwrap();
             }
@@ -100,10 +104,17 @@ async fn fetch_denies_non_loopback_credentials_and_marks_over_limit_output_files
     let state = tempfile::tempdir().unwrap();
     let host = host(workspace.path(), state.path()).await;
 
-    for url in ["https://example.com", "http://user:secret@127.0.0.1/private"] {
+    for url in [
+        "https://example.com",
+        "http://user:secret@127.0.0.1/private",
+    ] {
         let result = host
             .runtime()
-            .execute(request(format!("fetch {url}"), workspace.path(), state.path()))
+            .execute(request(
+                format!("fetch {url}"),
+                workspace.path(),
+                state.path(),
+            ))
             .await
             .unwrap();
         assert_eq!(result.outcome, ExecutionOutcome::Denied);
@@ -168,8 +179,14 @@ async fn zip_tar_and_gzip_round_trip_in_lexical_order() {
 
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     for directory in ["zip-out", "tar-out", "tgz-out"] {
-        assert_eq!(std::fs::read(workspace.path().join(directory).join("source/a.txt")).unwrap(), b"A");
-        assert_eq!(std::fs::read(workspace.path().join(directory).join("source/b.txt")).unwrap(), b"B");
+        assert_eq!(
+            std::fs::read(workspace.path().join(directory).join("source/a.txt")).unwrap(),
+            b"A"
+        );
+        assert_eq!(
+            std::fs::read(workspace.path().join(directory).join("source/b.txt")).unwrap(),
+            b"B"
+        );
     }
 }
 
@@ -211,7 +228,8 @@ async fn archive_traversal_devices_links_and_limits_fail_before_commit() {
     header.set_size(0);
     header.set_mode(0o777);
     header.set_cksum();
-    tar.append_link(&mut header, "link.txt", "target.txt").unwrap();
+    tar.append_link(&mut header, "link.txt", "target.txt")
+        .unwrap();
     tar.finish().unwrap();
 
     let host = host(workspace.path(), state.path()).await;
@@ -229,21 +247,47 @@ async fn archive_traversal_devices_links_and_limits_fail_before_commit() {
     }
     let result = host
         .runtime()
-        .execute(request("tar -xf link.tar -C out".into(), workspace.path(), state.path()))
+        .execute(request(
+            "tar -xf link.tar -C out".into(),
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
 
-    let mut entry_limited = request("unzip many.zip -d out".into(), workspace.path(), state.path());
+    let mut entry_limited = request(
+        "unzip many.zip -d out".into(),
+        workspace.path(),
+        state.path(),
+    );
     entry_limited.limits.archive_entries = 1;
     let result = host.runtime().execute(entry_limited).await.unwrap();
-    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::ArchiveLimitExceeded);
-    let mut byte_limited = request("unzip many.zip -d out".into(), workspace.path(), state.path());
+    assert_eq!(
+        result.runtime_error.unwrap().code,
+        ErrorCode::ArchiveLimitExceeded
+    );
+    let mut byte_limited = request(
+        "unzip many.zip -d out".into(),
+        workspace.path(),
+        state.path(),
+    );
     byte_limited.limits.archive_expanded_bytes = 4;
     let result = host.runtime().execute(byte_limited).await.unwrap();
-    assert_eq!(result.runtime_error.unwrap().code, ErrorCode::ArchiveLimitExceeded);
+    assert_eq!(
+        result.runtime_error.unwrap().code,
+        ErrorCode::ArchiveLimitExceeded
+    );
 
-    assert_eq!(std::fs::read(workspace.path().join("out/keep.txt")).unwrap(), b"keep");
-    assert_eq!(std::fs::read_dir(workspace.path().join("out")).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read(workspace.path().join("out/keep.txt")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(
+        std::fs::read_dir(workspace.path().join("out"))
+            .unwrap()
+            .count(),
+        1
+    );
     assert!(!workspace.path().join("escape.txt").exists());
 }

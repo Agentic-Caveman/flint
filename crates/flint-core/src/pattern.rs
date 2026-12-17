@@ -7,10 +7,12 @@ enum GlobToken {
     Literal(char),
 }
 
+type CharacterClassPredicate = fn(char) -> bool;
+
 enum GlobSetMember {
     Character(char),
     Range(char, char),
-    Class(fn(char) -> bool),
+    Class(CharacterClassPredicate),
 }
 
 struct GlobSet {
@@ -111,7 +113,11 @@ fn glob_set(pattern: &[char], mask: &[bool], start: usize, end: usize) -> GlobSe
     GlobSet { negated, members }
 }
 
-fn named_class(pattern: &[char], mask: &[bool], start: usize) -> Option<(usize, fn(char) -> bool)> {
+fn named_class(
+    pattern: &[char],
+    mask: &[bool],
+    start: usize,
+) -> Option<(usize, CharacterClassPredicate)> {
     if mask.get(start) != Some(&true) || !pattern.get(start..)?.starts_with(&['[', ':']) {
         return None;
     }
@@ -125,22 +131,28 @@ fn named_class(pattern: &[char], mask: &[bool], start: usize) -> Option<(usize, 
     {
         return None;
     }
-    let predicate: fn(char) -> bool = match name[..length].iter().collect::<String>().as_str() {
-        "alnum" => char::is_alphanumeric,
-        "alpha" => char::is_alphabetic,
-        "blank" => |c| matches!(c, ' ' | '\t'),
-        "cntrl" => char::is_control,
-        "digit" => |c| c.is_ascii_digit(),
-        "graph" => |c| !c.is_whitespace() && !c.is_control(),
-        "lower" => char::is_lowercase,
-        "print" => |c| !c.is_control(),
-        "punct" => |c| c.is_ascii_punctuation(),
-        "space" => char::is_whitespace,
-        "upper" => char::is_uppercase,
-        "xdigit" => |c| c.is_ascii_hexdigit(),
-        _ => return None,
-    };
+    let predicate: CharacterClassPredicate =
+        match name[..length].iter().collect::<String>().as_str() {
+            "alnum" => char::is_alphanumeric,
+            "alpha" => char::is_alphabetic,
+            "blank" => |c| matches!(c, ' ' | '\t'),
+            "cntrl" => char::is_control,
+            "digit" => |c| c.is_ascii_digit(),
+            "graph" => |c| !c.is_whitespace() && !c.is_control(),
+            "lower" => char::is_lowercase,
+            "print" => |c| !c.is_control(),
+            "punct" => |c| c.is_ascii_punctuation(),
+            "space" => char::is_whitespace,
+            "upper" => char::is_uppercase,
+            "xdigit" => |c| c.is_ascii_hexdigit(),
+            _ => return None,
+        };
     Some((start + length + 4, predicate))
+}
+
+pub fn try_matches(pattern: &str, mask: &[bool], value: &str) -> Result<bool, FlintError> {
+    let bounds = match_bounds(pattern, mask, value)?;
+    Ok(bounds[0].is_some_and(|(_, end)| end == value.chars().count()))
 }
 
 pub fn matches(pattern: &str, mask: &[bool], value: &str) -> bool {

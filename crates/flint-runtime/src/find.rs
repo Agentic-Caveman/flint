@@ -1,6 +1,6 @@
 //! `find` expression semantics, transferred from the pinned embedded
-//! implementation (Code Dweller @ 3bacd37, certificates find-expression 40/40
-//! and find-time-window 52/52).
+//! implementation (Code Dweller's reference passed 40 find-expression and 52
+//! find-time-window cases).
 //!
 //! One parsed tree — `FindExpr` — is the only interpretation: operator
 //! precedence is GNU's (`!` binds tightest, then AND by juxtaposition or
@@ -781,6 +781,13 @@ struct FindEval<'a> {
     out: &'a mut Vec<u8>,
 }
 
+struct WalkContext<'a> {
+    fs: &'a FileSystem,
+    cwd: &'a Path,
+    validated: &'a ValidatedFind,
+    now: SystemTime,
+}
+
 impl FindEval<'_> {
     fn eval(&mut self, expr: &FindExpr) -> bool {
         match expr {
@@ -988,7 +995,12 @@ fn walk_starts(
     validated: &ValidatedFind,
     mut start_error: impl FnMut(&str, FlintError) -> Result<(), FlintError>,
 ) -> Result<Vec<u8>, FlintError> {
-    let now = SystemTime::now();
+    let context = WalkContext {
+        fs,
+        cwd,
+        validated,
+        now: SystemTime::now(),
+    };
     let mut out = Vec::new();
     for start in &validated.starts {
         let metadata = match find_entry_metadata(fs, cwd, start) {
@@ -998,7 +1010,7 @@ fn walk_starts(
                 continue;
             }
         };
-        walk(fs, cwd, start, metadata, 0, validated, now, &mut out)?;
+        walk(&context, start, metadata, 0, &mut out)?;
     }
     Ok(out)
 }
@@ -1019,13 +1031,10 @@ fn find_entry_metadata(
 }
 
 fn walk(
-    fs: &FileSystem,
-    cwd: &Path,
+    context: &WalkContext<'_>,
     display: &str,
     metadata: std::fs::Metadata,
     depth: usize,
-    validated: &ValidatedFind,
-    now: SystemTime,
     out: &mut Vec<u8>,
 ) -> Result<(), FlintError> {
     let reparse = crate::filesystem::is_reparse_point(&metadata);
@@ -1043,21 +1052,21 @@ fn walk(
             len: metadata.len(),
             modified: metadata.modified().ok(),
         },
-        now,
+        now: context.now,
         pruned: false,
         out,
     };
-    if eval.eval(&validated.expr) && validated.default_print {
+    if eval.eval(&context.validated.expr) && context.validated.default_print {
         eval.out.extend_from_slice(display.as_bytes());
         eval.out.push(b'\n');
     }
     if !is_dir || eval.pruned {
         return Ok(());
     }
-    if validated.max_depth.is_some_and(|max| depth >= max) {
+    if context.validated.max_depth.is_some_and(|max| depth >= max) {
         return Ok(());
     }
-    let mut entries = fs.read_dir(cwd, Path::new(display))?;
+    let mut entries = context.fs.read_dir(context.cwd, Path::new(display))?;
     #[cfg(windows)]
     entries.sort_by_cached_key(|entry| {
         entry
@@ -1078,17 +1087,8 @@ fn walk(
             "/"
         };
         let child_display = format!("{display}{separator}{name}");
-        let metadata = find_entry_metadata(fs, cwd, &child_display)?;
-        walk(
-            fs,
-            cwd,
-            &child_display,
-            metadata,
-            depth + 1,
-            validated,
-            now,
-            out,
-        )?;
+        let metadata = find_entry_metadata(context.fs, context.cwd, &child_display)?;
+        walk(context, &child_display, metadata, depth + 1, out)?;
     }
     Ok(())
 }
