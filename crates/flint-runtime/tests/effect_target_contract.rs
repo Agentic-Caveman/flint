@@ -1036,3 +1036,48 @@ async fn c29_recursive_rm_denial_on_a_descendant_prevents_all_mutation() {
         .collect::<Vec<_>>();
     assert!(paths.iter().any(|path| path.ends_with("tree/nested/child.txt")));
 }
+
+/// Stop while an *actual descendant read* is in approval, not before dispatch.
+/// Neither a cancelled archive nor the next shell command may be published.
+#[tokio::test]
+async fn descendant_traversal_stop_is_terminal_and_does_not_commit_an_output() {
+    struct Gate {
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl PolicyEngine for Gate {
+        async fn evaluate(&self, request: AuthorizationRequest) -> Result<PolicyDecision, HostError> {
+            if matches!(request, AuthorizationRequest::FileRead { ref path, .. } if path.ends_with("inner.txt")) {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(PolicyDecision::Allow)
+        }
+    }
+    for command in ["du -s tree", "env du -s tree", "diff -r tree second",
+                    "zip result.zip tree", "tar -cf result.tar tree"] {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        for folder in ["tree", "second"] {
+            let folder = root.path().join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("inner.txt"), b"ordinary fixture").unwrap();
+        }
+        let gate = Arc::new(Gate { entered: Default::default(), resume: Default::default() });
+        let runtime = runtime_with_policy(gate.clone());
+        let script = format!("{command}; echo unexpected > after.txt");
+        let h = runtime.start(request(&script, root.path(), state.path())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()).await
+            .unwrap_or_else(|_| panic!("{command}: did not reach descendant"));
+        h.cancel();
+        gate.resume.notify_one();
+        let r = h.wait().await.unwrap();
+        assert_eq!(r.outcome, ExecutionOutcome::Cancelled, "{command}: {r:?}");
+        assert_eq!(r.runtime_error.as_ref().map(|e| &e.code), Some(&ErrorCode::Cancelled));
+        assert_eq!(r.runtime_error.as_ref().and_then(|e| e.cleanup_complete), Some(true));
+        for file in ["after.txt","result.zip","result.tar"] {
+            assert!(!root.path().join(file).exists(), "{command}: unexpected {file}");
+        }
+    }
+}

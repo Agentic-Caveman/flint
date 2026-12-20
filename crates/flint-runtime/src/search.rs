@@ -1,7 +1,10 @@
+use crate::api::check_cancellation;
 use crate::filesystem::FileSystem;
 use flint_core::{ErrorCode, FlintError};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::AtomicU8;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryType { File, Directory }
@@ -44,6 +47,7 @@ pub(crate) fn grep_files(
     root: &Path,
     exclude_dirs: &[String],
     follow_links: bool,
+    cancel_reason: Option<&AtomicU8>,
 ) -> Result<Vec<(PathBuf, PathBuf)>, FlintError> {
     use crate::filesystem::{is_reparse_point, EffectKind};
 
@@ -51,6 +55,7 @@ pub(crate) fn grep_files(
     let mut active = Vec::new();
     let mut pending = vec![(root.to_path_buf(), PathBuf::new(), false)];
     while let Some((path, relative, leaving)) = pending.pop() {
+        check_cancellation(cancel_reason)?;
         if leaving {
             active.pop();
             continue;
@@ -127,11 +132,7 @@ impl<'a> GrepReadWindow<'a> {
     }
 
     fn check_cancellation(&self) -> Result<(), FlintError> {
-        match self.cancel_reason.map(|reason| reason.load(Ordering::Acquire)) {
-            Some(1) => Err(FlintError::new(ErrorCode::Cancelled, "execution cancelled")),
-            Some(2) => Err(FlintError::new(ErrorCode::TimedOut, "execution timed out")),
-            _ => Ok(()),
-        }
+        check_cancellation(self.cancel_reason)
     }
 
     fn read_size(&mut self, saved: usize, remaining: Option<usize>, stdin: bool) -> usize {

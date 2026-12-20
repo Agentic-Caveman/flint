@@ -372,7 +372,7 @@ fn range_matches(
     false
 }
 
-pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8]) -> Result<Vec<u8>, FlintError> {
+pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<Vec<u8>, FlintError> {
     let mut regexes = SedRegexes::new();
     let mut replacements = Vec::with_capacity(plan.clauses.len());
     for clause in &plan.clauses {
@@ -407,11 +407,16 @@ pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8]) -> Result<Vec<u8>, Fl
     }
 
     let records = input.split_inclusive(|byte| *byte == b'\n');
-    let total = records.clone().count();
+    let mut total = 0;
+    for _ in records.clone() {
+        crate::api::check_cancellation(cancel_reason)?;
+        total += 1;
+    }
     let mut out = Vec::new();
     let mut range_states = vec![false; plan.clauses.len()];
     let mut previous_unterminated = false;
     for (index, record) in records.enumerate() {
+        crate::api::check_cancellation(cancel_reason)?;
         let terminated = record.ends_with(b"\n");
         let mut text = record.strip_suffix(b"\n").unwrap_or(record).to_vec();
         let mut emit = |text: &[u8]| {
@@ -1298,10 +1303,15 @@ pub(crate) fn run_awk(
     input: &str,
     filename: &str,
     separator: Option<char>,
-) -> String {
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+) -> Result<String, FlintError> {
     let mut output = String::new();
     let mut vars = std::collections::BTreeMap::new();
-    let mut lines: Vec<&str> = input.split('\n').collect();
+    let mut lines = Vec::new();
+    for line in input.split('\n') {
+        crate::api::check_cancellation(cancel_reason)?;
+        lines.push(line);
+    }
     if lines.last().is_some_and(|last| last.is_empty()) {
         lines.pop();
     }
@@ -1313,6 +1323,7 @@ pub(crate) fn run_awk(
     }
     let total = lines.len();
     for (index, line) in lines.iter().enumerate() {
+        crate::api::check_cancellation(cancel_reason)?;
         let nr = index + 1;
         let fields = split_awk_fields(line, separator);
         let record = AwkRecord {
@@ -1350,7 +1361,7 @@ pub(crate) fn run_awk(
             run_stmts(stmts, Some(&end_record), &mut vars, &mut output);
         }
     }
-    output
+    Ok(output)
 }
 
 fn run_stmts(

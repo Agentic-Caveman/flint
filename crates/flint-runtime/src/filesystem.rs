@@ -674,28 +674,41 @@ impl FileSystem {
         }
     }
 
-    pub(crate) fn read_limited(
+    /// Read an already-authorized operand in chunks. Stop is observed
+    /// between reads; the operating system owns any single in-progress read.
+    pub(crate) fn read_interruptible(
         &self,
         cwd: &Path,
         path: &Path,
-        limit: usize,
+        limit: Option<usize>,
+        cancel: Option<&std::sync::atomic::AtomicU8>,
     ) -> Result<Vec<u8>, FlintError> {
         let Some(target) = self.read_source(cwd, path)? else {
             return Ok(Vec::new());
         };
+        let mut file = fs::File::open(target).map_err(io_error)?;
         let mut bytes = Vec::new();
-        fs::File::open(target)
-            .map_err(io_error)?
-            .take((limit as u64).saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(io_error)?;
-        if bytes.len() > limit {
-            return Err(FlintError::new(
-                ErrorCode::ExecutionFailed,
-                format!("input exceeds {limit} bytes"),
-            ));
+        let mut chunk = [0; 64 * 1024];
+        loop {
+            crate::api::check_cancellation(cancel)?;
+            let size = limit.map_or(chunk.len(), |max| {
+                chunk.len().min(max.saturating_sub(bytes.len()).saturating_add(1))
+            });
+            let n = match file.read(&mut chunk[..size]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io_error(e)),
+            };
+            if n == 0 {
+                return Ok(bytes);
+            }
+            if let Some(max) = limit {
+                if n > max.saturating_sub(bytes.len()) {
+                    return Err(FlintError::new(ErrorCode::ExecutionFailed, format!("input exceeds {max} bytes")));
+                }
+            }
+            bytes.extend_from_slice(&chunk[..n]);
         }
-        Ok(bytes)
     }
 
     fn read_source(&self, cwd: &Path, path: &Path) -> Result<Option<PathBuf>, FlintError> {
@@ -727,11 +740,23 @@ impl FileSystem {
     }
 
     pub fn read_dir(&self, cwd: &Path, path: &Path) -> Result<Vec<PathBuf>, FlintError> {
+        self.read_dir_with_check(cwd, path, &|| Ok(()))
+    }
+
+    fn read_dir_with_check(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        check: &impl Fn() -> Result<(), FlintError>,
+    ) -> Result<Vec<PathBuf>, FlintError> {
+        check()?;
         let directory = self.resolve_existing(cwd, path, EffectKind::Read)?;
-        let mut entries = fs::read_dir(directory)
-            .map_err(io_error)?
-            .map(|entry| entry.map(|entry| entry.path()).map_err(io_error))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(directory).map_err(io_error)? {
+            check()?;
+            entries.push(entry.map_err(io_error)?.path());
+        }
+        check()?;
         entries.sort_by(|a, b| {
             a.to_string_lossy()
                 .as_bytes()
@@ -850,6 +875,17 @@ impl FileSystem {
         cwd: &Path,
         path: &Path,
     ) -> Result<Vec<PathBuf>, FlintError> {
+        self.recursive_delete_targets_with_check(cwd, path, &|| Ok(()))
+    }
+
+    /// Read-only preparation; no approval or removal is performed here.
+    pub(crate) fn recursive_delete_targets_with_check(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        check: &impl Fn() -> Result<(), FlintError>,
+    ) -> Result<Vec<PathBuf>, FlintError> {
+        check()?;
         let target = match self.resolve_entry(cwd, path, EffectKind::Delete) {
             Ok(target) => target,
             Err(error)
@@ -869,7 +905,7 @@ impl FileSystem {
                 return Ok(vec![absolute(cwd, path)]);
             }
             if metadata.is_dir() && !is_reparse_point(&metadata) {
-                self.collect_recursive_delete_targets(cwd, &target, &mut targets)?;
+                self.collect_recursive_delete_targets(cwd, &target, &mut targets, check)?;
             }
         }
         Ok(targets)
@@ -880,12 +916,14 @@ impl FileSystem {
         cwd: &Path,
         directory: &Path,
         targets: &mut Vec<PathBuf>,
+        check: &impl Fn() -> Result<(), FlintError>,
     ) -> Result<(), FlintError> {
-        for child in self.read_dir(cwd, directory)? {
+        for child in self.read_dir_with_check(cwd, directory, check)? {
+            check()?;
             targets.push(child.clone());
             let metadata = fs::symlink_metadata(&child).map_err(io_error)?;
             if metadata.is_dir() && !is_reparse_point(&metadata) {
-                self.collect_recursive_delete_targets(cwd, &child, targets)?;
+                self.collect_recursive_delete_targets(cwd, &child, targets, check)?;
             }
         }
         Ok(())
@@ -2756,5 +2794,48 @@ mod tests {
             .publish_prepared_output(&root, &original, &prepared, b"new", false, None)
             .is_err());
         assert!(!directory.join("output.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod recursive_prepare_stop_test {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[test]
+    fn recursive_remove_plan_stops_inside_discovery_without_mutating() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let tree = root.join("tree");
+        fs::create_dir_all(tree.join("nested")).unwrap();
+        for i in 0..16 {
+            fs::write(tree.join("nested").join(i.to_string()), b"inert").unwrap();
+        }
+        let filesystem = FileSystem::new(root).unwrap();
+        let expected = filesystem
+            .recursive_delete_targets(root, Path::new("tree"))
+            .unwrap();
+        assert_eq!(expected.len(), 18);
+        for (reason, code) in [(1, ErrorCode::Cancelled), (2, ErrorCode::TimedOut)] {
+            let calls = Cell::new(0);
+            let flag = AtomicU8::new(0);
+            let error = filesystem
+                .recursive_delete_targets_with_check(root, Path::new("tree"), &|| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 9 {
+                        flag.store(reason, Ordering::Release);
+                    }
+                    crate::api::check_cancellation(Some(&flag))
+                })
+                .unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(error.cleanup_complete, Some(true));
+            assert_eq!(calls.get(), 9);
+            assert_eq!(
+                filesystem.recursive_delete_targets(root, Path::new("tree")).unwrap(),
+                expected,
+            );
+        }
     }
 }

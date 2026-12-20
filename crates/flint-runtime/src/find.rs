@@ -785,6 +785,7 @@ struct WalkContext<'a> {
     fs: &'a FileSystem,
     cwd: &'a Path,
     validated: &'a ValidatedFind,
+    cancel_reason: Option<&'a std::sync::atomic::AtomicU8>,
     now: SystemTime,
 }
 
@@ -967,16 +968,17 @@ pub fn run_find(
     cwd: &Path,
     validated: &ValidatedFind,
 ) -> Result<Vec<u8>, FlintError> {
-    walk_starts(fs, cwd, validated, |_, error| Err(error))
+    walk_starts(fs, cwd, validated, None, |_, error| Err(error))
 }
 
 pub(crate) fn run_find_command(
     fs: &FileSystem,
     cwd: &Path,
     validated: &ValidatedFind,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<(Vec<u8>, Vec<u8>), FlintError> {
     let mut diagnostics = Vec::new();
-    let output = walk_starts(fs, cwd, validated, |start, error| {
+    let output = walk_starts(fs, cwd, validated, cancel_reason, |start, error| {
         let reason = match (&error.code, error.io_failure) {
             (ErrorCode::ExecutionFailed, Some(IoFailure::NotFound)) => "No such file or directory",
             (ErrorCode::ExecutionFailed, Some(IoFailure::NotADirectory)) => "Not a directory",
@@ -993,12 +995,14 @@ fn walk_starts(
     fs: &FileSystem,
     cwd: &Path,
     validated: &ValidatedFind,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
     mut start_error: impl FnMut(&str, FlintError) -> Result<(), FlintError>,
 ) -> Result<Vec<u8>, FlintError> {
     let context = WalkContext {
         fs,
         cwd,
         validated,
+        cancel_reason,
         now: SystemTime::now(),
     };
     let mut out = Vec::new();
@@ -1037,6 +1041,7 @@ fn walk(
     depth: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), FlintError> {
+    crate::api::check_cancellation(context.cancel_reason)?;
     let reparse = crate::filesystem::is_reparse_point(&metadata);
     let is_dir = metadata.is_dir() && !reparse;
     let owned_name = Path::new(display)

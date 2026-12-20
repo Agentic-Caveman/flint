@@ -208,6 +208,7 @@ pub(super) fn head_tail(
     fs: &FileSystem,
     cwd: &Path,
     input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     if let Some(construct) = &plan.refusal {
         return Err(unsupported(construct.clone()));
@@ -227,9 +228,12 @@ pub(super) fn head_tail(
         bytes[slice(bytes.len())].to_vec()
     } else {
         let mut offsets = vec![0];
-        for (index, byte) in bytes.iter().enumerate() {
-            if *byte == b'\n' {
-                offsets.push(index + 1);
+        for (block, chunk) in bytes.chunks(65536).enumerate() {
+            check_cancellation(cancel_reason)?;
+            for (index, byte) in chunk.iter().enumerate() {
+                if *byte == b'\n' {
+                    offsets.push(block * 65536 + index + 1);
+                }
             }
         }
         if offsets.last().copied() != Some(bytes.len()) {
@@ -240,12 +244,41 @@ pub(super) fn head_tail(
     };
     Ok(output(out, 0, cwd))
 }
+/// Count bounded spans without splitting a valid Unicode whitespace character.
+fn count_wc(bytes: &[u8], flags: [bool; 3], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<[u64; 3], FlintError> {
+    let (mut lines, mut words, mut in_word) = (0u64, 0u64, false);
+    let mut start = 0;
+    while start < bytes.len() && (flags[0] || flags[1]) {
+        check_cancellation(cancel_reason)?;
+        let target = (start + 64 * 1024).min(bytes.len());
+        let mut end = target;
+        // At most three UTF-8 continuation bytes can belong to a scalar
+        // starting in this span. Additional stray continuation bytes are
+        // replacement characters (non-whitespace), as in the original scan.
+        while end < bytes.len() && end - target < 3 && bytes[end] & 0xc0 == 0x80 {
+            end += 1;
+        }
+        let span = &bytes[start..end];
+        if flags[0] { lines += span.iter().filter(|&&b| b == b'\n').count() as u64; }
+        if flags[1] {
+            for c in String::from_utf8_lossy(span).chars() {
+                let word = !c.is_whitespace();
+                words += u64::from(word && !in_word);
+                in_word = word;
+            }
+        }
+        start = end;
+    }
+    Ok([lines, words, bytes.len() as u64])
+}
+
 pub(super) fn wc(
     plan: &WcPlan,
     fs: &FileSystem,
     cwd: &Path,
     input: &[u8],
     stdin_is_file: bool,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     let defaults = !plan.line && !plan.word && !plan.byte;
     let flags = [
@@ -267,6 +300,7 @@ pub(super) fn wc(
     let mut fallback = false;
     let mut unread_stdin = input;
     for path in &paths {
+        check_cancellation(cancel_reason)?;
         let stdin = if matches!(path, None | Some("-" | "/dev/stdin")) {
             std::mem::take(&mut unread_stdin)
         } else {
@@ -274,11 +308,7 @@ pub(super) fn wc(
         };
         match read_input(fs, cwd, *path, stdin)? {
             Ok(b) => {
-                let counts = [
-                    b.iter().filter(|b| **b == b'\n').count() as u64,
-                    String::from_utf8_lossy(&b).split_whitespace().count() as u64,
-                    b.len() as u64,
-                ];
+                let counts = count_wc(&b, flags, cancel_reason)?;
                 let is_stdin = matches!(path, None | Some("-" | "/dev/stdin"));
                 if (is_stdin && !stdin_is_file) || matches!(path, Some("/dev/null")) {
                     fallback = true;
@@ -393,11 +423,52 @@ impl<'a> DecimalKey<'a> {
     }
 }
 
+/// Keep the standard stable sort for small runs, then merge them stably.
+/// A run bounds uninterrupted comparison work, not the accepted input size.
+fn sort_with_stop<T: Copy>(
+    items: &mut Vec<T>,
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+) -> Result<(), FlintError> {
+    const RUN: usize = 1024;
+    if cancel_reason.is_none() || items.len() <= RUN {
+        items.sort_by(&compare);
+        return Ok(());
+    }
+    for chunk in items.chunks_mut(RUN) {
+        check_cancellation(cancel_reason)?;
+        chunk.sort_by(&compare);
+    }
+    let mut scratch = Vec::with_capacity(items.len());
+    let mut width = RUN;
+    while width < items.len() {
+        scratch.clear();
+        for pair in items.chunks(width.saturating_mul(2)) {
+            let (left, right) = pair.split_at(width.min(pair.len()));
+            let (mut a, mut b) = (0, 0);
+            while a < left.len() || b < right.len() {
+                check_cancellation(cancel_reason)?;
+                if b == right.len() || (a < left.len() && !compare(&left[a], &right[b]).is_gt()) {
+                    scratch.push(left[a]);
+                    a += 1;
+                } else {
+                    scratch.push(right[b]);
+                    b += 1;
+                }
+            }
+        }
+        std::mem::swap(items, &mut scratch);
+        width = width.saturating_mul(2);
+    }
+    Ok(())
+}
+
 pub(super) fn sort(
     plan: &SortPlan,
     fs: &FileSystem,
     cwd: &Path,
     input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     if let Some(construct) = &plan.refusal {
         return Err(unsupported(construct.clone()));
@@ -407,9 +478,11 @@ pub(super) fn sort(
         Ok(bytes) => bytes,
         Err(failure) => return Ok(operand_failure("sort", operand, failure, cwd)),
     };
-    let mut lines: Vec<_> = byte_records(&bytes)
-        .map(|line| (line, plan.numeric.then(|| DecimalKey::new(line))))
-        .collect();
+    let mut lines = Vec::new();
+    for line in byte_records(&bytes) {
+        check_cancellation(cancel_reason)?;
+        lines.push((line, plan.numeric.then(|| DecimalKey::new(line))));
+    }
     let compare = |left: &(&[u8], Option<DecimalKey<'_>>),
                    right: &(&[u8], Option<DecimalKey<'_>>)| {
         match (left.1, right.1) {
@@ -417,7 +490,7 @@ pub(super) fn sort(
             _ => left.0.cmp(right.0),
         }
     };
-    lines.sort_by(|left, right| {
+    sort_with_stop(&mut lines, |left, right| {
         let mut order = compare(left, right);
         if plan.numeric && !plan.unique {
             order = order.then_with(|| left.0.cmp(right.0));
@@ -427,13 +500,16 @@ pub(super) fn sort(
         } else {
             order
         }
-    });
-    if plan.unique {
-        lines.dedup_by(|left, right| compare(left, right).is_eq());
-    }
+    }, cancel_reason)?;
     let mut out = Vec::new();
-    for (line, _) in lines {
-        out.extend_from_slice(line);
+    let mut previous = None;
+    for row in lines {
+        check_cancellation(cancel_reason)?;
+        if plan.unique && previous.as_ref().is_some_and(|p| compare(p, &row).is_eq()) {
+            continue;
+        }
+        previous = Some(row);
+        out.extend_from_slice(row.0);
         out.push(b'\n');
     }
     Ok(output(out, 0, cwd))
@@ -444,6 +520,7 @@ pub(super) fn uniq(
     fs: &FileSystem,
     cwd: &Path,
     input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     if let Some(construct) = &plan.refusal {
         return Err(unsupported(construct.clone()));
@@ -463,8 +540,10 @@ pub(super) fn uniq(
     let mut out = Vec::new();
     let mut lines = byte_records(&bytes).peekable();
     while let Some(line) = lines.next() {
+        check_cancellation(cancel_reason)?;
         let mut count = 1;
         while lines.next_if(|next| *next == line).is_some() {
+            check_cancellation(cancel_reason)?;
             count += 1;
         }
         if plan.count {
@@ -477,7 +556,7 @@ pub(super) fn uniq(
 }
 
 // ---------------------------------------------------------------------------
-// C40 — diff
+// C40 â€” diff
 // ---------------------------------------------------------------------------
 
 /// A refusal whose `construct` field stays `None`.
@@ -515,7 +594,7 @@ const DIFF_LINE_CAP: usize = 20_000;
 /// Unified-diff context width.
 ///
 /// Every observed CD case has at most three lines per side, so the reference
-/// bank cannot distinguish a context width — 3 is the GNU default and is used
+/// bank cannot distinguish a context width â€” 3 is the GNU default and is used
 /// here. This is the one diff parameter the executed evidence does not pin.
 const DIFF_CONTEXT: usize = 3;
 
@@ -524,6 +603,7 @@ pub(crate) fn diff_files(
     filesystem: &FileSystem,
     cwd: &Path,
     input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     let [left, right] = plan.operands.as_slice() else {
         return Ok(output_with_stderr(
@@ -559,13 +639,17 @@ pub(crate) fn diff_files(
             format!("Binary files {left_label} and {right_label} differ\n").into_bytes()
         }
     } else {
-        render_diff(left, right, left_label, right_label, plan.mode)?
+        render_diff(left, right, left_label, right_label, plan.mode, cancel_reason)?
     };
     Ok(output(stdout, i32::from(left != right), cwd))
 }
 
-fn diff_lines(bytes: &[u8]) -> Result<Vec<&[u8]>, FlintError> {
-    let lines: Vec<_> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
+fn diff_lines<'a>(bytes: &'a [u8], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<Vec<&'a [u8]>, FlintError> {
+    let mut lines = Vec::new();
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        check_cancellation(cancel_reason)?;
+        lines.push(line);
+    }
     if lines.len() > DIFF_LINE_CAP {
         return Err(runtime_error(
             "diff inputs exceed the 20000-line builtin cap",
@@ -587,17 +671,18 @@ enum Edit {
 /// middle is emitted as one delete-all/insert-all block: correct output, but
 /// not minimal. That degradation is deliberate and bounded rather than an
 /// unbounded table or a silently wrong script.
-fn lcs_edits(a: &[&[u8]], b: &[&[u8]], offset: usize) -> Vec<Edit> {
+fn lcs_edits(a: &[&[u8]], b: &[&[u8]], offset: usize, cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<Vec<Edit>, FlintError> {
     const CELL_BUDGET: usize = 4_000_000;
     let (n, m) = (a.len(), b.len());
     if n == 0 || m == 0 || n.saturating_mul(m) > CELL_BUDGET {
         let mut out = Vec::new();
         out.extend((0..n).map(|i| Edit::Delete(offset + i)));
         out.extend((0..m).map(|j| Edit::Insert(offset + j)));
-        return out;
+        return Ok(out);
     }
     let mut table = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
+        check_cancellation(cancel_reason)?;
         for j in (0..m).rev() {
             table[i][j] = if a[i] == b[j] {
                 table[i + 1][j + 1] + 1
@@ -609,6 +694,7 @@ fn lcs_edits(a: &[&[u8]], b: &[&[u8]], offset: usize) -> Vec<Edit> {
     let mut out = Vec::new();
     let (mut i, mut j) = (0usize, 0usize);
     while i < n && j < m {
+        check_cancellation(cancel_reason)?;
         if a[i] == b[j] {
             out.push(Edit::Equal(offset + i));
             i += 1;
@@ -623,12 +709,14 @@ fn lcs_edits(a: &[&[u8]], b: &[&[u8]], offset: usize) -> Vec<Edit> {
     }
     out.extend((i..n).map(|k| Edit::Delete(offset + k)));
     out.extend((j..m).map(|k| Edit::Insert(offset + k)));
-    out
+    Ok(out)
 }
 
-fn line_edits(a: &[&[u8]], b: &[&[u8]]) -> Vec<Edit> {
+fn line_edits(a: &[&[u8]], b: &[&[u8]], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<Vec<Edit>, FlintError> {
+    check_cancellation(cancel_reason)?;
     let mut prefix = 0;
     while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        check_cancellation(cancel_reason)?;
         prefix += 1;
     }
     let mut suffix = 0;
@@ -636,6 +724,7 @@ fn line_edits(a: &[&[u8]], b: &[&[u8]]) -> Vec<Edit> {
         && suffix < b.len() - prefix
         && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
     {
+        check_cancellation(cancel_reason)?;
         suffix += 1;
     }
     let mut edits: Vec<Edit> = (0..prefix).map(Edit::Equal).collect();
@@ -643,9 +732,10 @@ fn line_edits(a: &[&[u8]], b: &[&[u8]]) -> Vec<Edit> {
         &a[prefix..a.len() - suffix],
         &b[prefix..b.len() - suffix],
         prefix,
-    ));
+        cancel_reason,
+    )?);
     edits.extend((0..suffix).map(|k| Edit::Equal(a.len() - suffix + k)));
-    edits
+    Ok(edits)
 }
 
 fn render_diff(
@@ -654,15 +744,16 @@ fn render_diff(
     left_label: &str,
     right_label: &str,
     mode: DiffMode,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<Vec<u8>, FlintError> {
-    let left = diff_lines(left)?;
-    let right = diff_lines(right)?;
-    let edits = line_edits(&left, &right);
+    let left = diff_lines(left, cancel_reason)?;
+    let right = diff_lines(right, cancel_reason)?;
+    let edits = line_edits(&left, &right, cancel_reason)?;
     if edits.iter().all(|edit| matches!(edit, Edit::Equal(..))) {
         return Ok(Vec::new());
     }
     if mode == DiffMode::Normal {
-        return Ok(normal_diff(&left, &right, &edits));
+        return normal_diff(&left, &right, &edits, cancel_reason);
     }
     // Group change runs, merging runs separated by no more than 2*CONTEXT
     // equal lines so their expanded context windows stay disjoint.
@@ -670,6 +761,7 @@ fn render_diff(
     let mut groups: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < total {
+        check_cancellation(cancel_reason)?;
         if matches!(edits[i], Edit::Equal(..)) {
             i += 1;
             continue;
@@ -677,10 +769,12 @@ fn render_diff(
         let mut end = i;
         loop {
             while end < total && !matches!(edits[end], Edit::Equal(..)) {
+                check_cancellation(cancel_reason)?;
                 end += 1;
             }
             let mut look = end;
             while look < total && matches!(edits[look], Edit::Equal(..)) {
+                check_cancellation(cancel_reason)?;
                 look += 1;
             }
             if look < total && look - end <= 2 * DIFF_CONTEXT {
@@ -694,6 +788,7 @@ fn render_diff(
     }
     let mut out = format!("--- {left_label}\n+++ {right_label}\n").into_bytes();
     for (start, end) in groups {
+        check_cancellation(cancel_reason)?;
         let from = start.saturating_sub(DIFF_CONTEXT);
         let to = (end + DIFF_CONTEXT).min(total);
         let mut left_before = 0usize;
@@ -701,6 +796,7 @@ fn render_diff(
         let mut left_count = 0usize;
         let mut right_count = 0usize;
         for edit in &edits[..from] {
+            check_cancellation(cancel_reason)?;
             match edit {
                 // An equal line advances BOTH sides' line numbers. Counting it
                 // for the left side only corrupts every hunk after the first.
@@ -713,6 +809,7 @@ fn render_diff(
             }
         }
         for edit in &edits[from..to] {
+            check_cancellation(cancel_reason)?;
             match edit {
                 Edit::Equal(..) => {
                     left_count += 1;
@@ -740,6 +837,7 @@ fn render_diff(
             .as_bytes(),
         );
         for edit in &edits[from..to] {
+            check_cancellation(cancel_reason)?;
             match edit {
                 Edit::Equal(l) => emit_diff_line(&mut out, b" ", left[*l]),
                 Edit::Delete(l) => emit_diff_line(&mut out, b"-", left[*l]),
@@ -758,7 +856,7 @@ fn emit_diff_line(out: &mut Vec<u8>, prefix: &[u8], line: &[u8]) {
     }
 }
 
-fn normal_diff(left: &[&[u8]], right: &[&[u8]], edits: &[Edit]) -> Vec<u8> {
+fn normal_diff(left: &[&[u8]], right: &[&[u8]], edits: &[Edit], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<Vec<u8>, FlintError> {
     let range = |start: usize, end: usize| match end - start {
         0 => start.to_string(),
         1 => (start + 1).to_string(),
@@ -767,6 +865,7 @@ fn normal_diff(left: &[&[u8]], right: &[&[u8]], edits: &[Edit]) -> Vec<u8> {
     let mut output = Vec::new();
     let (mut l, mut r, mut index) = (0, 0, 0);
     while index < edits.len() {
+        check_cancellation(cancel_reason)?;
         if matches!(edits[index], Edit::Equal(..)) {
             l += 1;
             r += 1;
@@ -775,6 +874,7 @@ fn normal_diff(left: &[&[u8]], right: &[&[u8]], edits: &[Edit]) -> Vec<u8> {
         }
         let (left_start, right_start) = (l, r);
         while let Some(edit) = edits.get(index) {
+            check_cancellation(cancel_reason)?;
             match edit {
                 Edit::Equal(..) => break,
                 Edit::Delete(_) => l += 1,
@@ -798,20 +898,22 @@ fn normal_diff(left: &[&[u8]], right: &[&[u8]], edits: &[Edit]) -> Vec<u8> {
             .as_bytes(),
         );
         for line in &left[left_start..l] {
+            check_cancellation(cancel_reason)?;
             emit_diff_line(&mut output, b"< ", line);
         }
         if opcode == 'c' {
             output.extend_from_slice(b"---\n");
         }
         for line in &right[right_start..r] {
+            check_cancellation(cancel_reason)?;
             emit_diff_line(&mut output, b"> ", line);
         }
     }
-    output
+    Ok(output)
 }
 
 // ---------------------------------------------------------------------------
-// C41 — cut
+// C41 â€” cut
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -975,6 +1077,7 @@ pub(super) fn cut(
     fs: &FileSystem,
     cwd: &Path,
     input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     let operand = plan.paths.first().map(String::as_str).unwrap_or("-");
     let input = match read_input(fs, cwd, Some(operand), input)? {
@@ -990,6 +1093,7 @@ pub(super) fn cut(
     let delimiter = plan.delimiter.as_deref().unwrap_or("\t").as_bytes();
     let mut out = Vec::new();
     for line in byte_records(&input) {
+        check_cancellation(cancel_reason)?;
         if let Some(ranges) = &plan.chars {
             out.extend(
                 line.iter()
@@ -1045,7 +1149,7 @@ pub(super) fn cut(
 }
 
 // ---------------------------------------------------------------------------
-// C41 — tr
+// C41 â€” tr
 // ---------------------------------------------------------------------------
 
 /// A parsed character set is byte-oriented, like GNU tr in the C locale.
@@ -1190,6 +1294,7 @@ pub(super) fn tr(
     _fs: &FileSystem,
     cwd: &Path,
     input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     let Some(from) = &plan.from else {
         return Ok(output_with_stderr(
@@ -1203,15 +1308,12 @@ pub(super) fn tr(
         for &byte in from {
             present[byte as usize] = true;
         }
-        return Ok(output(
-            input
-                .iter()
-                .copied()
-                .filter(|&byte| !present[byte as usize])
-                .collect(),
-            0,
-            cwd,
-        ));
+        let mut out = Vec::new();
+        for chunk in input.chunks(64 * 1024) {
+            check_cancellation(cancel_reason)?;
+            out.extend(chunk.iter().copied().filter(|&byte| !present[byte as usize]));
+        }
+        return Ok(output(out, 0, cwd));
     }
     let Some(to) = &plan.to else {
         return Ok(output_with_stderr(
@@ -1231,18 +1333,16 @@ pub(super) fn tr(
     for (index, &byte) in from.iter().enumerate() {
         translation[byte as usize] = to.get(index).copied().unwrap_or(padding);
     }
-    Ok(output(
-        input
-            .iter()
-            .map(|&byte| translation[byte as usize])
-            .collect(),
-        0,
-        cwd,
-    ))
+    let mut out = Vec::with_capacity(input.len());
+    for chunk in input.chunks(64 * 1024) {
+        check_cancellation(cancel_reason)?;
+        out.extend(chunk.iter().map(|&byte| translation[byte as usize]));
+    }
+    Ok(output(out, 0, cwd))
 }
 
 // ---------------------------------------------------------------------------
-// C41 — tee
+// C41 â€” tee
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1304,4 +1404,44 @@ pub(super) fn tee(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod text_native_work_stop_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[test]
+    fn chunked_wc_preserves_whole_buffer_unicode_whitespace_semantics() {
+        for offset in 0..4 {
+            let mut bytes = vec![b'a'; 64 * 1024 - offset];
+            bytes.extend_from_slice("\u{2003}\u{2001}second\n".as_bytes());
+            bytes.extend(std::iter::repeat_n(0x80, 64 * 1024 + 8));
+            bytes.extend_from_slice(b"\nthird");
+            let words = String::from_utf8_lossy(&bytes).split_whitespace().count() as u64;
+            assert_eq!(count_wc(&bytes, [true; 3], Some(&AtomicU8::new(0))).unwrap(),
+                       [2, words, bytes.len() as u64]);
+            assert_eq!(count_wc(&bytes, [false, false, true], None).unwrap(), [0, 0, bytes.len() as u64]);
+        }
+    }
+
+    #[test]
+    fn chunked_sort_is_stable_and_stops_during_comparison_work() {
+        let source: Vec<_> = (0..5_000).map(|i| ((i * 13) % 61, i)).collect();
+        let mut expected = source.clone();
+        expected.sort_by_key(|p| p.0);
+        let mut actual = source.clone();
+        let reason = AtomicU8::new(0);
+        sort_with_stop(&mut actual, |a,b| a.0.cmp(&b.0), Some(&reason)).unwrap();
+        assert_eq!(actual, expected);
+        let mut interrupted = source;
+        let comparisons = Cell::new(0);
+        let result = sort_with_stop(&mut interrupted, |a,b| {
+            comparisons.set(comparisons.get() + 1);
+            if comparisons.get() == 300 { reason.store(1, Ordering::Release); }
+            a.0.cmp(&b.0)
+        }, Some(&reason));
+        assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+    }
 }

@@ -5,9 +5,52 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) fn create_zip(entries: Vec<ArchiveEntry>) -> Result<Vec<u8>, FlintError> {
+use crate::api::check_cancellation;
+use std::sync::atomic::AtomicU8;
+
+// Only archive preparation is interruptible. Filesystem publication uses its
+// existing transaction, and any error from that transaction remains primary.
+const TRANSFER_CHUNK: usize = 64 * 1024;
+
+struct Interruptible<'a, R>(R, Option<&'a AtomicU8>);
+
+impl<R: Read> Read for Interruptible<'_, R> {
+    fn read(&mut self, dest: &mut [u8]) -> std::io::Result<usize> {
+        check_cancellation(self.1).map_err(std::io::Error::other)?;
+        let size = dest.len().min(TRANSFER_CHUNK);
+        self.0.read(&mut dest[..size])
+    }
+}
+
+fn archive_io_error(e: std::io::Error) -> FlintError {
+    // tar can add its own contextual io::Error around our reader error.
+    // Follow *that error*, never the flag after an unrelated failure.
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+    while let Some(err) = cause {
+        if let Some(stop) = err.downcast_ref::<FlintError>() {
+            return stop.clone();
+        }
+        cause = if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            io.get_ref().map(|e| e as &(dyn std::error::Error + 'static))
+        } else {
+            err.source()
+        };
+    }
+    archive_error(e)
+}
+
+fn write_interruptible(writer: &mut impl Write, bytes: &[u8], cancel: Option<&AtomicU8>) -> Result<(), FlintError> {
+    for part in bytes.chunks(TRANSFER_CHUNK) {
+        check_cancellation(cancel)?;
+        writer.write_all(part).map_err(archive_error)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn create_zip(entries: Vec<ArchiveEntry>, cancel: Option<&AtomicU8>) -> Result<Vec<u8>, FlintError> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for entry in entries {
+        check_cancellation(cancel)?;
         match entry {
             ArchiveEntry::Directory(name) => {
                 let options = zip::write::SimpleFileOptions::default()
@@ -25,17 +68,18 @@ pub(crate) fn create_zip(entries: Vec<ArchiveEntry>) -> Result<Vec<u8>, FlintErr
                 writer
                     .start_file(path_text(&name)?, options)
                     .map_err(archive_error)?;
-                writer.write_all(&bytes).map_err(archive_error)?;
+                write_interruptible(&mut writer, &bytes, cancel)?;
             }
         }
     }
     Ok(writer.finish().map_err(archive_error)?.into_inner())
 }
 
-pub(crate) fn create_tar(entries: Vec<ArchiveEntry>, gzip: bool) -> Result<Vec<u8>, FlintError> {
+pub(crate) fn create_tar(entries: Vec<ArchiveEntry>, gzip: bool, cancel: Option<&AtomicU8>) -> Result<Vec<u8>, FlintError> {
     let mut builder = tar::Builder::new(Vec::new());
     builder.mode(tar::HeaderMode::Deterministic);
     for entry in entries {
+        check_cancellation(cancel)?;
         match entry {
             ArchiveEntry::Directory(name) => {
                 let mut header = tar::Header::new_gnu();
@@ -59,8 +103,8 @@ pub(crate) fn create_tar(entries: Vec<ArchiveEntry>, gzip: bool) -> Result<Vec<u
                 header.set_mtime(0);
                 header.set_cksum();
                 builder
-                    .append_data(&mut header, path_text(&name)?, bytes.as_slice())
-                    .map_err(archive_error)?;
+                    .append_data(&mut header, path_text(&name)?, Interruptible(bytes.as_slice(), cancel))
+                    .map_err(archive_io_error)?;
             }
         }
     }
@@ -74,7 +118,7 @@ pub(crate) fn create_tar(entries: Vec<ArchiveEntry>, gzip: bool) -> Result<Vec<u
         return Ok(tar);
     }
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&tar).map_err(archive_error)?;
+    write_interruptible(&mut encoder, &tar, cancel)?;
     encoder.finish().map_err(archive_error)
 }
 
@@ -98,11 +142,12 @@ enum PlannedEntry {
     File(Vec<u8>),
 }
 
-pub(crate) fn extract_zip(bytes: &[u8], entry_limit: u64, byte_limit: u64) -> Result<Vec<ArchiveEntry>, FlintError> {
+pub(crate) fn extract_zip(bytes: &[u8], entry_limit: u64, byte_limit: u64, cancel: Option<&AtomicU8>) -> Result<Vec<ArchiveEntry>, FlintError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(archive_error)?;
     if archive.len() as u64 > entry_limit { return Err(limit_error("archive entry limit exceeded")); }
     let mut entries = BTreeMap::new(); let mut total = 0u64;
     for index in 0..archive.len() {
+        check_cancellation(cancel)?;
         let mut entry = archive.by_index(index).map_err(archive_error)?;
         let path = safe_path(entry.name())?;
         let kind = entry.unix_mode().map(|mode| mode & 0o170000).unwrap_or(0);
@@ -113,35 +158,37 @@ pub(crate) fn extract_zip(bytes: &[u8], entry_limit: u64, byte_limit: u64) -> Re
         if !matches!(kind, 0 | 0o100000) { return Err(unsafe_entry(entry.name())); }
         total = total.checked_add(entry.size()).ok_or_else(|| limit_error("archive size overflow"))?;
         if total > byte_limit { return Err(limit_error("archive expansion limit exceeded")); }
-        let mut content = Vec::new(); entry.read_to_end(&mut content).map_err(archive_error)?;
+        let mut content = Vec::new(); Interruptible(&mut entry, cancel).read_to_end(&mut content).map_err(archive_io_error)?;
         insert_entry(&mut entries, path, PlannedEntry::File(content))?;
     }
-    finish_plan(entries)
+    finish_plan(entries, cancel)
 }
 
-pub(crate) fn extract_tar(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64) -> Result<Vec<ArchiveEntry>, FlintError> {
+pub(crate) fn extract_tar(bytes: &[u8], gzip: bool, entry_limit: u64, byte_limit: u64, cancel: Option<&AtomicU8>) -> Result<Vec<ArchiveEntry>, FlintError> {
     let reader: Box<dyn Read> = if gzip { Box::new(flate2::read::GzDecoder::new(bytes)) } else { Box::new(Cursor::new(bytes)) };
-    let mut archive = tar::Archive::new(reader); let mut entries = BTreeMap::new(); let mut count = 0u64; let mut total = 0u64;
-    for entry in archive.entries().map_err(archive_error)? {
-        let mut entry = entry.map_err(archive_error)?; count = count.checked_add(1).ok_or_else(|| limit_error("archive entry count overflow"))?; if count > entry_limit { return Err(limit_error("archive entry limit exceeded")); }
+    let mut archive = tar::Archive::new(Interruptible(reader, cancel)); let mut entries = BTreeMap::new(); let mut count = 0u64; let mut total = 0u64;
+    for entry in archive.entries().map_err(archive_io_error)? {
+        check_cancellation(cancel)?;
+        let mut entry = entry.map_err(archive_io_error)?; count = count.checked_add(1).ok_or_else(|| limit_error("archive entry count overflow"))?; if count > entry_limit { return Err(limit_error("archive entry limit exceeded")); }
         let kind = entry.header().entry_type();
         let path = safe_path(&entry.path().map_err(archive_error)?.to_string_lossy())?;
         if kind.is_dir() { insert_entry(&mut entries, path, PlannedEntry::Directory)?; continue; }
         if !kind.is_file() { return Err(unsafe_entry("link or special TAR entry")); }
         total = total.checked_add(entry.size()).ok_or_else(|| limit_error("archive size overflow"))?; if total > byte_limit { return Err(limit_error("archive expansion limit exceeded")); }
-        let mut content = Vec::new(); entry.read_to_end(&mut content).map_err(archive_error)?;
+        let mut content = Vec::new(); Interruptible(&mut entry, cancel).read_to_end(&mut content).map_err(archive_io_error)?;
         insert_entry(&mut entries, path, PlannedEntry::File(content))?;
     }
-    finish_plan(entries)
+    finish_plan(entries, cancel)
 }
 
-pub(crate) fn list_zip(bytes: &[u8], entry_limit: u64) -> Result<Vec<String>, FlintError> {
+pub(crate) fn list_zip(bytes: &[u8], entry_limit: u64, cancel: Option<&AtomicU8>) -> Result<Vec<String>, FlintError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(archive_error)?;
     if archive.len() as u64 > entry_limit {
         return Err(limit_error("archive entry limit exceeded"));
     }
     (0..archive.len())
         .map(|index| {
+            check_cancellation(cancel)?;
             archive
                 .by_index(index)
                 .map(|entry| entry.name().to_string())
@@ -150,21 +197,22 @@ pub(crate) fn list_zip(bytes: &[u8], entry_limit: u64) -> Result<Vec<String>, Fl
         .collect()
 }
 
-pub(crate) fn list_tar(bytes: &[u8], gzip: bool, entry_limit: u64) -> Result<Vec<String>, FlintError> {
+pub(crate) fn list_tar(bytes: &[u8], gzip: bool, entry_limit: u64, cancel: Option<&AtomicU8>) -> Result<Vec<String>, FlintError> {
     let reader: Box<dyn Read> = if gzip {
         Box::new(flate2::read::GzDecoder::new(bytes))
     } else {
         Box::new(Cursor::new(bytes))
     };
-    let mut archive = tar::Archive::new(reader);
+    let mut archive = tar::Archive::new(Interruptible(reader, cancel));
     let mut names = Vec::new();
-    for entry in archive.entries().map_err(archive_error)? {
+    for entry in archive.entries().map_err(archive_io_error)? {
+        check_cancellation(cancel)?;
         if names.len() as u64 >= entry_limit {
             return Err(limit_error("archive entry limit exceeded"));
         }
         names.push(
             entry
-                .map_err(archive_error)?
+                .map_err(archive_io_error)?
                 .path()
                 .map_err(archive_error)?
                 .to_string_lossy()
@@ -184,8 +232,9 @@ fn insert_entry(entries: &mut BTreeMap<PathBuf, PlannedEntry>, path: PathBuf, en
     Ok(())
 }
 
-fn finish_plan(entries: BTreeMap<PathBuf, PlannedEntry>) -> Result<Vec<ArchiveEntry>, FlintError> {
+fn finish_plan(entries: BTreeMap<PathBuf, PlannedEntry>, cancel: Option<&AtomicU8>) -> Result<Vec<ArchiveEntry>, FlintError> {
     for (path, entry) in &entries {
+        check_cancellation(cancel)?;
         let mut parent = path.parent();
         while let Some(candidate) = parent.filter(|value| !value.as_os_str().is_empty()) {
             if matches!(entries.get(candidate), Some(PlannedEntry::File(_))) {
@@ -242,6 +291,31 @@ fn archive_error(error: impl std::fmt::Display) -> FlintError { FlintError::new(
 mod c48_tests {
     use super::*;
 
+    #[test]
+    fn interrupted_archive_read_retains_the_typed_reason_and_stops_consumption() {
+        use std::sync::atomic::Ordering;
+        for (reason, expected) in [(1, ErrorCode::Cancelled), (2, ErrorCode::TimedOut)] {
+            let flag = AtomicU8::new(0);
+            let mut reader = Interruptible(Cursor::new(vec![1; 2 * TRANSFER_CHUNK]), Some(&flag));
+            let mut buf = vec![0; 2 * TRANSFER_CHUNK];
+            assert_eq!(reader.read(&mut buf).unwrap(), TRANSFER_CHUNK);
+            flag.store(reason, Ordering::Release);
+            let err = reader.read(&mut buf).unwrap_err();
+            assert_eq!(archive_io_error(std::io::Error::other(err)).code, expected);
+            assert_eq!(reader.0.position(), TRANSFER_CHUNK as u64);
+            let entries = || vec![ArchiveEntry::File("f".into(), vec![1])];
+            assert_eq!(create_zip(entries(), Some(&flag)).unwrap_err().code, expected);
+            assert_eq!(create_tar(entries(), false, Some(&flag)).unwrap_err().code, expected);
+            let zip = create_zip(entries(), None).unwrap();
+            let tar = create_tar(entries(), false, None).unwrap();
+            assert_eq!(list_zip(&zip, 2, Some(&flag)).unwrap_err().code, expected);
+            assert_eq!(list_tar(&tar, false, 2, Some(&flag)).unwrap_err().code, expected);
+            assert_eq!(extract_zip(&zip, 2, 2, Some(&flag)).unwrap_err().code, expected);
+            assert_eq!(extract_tar(&tar, false, 2, 2, Some(&flag)).unwrap_err().code, expected);
+            assert_eq!(archive_io_error(std::io::Error::other("broken input")).code, ErrorCode::IoDenied);
+        }
+    }
+
     fn tar_with(entries: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         for (name, kind, bytes) in entries {
@@ -258,7 +332,7 @@ mod c48_tests {
     #[test]
     fn c48_tar_keeps_empty_directories_in_the_extraction_plan() {
         let bytes = tar_with(&[("empty/", tar::EntryType::Directory, b"")]);
-        let plan = extract_tar(&bytes, false, u64::MAX, u64::MAX).unwrap();
+        let plan = extract_tar(&bytes, false, u64::MAX, u64::MAX, None).unwrap();
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].path(), Path::new("empty"));
         assert!(plan[0].is_directory());
@@ -270,7 +344,7 @@ mod c48_tests {
             ("foo", tar::EntryType::Regular, b"file"),
             ("foo/bar.txt", tar::EntryType::Regular, b"child"),
         ]);
-        assert!(extract_tar(&bytes, false, u64::MAX, u64::MAX).is_err());
+        assert!(extract_tar(&bytes, false, u64::MAX, u64::MAX, None).is_err());
     }
 
     #[test]
@@ -278,7 +352,7 @@ mod c48_tests {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         writer.add_symlink("link", "target", zip::write::SimpleFileOptions::default()).unwrap();
         let bytes = writer.finish().unwrap().into_inner();
-        assert!(extract_zip(&bytes, u64::MAX, u64::MAX).is_err());
+        assert!(extract_zip(&bytes, u64::MAX, u64::MAX, None).is_err());
     }
 
     #[test]
@@ -287,7 +361,7 @@ mod c48_tests {
             ("same.txt", tar::EntryType::Regular, b"first"),
             ("same.txt", tar::EntryType::Regular, b"second"),
         ]);
-        let plan = extract_tar(&bytes, false, u64::MAX, u64::MAX).unwrap();
+        let plan = extract_tar(&bytes, false, u64::MAX, u64::MAX, None).unwrap();
         assert_eq!(plan, vec![ArchiveEntry::File(PathBuf::from("same.txt"), b"second".to_vec())]);
     }
 
@@ -301,7 +375,7 @@ mod c48_tests {
             tar::EntryType::Fifo,
         ] {
             let bytes = tar_with(&[("special", kind, b"")]);
-            assert!(extract_tar(&bytes, false, u64::MAX, u64::MAX).is_err(), "{kind:?}");
+            assert!(extract_tar(&bytes, false, u64::MAX, u64::MAX, None).is_err(), "{kind:?}");
         }
     }
 

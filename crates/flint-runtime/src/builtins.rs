@@ -1,3 +1,4 @@
+use crate::api::check_cancellation;
 use crate::filesystem::FileSystem;
 use flint_core::{ErrorCode, FlintError, IoFailure};
 use md5::Md5;
@@ -672,18 +673,21 @@ impl TextLines {
         filesystem: &FileSystem,
         cwd: &Path,
         input: &TextInput,
+        cancel_reason: Option<&std::sync::atomic::AtomicU8>,
     ) -> Result<Result<Self, OperandFailure>, FlintError> {
         match input {
             TextInput::Stdin => Ok(Ok(Self::Stdin)),
-            TextInput::File(path) => text_coreutils::read_input(filesystem, cwd, Some(path), &[])
-                .map(|result| {
-                    result.map(|bytes| {
-                        let records: Vec<_> = text_coreutils::byte_records(&bytes)
-                            .map(<[u8]>::to_vec)
-                            .collect();
-                        Self::File(records.into_iter())
-                    })
-                }),
+            TextInput::File(path) => match text_coreutils::read_input(filesystem, cwd, Some(path), &[])? {
+                Err(failure) => Ok(Err(failure)),
+                Ok(bytes) => {
+                    let mut records = Vec::new();
+                    for line in text_coreutils::byte_records(&bytes) {
+                        check_cancellation(cancel_reason)?;
+                        records.push(line.to_vec());
+                    }
+                    Ok(Ok(Self::File(records.into_iter())))
+                }
+            },
         }
     }
 
@@ -743,11 +747,13 @@ fn run_comm(
     filesystem: &FileSystem,
     cwd: &Path,
     stdin: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     let mut shared = text_coreutils::byte_records(stdin);
     let mut inputs = Vec::with_capacity(2);
     for spec in &plan.inputs {
-        let lines = match TextLines::read(filesystem, cwd, spec)? {
+        check_cancellation(cancel_reason)?;
+        let lines = match TextLines::read(filesystem, cwd, spec, cancel_reason)? {
             Ok(lines) => lines,
             Err(failure) => return Ok(operand_failure("comm", spec.name(), failure, cwd)),
         };
@@ -765,6 +771,7 @@ fn run_comm(
     let mut seen_unpairable = false;
 
     while inputs[0].current.is_some() || inputs[1].current.is_some() {
+        check_cancellation(cancel_reason)?;
         // An exhausted input is treated as holding an infinitely large line, so
         // the surviving input's remaining lines all become unpairable.
         let order = match (&inputs[0].current, &inputs[1].current) {
@@ -856,12 +863,14 @@ fn run_paste(
     filesystem: &FileSystem,
     cwd: &Path,
     stdin: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     let mut result = output(Vec::new(), 0, cwd);
     let mut shared = text_coreutils::byte_records(stdin);
     let mut columns = Vec::with_capacity(plan.inputs.len());
     for spec in &plan.inputs {
-        match TextLines::read(filesystem, cwd, spec)? {
+        check_cancellation(cancel_reason)?;
+        match TextLines::read(filesystem, cwd, spec, cancel_reason)? {
             Ok(lines) => columns.push(lines),
             Err(failure @ OperandFailure::IsDirectory) => {
                 let failure = operand_failure("paste", spec.name(), failure, cwd);
@@ -877,6 +886,7 @@ fn run_paste(
         for column in &mut columns {
             let mut position = 0;
             while let Some(line) = column.next(&mut shared) {
+                check_cancellation(cancel_reason)?;
                 if position > 0 {
                     result
                         .stdout
@@ -890,6 +900,7 @@ fn run_paste(
     } else {
         let mut row = Vec::new();
         loop {
+            check_cancellation(cancel_reason)?;
             let mut any = false;
             for (index, column) in columns.iter_mut().enumerate() {
                 if index > 0 {
@@ -919,26 +930,22 @@ fn run_rev(
     filesystem: &FileSystem,
     cwd: &Path,
     stdin: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     let mut out = String::new();
     for spec in &plan.inputs {
+        check_cancellation(cancel_reason)?;
         let bytes = read_text_input(filesystem, cwd, spec, stdin)?;
         let text = String::from_utf8_lossy(&bytes);
         // An unterminated final line stays unterminated, so the terminator is
         // re-applied per line rather than by splitting on it.
-        let unterminated = !text.is_empty() && !text.ends_with('\n');
-        // `split` leaves a trailing empty piece after a final '\n'; that is the
-        // terminator, not a line, so it is dropped.
-        let mut lines: Vec<&str> = text.split('\n').collect();
-        if !unterminated {
-            lines.pop();
-        }
-        let last = lines.len().saturating_sub(1);
-        for (position, line) in lines.into_iter().enumerate() {
-            out.extend(line.chars().rev());
-            // The final line of an unterminated input must stay unterminated.
-            if !unterminated || position != last {
+        for record in text.split_inclusive('\n') {
+            check_cancellation(cancel_reason)?;
+            if let Some(line) = record.strip_suffix('\n') {
+                out.extend(line.chars().rev());
                 out.push('\n');
+            } else {
+                out.extend(record.chars().rev());
             }
         }
     }
@@ -1223,10 +1230,20 @@ pub(crate) enum HashAlgorithm {
 impl HashAlgorithm {
     /// Hex digest of `bytes`, lowercase and unpadded — the spelling both GNU
     /// tools print.
-    fn digest(self, bytes: &[u8]) -> String {
+    fn digest(self, bytes: &[u8], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<String, FlintError> {
+        // Incremental updates preserve the exact digest; a chunk is a safe
+        // interruption point, not a maximum input size.
+        fn compute<D: Digest>(bytes: &[u8], reason: Option<&std::sync::atomic::AtomicU8>) -> Result<String, FlintError> {
+            let mut hash = D::new();
+            for chunk in bytes.chunks(64 * 1024) {
+                check_cancellation(reason)?;
+                hash.update(chunk);
+            }
+            Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+        }
         match self {
-            Self::Md5 => format!("{:x}", Md5::digest(bytes)),
-            Self::Sha256 => format!("{:x}", Sha256::digest(bytes)),
+            Self::Md5 => compute::<Md5>(bytes, cancel_reason),
+            Self::Sha256 => compute::<Sha256>(bytes, cancel_reason),
         }
     }
 }
@@ -3095,8 +3112,8 @@ fn classify_operand(filesystem: &FileSystem, cwd: &Path, path: &str) -> Result<(
 ///
 /// Digests are computed over RAW BYTES, never over a decoded `String`, so a
 /// file holding NUL or invalid UTF-8 still hashes to its true digest.
-fn hash_line(algorithm: HashAlgorithm, bytes: &[u8], label: &str) -> String {
-    format!("{}  {label}\n", algorithm.digest(bytes))
+fn hash_line(algorithm: HashAlgorithm, bytes: &[u8], label: &str, cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<String, FlintError> {
+    Ok(format!("{}  {label}\n", algorithm.digest(bytes, cancel_reason)?))
 }
 
 /// The failed-operand result: diagnostic on stderr, nonzero status, script
@@ -3755,6 +3772,7 @@ pub(crate) fn run_builtin_interruptible(
             }
             let mut unread_stdin = input;
             for source in &plan.inputs {
+                check_cancellation(cancel_reason)?;
                 let path = match source {
                     CatInput::Stdin => {
                         out.extend_from_slice(std::mem::take(&mut unread_stdin));
@@ -3796,6 +3814,7 @@ pub(crate) fn run_builtin_interruptible(
             filesystem,
             cwd,
             input,
+            cancel_reason,
         ),
         "nl" => {
             let plan = effects.nl_plan.as_ref().expect("nl interpretation");
@@ -3806,7 +3825,7 @@ pub(crate) fn run_builtin_interruptible(
             let mut shared = text_coreutils::byte_records(input);
             let mut number = 0usize;
             for spec in &plan.inputs {
-                let mut lines = match TextLines::read(filesystem, cwd, spec)? {
+                let mut lines = match TextLines::read(filesystem, cwd, spec, cancel_reason)? {
                     Ok(lines) => lines,
                     Err(failure) => {
                         let failure = operand_failure("nl", spec.name(), failure, cwd);
@@ -3816,6 +3835,7 @@ pub(crate) fn run_builtin_interruptible(
                     }
                 };
                 while let Some(line) = lines.next(&mut shared) {
+                    check_cancellation(cancel_reason)?;
                     if line.is_empty() && !plan.number_all {
                         result.stdout.extend_from_slice(b"       \n");
                     } else {
@@ -3835,21 +3855,21 @@ pub(crate) fn run_builtin_interruptible(
             if let Some(message) = &plan.refusal {
                 return Ok(refusal(message.clone(), cwd));
             }
-            run_comm(plan, filesystem, cwd, input)
+            run_comm(plan, filesystem, cwd, input, cancel_reason)
         }
         "paste" => {
             let plan = effects.paste_plan.as_ref().expect("paste interpretation");
             if let Some(message) = &plan.refusal {
                 return Ok(refusal(message.clone(), cwd));
             }
-            run_paste(plan, filesystem, cwd, input)
+            run_paste(plan, filesystem, cwd, input, cancel_reason)
         }
         "rev" => {
             let plan = effects.rev_plan.as_ref().expect("rev interpretation");
             if let Some(message) = &plan.refusal {
                 return Ok(refusal(message.clone(), cwd));
             }
-            run_rev(plan, filesystem, cwd, input)
+            run_rev(plan, filesystem, cwd, input, cancel_reason)
         }
         "wc" => text_coreutils::wc(
             effects.wc_plan.as_ref().expect("wc interpretation"),
@@ -3857,20 +3877,22 @@ pub(crate) fn run_builtin_interruptible(
             cwd,
             input,
             effects.stdin_is_file,
+            cancel_reason,
         ),
         "diff" => text_coreutils::diff_files(
             effects.diff_plan.as_ref().expect("diff interpretation"),
             filesystem,
             cwd,
             input,
+            cancel_reason,
         ),
         "cut" => {
             let plan = effects.cut_plan.as_ref().expect("cut interpretation");
-            text_coreutils::cut(plan, filesystem, cwd, input)
+            text_coreutils::cut(plan, filesystem, cwd, input, cancel_reason)
         }
         "tr" => {
             let plan = effects.tr_plan.as_ref().expect("tr interpretation");
-            text_coreutils::tr(plan, filesystem, cwd, input)
+            text_coreutils::tr(plan, filesystem, cwd, input, cancel_reason)
         }
         "tee" => {
             let plan = effects.tee_plan.as_ref().expect("tee interpretation");
@@ -3891,6 +3913,7 @@ pub(crate) fn run_builtin_interruptible(
             }
             let mut out = String::new();
             for (target, snapshot) in plan.targets.iter().zip(&snapshot.targets) {
+                check_cancellation(cancel_reason)?;
                 let display = target.trim_end_matches(['/', '\\']);
                 if snapshot.display != display {
                     return Err(FlintError::new(
@@ -3907,6 +3930,7 @@ pub(crate) fn run_builtin_interruptible(
                     out.push_str(&format!("{size}\t{display}\n"));
                 } else {
                     for entry in &snapshot.entries_postorder {
+                        check_cancellation(cancel_reason)?;
                         if entry.is_directory {
                             out.push_str(&format!(
                                 "{}\t{}\n",
@@ -3924,12 +3948,14 @@ pub(crate) fn run_builtin_interruptible(
             filesystem,
             cwd,
             input,
+            cancel_reason,
         ),
         "uniq" => text_coreutils::uniq(
             effects.uniq_plan.as_ref().expect("uniq interpretation"),
             filesystem,
             cwd,
             input,
+            cancel_reason,
         ),
         "grep" | "findstr" => {
             let plan = effects.grep_plan.as_ref().expect("grep interpretation");
@@ -4001,11 +4027,10 @@ pub(crate) fn run_builtin_interruptible(
             let mut show_names = plan.implicit_directory || plan.paths.len() > 1;
             let counted = plan.count && !plan.files_with_matches;
             let read_source = |path: &Path| {
-                if plan.text_mode {
-                    filesystem.read_limited(cwd, path, crate::search::MAX_GREP_SOURCE)
-                } else {
-                    filesystem.read(cwd, path)
-                }
+                check_cancellation(cancel_reason)?;
+                filesystem.read_interruptible(
+                    cwd, path, plan.text_mode.then_some(crate::search::MAX_GREP_SOURCE), cancel_reason,
+                )
             };
             if plan.paths.is_empty() {
                 sources.push(GrepSource {
@@ -4017,6 +4042,7 @@ pub(crate) fn run_builtin_interruptible(
             } else {
                 let mut unread_stdin = input;
                 for path in &plan.paths {
+                    check_cancellation(cancel_reason)?;
                     if !text_coreutils::real_path(path) {
                         let (label, bytes) = if path == "/dev/null" {
                             (path.as_str(), Vec::new())
@@ -4107,6 +4133,7 @@ pub(crate) fn run_builtin_interruptible(
                             &p,
                             &plan.exclude_dir,
                             plan.follow_links,
+                            cancel_reason,
                         )? {
                             let relative = relative.to_string_lossy().replace('\\', "/");
                             // T05: `--include` filters by basename glob.
@@ -4182,6 +4209,7 @@ pub(crate) fn run_builtin_interruptible(
             let mut prev_group: Option<(usize, usize)> = None;
             let mut read_window = crate::search::GrepReadWindow::new(cancel_reason);
             for (source_index, source) in sources.iter().enumerate() {
+                check_cancellation(cancel_reason)?;
                 let crate::search::GrepSelection {
                     lines,
                     selected,
@@ -4257,6 +4285,7 @@ pub(crate) fn run_builtin_interruptible(
                 if !plan.context_requested {
                     if !plan.only_matching || !plan.invert {
                         for &index in &selected {
+                            check_cancellation(cancel_reason)?;
                             emit(&mut out, index, b':', lines[index]);
                         }
                     }
@@ -4267,6 +4296,7 @@ pub(crate) fn run_builtin_interruptible(
                     // selected lines are `N:` and context lines are `N-`.
                     let mut groups: Vec<(usize, usize)> = Vec::new();
                     for &index in &selected {
+                        check_cancellation(cancel_reason)?;
                         let start = index.saturating_sub(plan.before);
                         let end = index
                             .saturating_add(plan.after)
@@ -4277,6 +4307,7 @@ pub(crate) fn run_builtin_interruptible(
                         }
                     }
                     for &(start, end) in groups.iter() {
+                        check_cancellation(cancel_reason)?;
                         // C55 f1-f5: the `--` separator logic is global across
                         // the whole output stream — disjoint groups separate
                         // (f1), touching windows merge (f2), and the
@@ -4292,6 +4323,7 @@ pub(crate) fn run_builtin_interruptible(
                         }
                         prev_group = Some((source_index, end));
                         for (index, line) in lines.iter().enumerate().take(end + 1).skip(start) {
+                            check_cancellation(cancel_reason)?;
                             let separator = if selected.binary_search(&index).is_ok() {
                                 b':'
                             } else {
@@ -4362,6 +4394,7 @@ pub(crate) fn run_builtin_interruptible(
             };
             let mut unread_stdin = input;
             for source in sources {
+                check_cancellation(cancel_reason)?;
                 let path = match source {
                     None | Some(HashInput::Stdin(_)) => {
                         out.extend_from_slice(
@@ -4369,7 +4402,8 @@ pub(crate) fn run_builtin_interruptible(
                                 plan.algorithm,
                                 std::mem::take(&mut unread_stdin),
                                 source.map_or("-", HashInput::label),
-                            )
+                                cancel_reason,
+                            )?
                             .as_bytes(),
                         );
                         continue;
@@ -4377,7 +4411,7 @@ pub(crate) fn run_builtin_interruptible(
                     Some(HashInput::Empty(label)) => {
                         // `/dev/null` digests the EMPTY input, which is a real
                         // digest and not an error.
-                        out.extend_from_slice(hash_line(plan.algorithm, &[], label).as_bytes());
+                        out.extend_from_slice(hash_line(plan.algorithm, &[], label, cancel_reason)?.as_bytes());
                         continue;
                     }
                     Some(HashInput::File(path)) => path,
@@ -4390,7 +4424,7 @@ pub(crate) fn run_builtin_interruptible(
                 }
                 match read_path(filesystem, path, cwd) {
                     Ok(bytes) => {
-                        out.extend_from_slice(hash_line(plan.algorithm, &bytes, path).as_bytes())
+                        out.extend_from_slice(hash_line(plan.algorithm, &bytes, path, cancel_reason)?.as_bytes())
                     }
                     Err(error) => {
                         let reported = operand_failure(
@@ -4410,7 +4444,7 @@ pub(crate) fn run_builtin_interruptible(
         }
         "ls" | "dir" => {
             let plan = effects.ls_plan.as_ref().expect("ls interpretation");
-            run_ls(&plan.options, &plan.targets, cwd, filesystem)
+            run_ls(&plan.options, &plan.targets, cwd, filesystem, cancel_reason)
         }
         "mkdir" | "md" => {
             let plan = effects.mkdir_plan.as_ref().expect("mkdir interpretation");
@@ -4599,7 +4633,7 @@ pub(crate) fn run_builtin_interruptible(
         }
         "find" => {
             let validated = effects.find_plan.as_ref().expect("find interpretation");
-            let (stdout, stderr) = crate::find::run_find_command(filesystem, cwd, validated)?;
+            let (stdout, stderr) = crate::find::run_find_command(filesystem, cwd, validated, cancel_reason)?;
             let mut result = output(stdout, i32::from(!stderr.is_empty()), cwd);
             result.stderr = stderr;
             Ok(result)
@@ -4945,7 +4979,7 @@ pub(crate) fn run_builtin_interruptible(
                     ));
                 }
             };
-            let result = sed_awk::run_sed(&invocation.plan, &input_bytes)?;
+            let result = sed_awk::run_sed(&invocation.plan, &input_bytes, cancel_reason)?;
             if invocation.plan.in_place {
                 let file = invocation.file.as_ref().expect("checked above");
                 let mut mutations = Vec::new();
@@ -5004,11 +5038,11 @@ pub(crate) fn run_builtin_interruptible(
             };
             let input = String::from_utf8_lossy(&input_bytes).into_owned();
             let result =
-                sed_awk::run_awk(&invocation.rules, &input, &filename, invocation.separator);
+                sed_awk::run_awk(&invocation.rules, &input, &filename, invocation.separator, cancel_reason)?;
             Ok(output(result.into_bytes(), 0, cwd))
         }
         "which" | "type" => Ok(lookup_command(name, args, cwd, |_| None)),
-        "sleep" => run_sleep(args, None, cwd),
+        "sleep" => run_sleep_interruptible(args, None, cwd, cancel_reason),
         "date" => {
             let plan = effects.date_plan.as_ref().expect("date interpretation");
             let now = std::time::SystemTime::now();
@@ -5060,6 +5094,7 @@ pub(crate) fn run_builtin_interruptible(
             }
             let mut out = String::new();
             for index in 0..count {
+                check_cancellation(cancel_reason)?;
                 let value = start + (index as f64) * step;
                 out.push_str(&format_seq_value(value, decimals));
                 out.push('\n');
@@ -5213,15 +5248,17 @@ pub(crate) fn duration_seconds(raw: &str) -> Option<f64> {
     (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
 }
 
-pub(crate) fn run_sleep(
+pub(crate) fn run_sleep_interruptible(
     args: &[String],
     deadline: Option<std::time::Instant>,
     cwd: &Path,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     run_sleep_with_clock(
         args,
         deadline,
         cwd,
+        cancel_reason,
         std::time::Instant::now,
         std::thread::sleep,
     )
@@ -5231,6 +5268,7 @@ fn run_sleep_with_clock(
     args: &[String],
     deadline: Option<std::time::Instant>,
     cwd: &Path,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
     now: impl Fn() -> std::time::Instant,
     sleep: impl Fn(std::time::Duration),
 ) -> Result<BuiltinOutput, FlintError> {
@@ -5287,6 +5325,7 @@ fn run_sleep_with_clock(
         if remaining.is_zero() {
             return Ok(output(Vec::new(), 0, cwd));
         }
+        check_cancellation(cancel_reason)?;
         let slice = remaining.min(Duration::from_millis(25));
         sleep(slice.min(remaining_budget.unwrap_or(slice)));
     }
@@ -5569,6 +5608,7 @@ fn run_ls(
     interpreted_targets: &[String],
     cwd: &Path,
     filesystem: &FileSystem,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     let options = options.clone();
     let targets = interpreted_targets.to_vec();
@@ -5577,6 +5617,7 @@ fn run_ls(
     let mut directories = Vec::new();
     let mut stderr = Vec::new();
     for target in targets {
+        check_cancellation(cancel_reason)?;
         match filesystem.metadata(cwd, Path::new(&target)) {
             Ok(metadata) if metadata.is_dir() && !options.directory => {
                 directories.push(target);
@@ -5614,11 +5655,13 @@ fn run_ls(
     if !files.is_empty() {
         let mut rows = Vec::new();
         for (name, metadata) in &files {
+            check_cancellation(cancel_reason)?;
             rows.push(render_ls_entry(name, metadata.as_ref(), &options)?);
         }
         sections.push((None, rows));
     }
     for directory in directories {
+        check_cancellation(cancel_reason)?;
         let mut entries: Vec<(String, Option<std::fs::Metadata>)> = filesystem
             .read_dir(cwd, Path::new(&directory))?
             .into_iter()
@@ -5629,11 +5672,12 @@ fn run_ls(
             })
             .filter(|name| options.all || options.almost_all || !name.starts_with('.'))
             .map(|name| {
+                check_cancellation(cancel_reason)?;
                 let path = Path::new(&directory).join(&name);
                 let metadata = filesystem.metadata(cwd, &path).ok();
-                (name, metadata)
+                Ok((name, metadata))
             })
-            .collect();
+            .collect::<Result<_, FlintError>>()?;
         if options.all {
             let dot = filesystem.metadata(cwd, Path::new(&directory)).ok();
             let parent = filesystem
@@ -5645,6 +5689,7 @@ fn run_ls(
         order_entries(&mut entries);
         let mut rows = Vec::new();
         for (name, metadata) in &entries {
+            check_cancellation(cancel_reason)?;
             rows.push(render_ls_entry(name, metadata.as_ref(), &options)?);
         }
         sections.push((labelled.then_some(directory.clone()), rows));
@@ -5762,6 +5807,7 @@ mod tests {
                 &[raw.into()],
                 deadline,
                 Path::new("."),
+                None,
                 || clock.get(),
                 |duration| {
                     assert!(duration > Duration::ZERO && duration <= Duration::from_millis(50));
@@ -6167,5 +6213,65 @@ mod tests {
         .unwrap();
 
         assert_eq!(result.stdout, b"allowed\n");
+    }
+}
+
+#[cfg(test)]
+mod native_work_stop_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::time::Instant;
+
+    // Call the authorized body directly, past the launch check. Each row
+    // exercises its own safe point without depending on scheduler timing.
+    #[test]
+    fn read_only_work_polls_stop_and_timeout_in_its_own_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let fs = FileSystem::new(cwd).unwrap();
+        fs.write(cwd, Path::new("a"), b"alpha\nbeta\n", false).unwrap();
+        fs.write(cwd, Path::new("b"), b"alpha\ngamma\n", false).unwrap();
+        let rows: &[(&str, &[&str])] = &[
+            ("sleep", &["1"]), ("seq", &["1", "10"]),
+            ("find", &[".", "-type", "f"]), ("ls", &["."]), ("dir", &["."]),
+            ("cat", &["a", "b"]), ("nl", &["a"]),
+            ("comm", &["a", "b"]), ("paste", &["a", "b"]), ("rev", &["a"]),
+            ("sha256sum", &["a"]), ("md5sum", &["a"]),
+            ("head", &["-n", "1", "a"]), ("tail", &["-n", "1", "a"]),
+            ("wc", &["a"]), ("sort", &["a"]), ("uniq", &["a"]),
+            ("diff", &["a", "b"]), ("cut", &["-c", "1", "a"]), ("tr", &["a", "A"]),
+            ("sed", &["-n", "/a/p", "a"]), ("awk", &["{ print $1 }", "a"]),
+        ];
+        for (name, raw) in rows {
+            let args: Vec<String> = raw.iter().map(|s| (*s).into()).collect();
+            let effects = interpret_builtin_effects(name, &args).unwrap();
+            for (reason, expected) in [(1, ErrorCode::Cancelled), (2, ErrorCode::TimedOut)] {
+                let flag = AtomicU8::new(reason);
+                let result = run_builtin_interruptible(name, &args, b"alpha\n", cwd, &fs, &effects, Some(&flag));
+                assert_eq!(result.unwrap_err().code, expected, "{name}");
+            }
+        }
+        let args: Vec<String> = ["-i.bak", "s/alpha/delta/", "a"].into_iter().map(String::from).collect();
+        let effects = interpret_builtin_effects("sed", &args).unwrap();
+        let stop = AtomicU8::new(1);
+        assert_eq!(run_builtin_interruptible("sed", &args, b"", cwd, &fs, &effects, Some(&stop)).unwrap_err().code, ErrorCode::Cancelled);
+        assert_eq!(std::fs::read(cwd.join("a")).unwrap(), b"alpha\nbeta\n");
+        assert!(!cwd.join("a.bak").exists());
+    }
+
+    #[test]
+    fn sleeping_observes_stop_after_start_without_masking_prior_completion() {
+        use std::cell::Cell;
+        let now = Cell::new(Instant::now());
+        let flag = AtomicU8::new(0);
+        let error = run_sleep_with_clock(&["1".into()], None, Path::new("."), Some(&flag), || now.get(), |d| {
+            now.set(now.get() + d);
+            flag.store(1, Ordering::Release);
+        }).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        // Zero-duration sleep has already finished by the time we reach its
+        // first safe point. A late Stop does not relabel it.
+        let result = run_sleep_with_clock(&["0".into()], None, Path::new("."), Some(&flag), || now.get(), |_| panic!("already finished")).unwrap();
+        assert_eq!(result.code, 0);
     }
 }
