@@ -1081,3 +1081,66 @@ async fn descendant_traversal_stop_is_terminal_and_does_not_commit_an_output() {
         }
     }
 }
+
+#[tokio::test]
+async fn relative_sed_preserves_independent_read_target_write_and_backup_write() {
+    struct Gate {
+        deny: Option<(&'static str, &'static str)>,
+        seen: Mutex<Vec<(&'static str, String)>>,
+    }
+    #[async_trait]
+    impl PolicyEngine for Gate {
+        async fn evaluate(&self, request: AuthorizationRequest) -> Result<PolicyDecision, HostError> {
+            let (action, path) = match &request {
+                AuthorizationRequest::FileRead { path, .. } => ("read", path),
+                AuthorizationRequest::FileWrite { path, .. } => ("write", path),
+                _ => return Ok(PolicyDecision::Allow),
+            };
+            let name = path.file_name().unwrap().to_str().unwrap();
+            self.seen.lock().unwrap().push((action, name.to_string()));
+            if self.deny == Some((action, name)) {
+                return Ok(PolicyDecision::Deny {
+                    code: ErrorCode::PolicyDenied, reason: "fixture policy".into(), steer: None,
+                });
+            }
+            Ok(PolicyDecision::Allow)
+        }
+    }
+    for deny in [None, Some(("read","sample")), Some(("write","sample")), Some(("write","sample.bak"))] {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let before = b"alpha\nbeta\ngamma";
+        std::fs::write(cwd.join("sample"), before).unwrap();
+        let gate = Arc::new(Gate { deny, seen: Mutex::default() });
+        let host = runtime_with_policy(gate.clone());
+        let read = host.execute(request("sed -n '2,+0p' sample", cwd, state.path())).await.unwrap();
+        if deny == Some(("read", "sample")) {
+            assert_eq!(read.outcome, ExecutionOutcome::Denied);
+            assert!(read.stdout.retained.is_empty());
+        } else {
+            assert_eq!(read.outcome, ExecutionOutcome::Completed);
+            assert_eq!(read.stdout.retained, b"beta\n");
+        }
+        {
+            let mut seen = gate.seen.lock().unwrap();
+            assert!(seen.contains(&("read", "sample".to_owned())));
+            assert!(!seen.iter().any(|(kind, _)| *kind == "write"));
+            seen.clear();
+        }
+        let result = host.execute(request("sed -i.bak '2,+0d' sample", cwd, state.path())).await.unwrap();
+        if let Some((action, name)) = deny {
+            assert_eq!(result.outcome, ExecutionOutcome::Denied, "{result:?}");
+            assert!(gate.seen.lock().unwrap().contains(&(action, name.to_owned())));
+            assert_eq!(std::fs::read(cwd.join("sample")).unwrap(), before);
+            assert!(!cwd.join("sample.bak").exists());
+        } else {
+            assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+            for (action, name) in [("read","sample"),("write","sample"),("write","sample.bak")] {
+                assert!(gate.seen.lock().unwrap().contains(&(action, name.to_owned())));
+            }
+            assert_eq!(std::fs::read(cwd.join("sample")).unwrap(), b"alpha\ngamma");
+            assert_eq!(std::fs::read(cwd.join("sample.bak")).unwrap(), before);
+        }
+    }
+}

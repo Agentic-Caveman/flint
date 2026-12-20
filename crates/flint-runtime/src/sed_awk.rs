@@ -28,6 +28,7 @@ pub(crate) enum SedAtom {
 pub(crate) enum SedAddress {
     Atom(SedAtom),
     Range(SedAtom, SedAtom),
+    RelativeRange(SedAtom, u64),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,6 +121,19 @@ fn parse_sed_address(text: &str, pos: &mut usize) -> Result<Option<SedAddress>, 
         skip_sed_horizontal_space(bytes, pos);
         if *pos >= bytes.len() {
             return Err(sed_error("range address"));
+        }
+        if bytes[*pos] == b'+' {
+            *pos += 1;
+            skip_sed_horizontal_space(bytes, pos);
+            // GNU sed reads an unsigned decimal count modulo 2^64. A bare
+            // '+' as the second address is its zero-count spelling.
+            let mut count = 0u64;
+            while let Some(digit @ b'0'..=b'9') = bytes.get(*pos).copied() {
+                count = count.wrapping_mul(10).wrapping_add(u64::from(digit - b'0'));
+                *pos += 1;
+            }
+            skip_sed_horizontal_space(bytes, pos);
+            return Ok(Some(SedAddress::RelativeRange(first, count)));
         }
         let second = parse_sed_atom(text, pos)?;
         skip_sed_horizontal_space(bytes, pos);
@@ -219,6 +233,7 @@ fn parse_sed_command(text: &str, pos: &mut usize) -> Result<SedCommand, FlintErr
 pub(crate) fn parse_sed_clauses(program: &str) -> Result<Vec<SedClause>, FlintError> {
     let mut clauses = Vec::new();
     let mut pos = 0usize;
+    let mut missing_separator = false;
     let bytes = program.as_bytes();
     while pos < bytes.len() {
         if matches!(bytes[pos], b';' | b' ' | b'\t') {
@@ -229,6 +244,13 @@ pub(crate) fn parse_sed_clauses(program: &str) -> Result<Vec<SedClause>, FlintEr
         skip_sed_horizontal_space(bytes, &mut pos);
         let command = parse_sed_command(program, &mut pos)?;
         clauses.push(SedClause { address, command });
+        skip_sed_horizontal_space(bytes, &mut pos);
+        missing_separator |= pos < bytes.len() && bytes[pos] != b';';
+    }
+    // Preserve the legacy grammar for older plans, but don't accept adjoining
+    // commands such as '2,+1p3p' as new GNU relative-address syntax.
+    if missing_separator && clauses.iter().any(|c| matches!(c.address, Some(SedAddress::RelativeRange(_, _)))) {
+        return Err(sed_error("missing command separator"));
     }
     Ok(clauses)
 }
@@ -242,7 +264,8 @@ pub(crate) fn validate_sed_clauses(clauses: &[SedClause], quiet: bool) -> Result
         Some(SedAddress::Range(start, end)) => {
             !matches!(start, SedAtom::Line(_)) || !matches!(end, SedAtom::Line(_))
         }
-        None => false,
+        // A relative range does not relax the existing absolute numeric-delete guard.
+        Some(SedAddress::RelativeRange(_, _)) | None => false,
     });
     if !has_addressed_form
         && clauses.iter().any(|clause| {
@@ -345,11 +368,52 @@ fn atom_matches(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum SedRangeState {
+    #[default]
+    Ready,
+    AbsoluteActive,
+    Through(u64),
+    Finished,
+}
+
+impl SedRangeState {
+    fn selects_relative(
+        &mut self,
+        start: &SedAtom,
+        count: u64,
+        number: usize,
+        start_matches: impl FnOnce() -> bool,
+    ) -> bool {
+        if let Self::Through(end) = *self {
+            if number as u64 >= end {
+                *self = Self::Finished;
+            }
+            return true;
+        }
+        let starts = match start {
+            // If an earlier 'd' skipped the start, GNU begins at the next
+            // record that reaches this clause. A numeric range starts once.
+            SedAtom::Line(n) => matches!(self, Self::Ready) && number >= *n,
+            _ => start_matches(),
+        };
+        if starts {
+            *self = if count == 0 {
+                Self::Finished
+            } else {
+                Self::Through((number as u64).wrapping_add(count))
+            };
+        }
+        starts
+    }
+}
+
 fn range_matches(
     regexes: &SedRegexes<'_>,
     start: &SedAtom,
     end: &SedAtom,
-    active: &mut bool,
+    state: &mut SedRangeState,
+    relative_program: bool,
     line_number: usize,
     total_lines: usize,
     line: &[u8],
@@ -357,19 +421,33 @@ fn range_matches(
     if let (SedAtom::Line(start), SedAtom::Line(end)) = (start, end) {
         return (*start..=(*end).max(*start)).contains(&line_number);
     }
-    if *active {
-        *active = !atom_matches(regexes, end, line_number, total_lines, line);
+    if matches!(state, SedRangeState::AbsoluteActive) {
+        // When a prior deletion skipped an absolute numeric end, GNU closes
+        // the range WITHOUT emitting the later record (unlike a relative end).
+        if let (true, SedAtom::Line(last)) = (relative_program, end) {
+            if line_number >= *last {
+                *state = SedRangeState::Finished;
+            }
+            return line_number <= *last;
+        }
+        if atom_matches(regexes, end, line_number, total_lines, line) {
+            *state = SedRangeState::Finished;
+        }
         return true;
     }
-    if atom_matches(regexes, start, line_number, total_lines, line) {
-        *active = match end {
+    let starts = match (relative_program, start) {
+        (true, SedAtom::Line(n)) => matches!(state, SedRangeState::Ready) && line_number >= *n,
+        _ => atom_matches(regexes, start, line_number, total_lines, line),
+    };
+    if starts {
+        let active = match end {
             SedAtom::Line(end_line) => line_number < *end_line,
             SedAtom::Regex(_) => true,
             _ => !atom_matches(regexes, end, line_number, total_lines, line),
         };
-        return true;
+        *state = if active { SedRangeState::AbsoluteActive } else { SedRangeState::Finished };
     }
-    false
+    starts
 }
 
 pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<Vec<u8>, FlintError> {
@@ -384,7 +462,7 @@ pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8], cancel_reason: Option
         };
         match &clause.address {
             None => {}
-            Some(SedAddress::Atom(atom)) => compile_atom(atom)?,
+            Some(SedAddress::Atom(atom) | SedAddress::RelativeRange(atom, _)) => compile_atom(atom)?,
             Some(SedAddress::Range(start, end)) => {
                 compile_atom(start)?;
                 compile_atom(end)?;
@@ -413,7 +491,10 @@ pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8], cancel_reason: Option
         total += 1;
     }
     let mut out = Vec::new();
-    let mut range_states = vec![false; plan.clauses.len()];
+    // Only newly accepted +N programs adopt GNU's skipped-address behavior
+    // in adjacent absolute clauses. Preserve the previously qualified subset.
+    let relative_program = plan.clauses.iter().any(|c| matches!(c.address, Some(SedAddress::RelativeRange(_, _))));
+    let mut range_states = vec![SedRangeState::default(); plan.clauses.len()];
     let mut previous_unterminated = false;
     for (index, record) in records.enumerate() {
         crate::api::check_cancellation(cancel_reason)?;
@@ -441,10 +522,16 @@ pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8], cancel_reason: Option
                     start,
                     end,
                     &mut range_states[ci],
+                    relative_program,
                     index + 1,
                     total,
                     &text,
                 ),
+                Some(SedAddress::RelativeRange(start, count)) => {
+                    range_states[ci].selects_relative(start, *count, index + 1, || {
+                        atom_matches(&regexes, start, index + 1, total, &text)
+                    })
+                }
             };
             if !selected {
                 continue;
