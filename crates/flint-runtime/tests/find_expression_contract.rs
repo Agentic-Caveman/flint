@@ -816,3 +816,44 @@ async fn an_outside_junction_child_fails_the_find_walk_closed() {
     // undeclared-effect refusal through its plan-error path).
     assert_eq!(result.outcome, ExecutionOutcome::Denied);
 }
+
+
+#[tokio::test]
+async fn p206_find_output_is_native_byte_exact_and_only_emits_on_the_taken_branch() {
+    let (workspace,state,host)=seeded_tree().await;
+    let p=workspace.path().join("sub").join("name space");
+    std::fs::write(&p,b"three").unwrap();
+    std::fs::File::options().write(true).open(&p).unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::new(1_009_843_200,123_456_700)).unwrap();
+    let future = workspace.path().join("future");
+    std::fs::write(&future,b"x").unwrap();
+    std::fs::File::options().write(true).open(&future).unwrap()
+        .set_modified(SystemTime::now()+Duration::from_secs(86_400)).unwrap();
+    for (cmd,want) in [
+        ("find 'sub/name space' future -newermt '1 hour ago' -print0","future\0"),
+        ("find 'sub/name space' future -newermt '1 hour'","future\n"),
+        ("find 'sub/name space' -print0","sub/name space\0"),
+        (r"find sub -name 'name space' -printf '%f\n'", "name space\n"),
+        (r"find sub -name 'name space' -printf '%s\t%p\n'", "5\tsub/name space\n"),
+        (r"find sub -name 'name space' -printf '%T@ %p\n'", "1009843200.1234567000 sub/name space\n"),
+        ("find sub -name nope -print0 -o -type f",""),
+        ("find sub -name sub -prune -o -print0",""),
+    ] {
+        let result=host.runtime().execute(request(cmd,workspace.path(),state.path())).await.unwrap();
+        assert_eq!(result.outcome,ExecutionOutcome::Completed,"{cmd}");
+        assert_eq!(result.stdout.retained,want.as_bytes(),"{cmd}");
+    }
+}
+
+
+#[cfg(windows)]
+#[tokio::test]
+async fn p206_find_reparse_size_is_not_reported_as_zero_or_target_size() {
+    let (workspace,state,host)=seeded_tree().await;
+    let link=workspace.path().join("alias");
+    let target=workspace.path().join("sub");
+    create_test_junction(link.to_str().unwrap(),target.to_str().unwrap());
+    let r=host.runtime().execute(request(r"find alias -maxdepth 0 -printf '%s\t%p\n'",workspace.path(),state.path())).await.unwrap();
+    assert!(r.stdout.retained.is_empty());
+    assert!(r.runtime_error.as_ref().is_some_and(|e|e.code==ErrorCode::ExecutionFailed));
+}

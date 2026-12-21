@@ -28,6 +28,13 @@
 //! path built from the start point as written (`.` yields `./sub/file`),
 //! traversal visits entries in sorted order per directory for determinism.
 
+#[path = "find_output.rs"]
+mod find_output;
+pub use find_output::FindOutput;
+#[path = "find_relative.rs"]
+mod find_relative;
+pub use find_relative::RelativeSeconds;
+
 use crate::filesystem::FileSystem;
 use flint_core::{ErrorCode, FlintError, IoFailure, Steer};
 use std::path::Path;
@@ -42,6 +49,7 @@ pub enum FindExpr {
     Predicate(FindPredicate),
     Prune,
     Print,
+    Output(FindOutput),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +68,7 @@ pub enum FindPredicate {
     Size(std::cmp::Ordering, u64, u64),
     /// Strictly newer than this instant (`-newermt`). Resolved in the host's
     /// local timezone at parse time.
+    NewerElapsed(RelativeSeconds),
     NewerMt(SystemTime),
 }
 
@@ -647,6 +656,11 @@ fn parse_primary(
                 )),
             }
         }
+        "-print0" => {
+            parser.bump();
+            *saw_action = true;
+            Ok(FindExpr::Output(FindOutput::NulPath))
+        }
         "-print" => {
             parser.bump();
             *saw_action = true;
@@ -702,6 +716,9 @@ fn parse_primary(
         }
         "-newermt" => {
             let value = parser.take_value(&word)?;
+            if let Some(offset) = RelativeSeconds::parse(&value) {
+                return Ok(FindExpr::Predicate(FindPredicate::NewerElapsed(offset)));
+            }
             let threshold = parse_newermt(&value)?;
             Ok(FindExpr::Predicate(FindPredicate::NewerMt(threshold)))
         }
@@ -738,16 +755,13 @@ fn parse_primary(
                 .detail("example", "find . -name '*.log' | xargs -n 1 wc -l")
                 .detail("note", "piping keeps each executed command visible to the policy gate"),
         )),
-        "-printf" => Err(FlintError::new(
-            ErrorCode::UnsupportedConstruct,
-            "find -printf is deferred: its format language is not implemented; supported verbs would need byte-exact cross-platform timestamp rendering",
-        )
-        .with_steer(
-            Steer::new("formatting")
-                .detail("use", "ls -l for sizes and times, or wc for counts")
-                .detail("example", "ls -l")
-                .detail("note", "-print (the default) still names every selected path"),
-        )),
+        "-printf" => {
+            let format = parser.take_value(&word)?;
+            let fmt = FindOutput::from_format(&format).ok_or_else(|| FlintError::new(ErrorCode::UnsupportedConstruct,
+                r"find -printf: this format is deferred; supported: %f\n, %s\t%p\n, %T@ %p\n").with_steer(Steer::new("formatting").detail("use", "ls -l for sizes and times")))?;
+            *saw_action = true;
+            Ok(FindExpr::Output(fmt))
+        }
         other if !other.starts_with('-') => Err(FlintError::new(
             ErrorCode::UnsupportedConstruct,
             format!("find: paths must precede expression: '{other}'"),
@@ -775,6 +789,7 @@ struct FindEntry<'a> {
 }
 
 struct FindEval<'a> {
+    missing_output_metadata: bool,
     entry: FindEntry<'a>,
     now: SystemTime,
     pruned: bool,
@@ -802,6 +817,25 @@ impl FindEval<'_> {
                 // fires whenever this node is evaluated, even under a
                 // negation whose boolean result this true feeds.
                 self.pruned = true;
+                true
+            }
+            FindExpr::Output(format) => {
+                // An unfollowed Windows reparse point does not have an equivalent
+                // MSYS lstat length in std::fs::Metadata. Never report its
+                // allocation or its target's length as a proven link size.
+                let len = if cfg!(windows) && !self.entry.is_file && !self.entry.is_dir {
+                    None
+                } else if cfg!(windows) && self.entry.is_dir {
+                    Some(0)
+                } else {
+                    Some(self.entry.len)
+                };
+                let modified = self.entry.modified;
+                if let Some(record) = format.record(self.entry.display, len, modified) {
+                    self.out.extend_from_slice(record.as_bytes());
+                } else {
+                    self.missing_output_metadata = true;
+                }
                 true
             }
             FindExpr::Print => {
@@ -869,6 +903,7 @@ impl FindEval<'_> {
             // STRICTLY newer: a file stamped at the exact threshold instant is
             // not selected, matching the reference on the boundary. An entry
             // whose modification time is unknowable selects nothing.
+            FindPredicate::NewerElapsed(offset) => offset.newer_than(signed_age_nanos(self.entry.modified, self.now)),
             FindPredicate::NewerMt(threshold) => self
                 .entry
                 .modified
@@ -1058,12 +1093,17 @@ fn walk(
             modified: metadata.modified().ok(),
         },
         now: context.now,
+        missing_output_metadata: false,
         pruned: false,
         out,
     };
     if eval.eval(&context.validated.expr) && context.validated.default_print {
         eval.out.extend_from_slice(display.as_bytes());
         eval.out.push(b'\n');
+    }
+    if eval.missing_output_metadata {
+        return Err(FlintError::new(ErrorCode::ExecutionFailed,
+            format!("find: '{display}': entry metadata unavailable for output")));
     }
     if !is_dir || eval.pruned {
         return Ok(());
@@ -1138,6 +1178,7 @@ mod newermt_tests {
                     modified: Some(modified),
                 },
                 now,
+                missing_output_metadata: false,
                 pruned: false,
                 out: &mut output,
             }

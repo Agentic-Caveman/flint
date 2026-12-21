@@ -3938,8 +3938,8 @@ Supported options are intentionally narrow:
   `1` for no match, and `2` when any operand could not be searched.
 - `find`: roots plus `-name`, `-iname`, `-path`, `-ipath`, `-type f|d`,
   `-maxdepth N`, `-mtime`, `-mmin`, `-newermt`, `-size`, parenthesized groups,
-  `!`/`-not`, implicit or explicit `-a`/`-and`, `-o`/`-or`, `-print`, and
-  `-prune`.
+  `!`/`-not`, implicit or explicit `-a`/`-and`, `-o`/`-or`, `-print`, `-print0`, three literal `-printf` formats (below),
+  and `-prune`.
 - `xargs`: `-0`, `-n N`; it dispatches only through the same builtin/capability registry.
 - `test`: unary `-e -f -d -s`, string `= !=`, integer `-eq -ne -lt -le -gt -ge`.
 - `sha256sum`: files or stdin.
@@ -3964,12 +3964,18 @@ Redirections apply left-to-right.
 `grep` uses Rust `regex` syntax for default and `-E` modes; `-F` is literal. Its
 multi-file contract does not add `-o`, `-l`, `-L`, `-c`, `-h`, or `-H`; those remain
 honest refusals. `find` does not follow directory symlinks; `-exec`, `-execdir`,
-`-delete`, and `-ok` are policy-denied, while `-printf` is an explicit unsupported
-construct. `find -newermt` accepts `YYYY-MM-DD`, `YYYY-MM-DD HH:MM`, and
+`-delete`, and `-ok` are policy-denied. `-print0` terminates each selected path with NUL.
+`-printf` accepts the literal formats `%f\n`, `%s\t%p\n`, and `%T@ %p\n` only;
+it never follows a link to obtain output metadata. Windows reparse-point sizes
+are not available in this representation, so that size record is refused. `-xdev`
+and `-newer REFERENCE` remain unsupported. `find -newermt` accepts `YYYY-MM-DD`, `YYYY-MM-DD HH:MM`, and
 `YYYY-MM-DD HH:MM:SS` (non-padded digit fields included) in the host's local
 timezone — resolved through the OS timezone rules, refusing skipped DST
 readings — and selects strictly newer entries, so a file stamped at the exact
-threshold instant is not selected. `xargs` performs no invocation for empty input and
+threshold instant is not selected. Signed integer seconds, minutes, or hours, with
+an optional trailing `ago`, compare against the same clock instant for the entire
+traversal. Calendar-relative days, weeks, months, and years are not supported.
+`xargs` performs no invocation for empty input and
 splits non-`-0` input on ASCII whitespace with Flint quote parsing disabled. Recursive
 file operations never follow symlinks and apply lexical ordering before effects.
 
