@@ -6,6 +6,8 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+#[path = "printf_format.rs"]
+mod printf_format;
 #[path = "cat_format.rs"]
 mod cat_format;
 #[path = "text_coreutils.rs"]
@@ -104,6 +106,12 @@ pub struct BuiltinOutput {
     pub code: i32,
     pub cwd: PathBuf,
     pub mutations: Vec<PathBuf>,
+}
+
+impl BuiltinOutput {
+    pub(crate) fn output_bytes(&self) -> u64 {
+        (self.stdout.len() as u64).saturating_add(self.stderr.len() as u64)
+    }
 }
 
 /// GNU xargs keeps running the remaining batches after a child fails and reports a
@@ -3256,88 +3264,6 @@ fn printf_integer(value: &str) -> (i64, Option<&'static str>) {
     (number, error)
 }
 
-fn printf_bytes(format: &str, values: &[String]) -> Result<(Vec<u8>, Vec<u8>, i32), FlintError> {
-    let mut out = Vec::new();
-    let mut stderr = Vec::new();
-    let mut status = 0;
-    let mut value_index = 0;
-    loop {
-        let pass_start = value_index;
-        let mut chars = format.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c != '%' {
-                if c == '\\' {
-                    match chars.next() {
-                        Some('a') => out.push(0x07),
-                        Some('b') => out.push(0x08),
-                        Some('e' | 'E') => out.push(0x1b),
-                        Some('f') => out.push(0x0c),
-                        Some('n') => out.push(b'\n'),
-                        Some('t') => out.push(b'\t'),
-                        Some('r') => out.push(b'\r'),
-                        Some('v') => out.push(0x0b),
-                        Some('\\') => out.push(b'\\'),
-                        Some('0') => {
-                            let mut byte = 0u8;
-                            for _ in 0..2 {
-                                let Some(next @ '0'..='7') = chars.peek().copied() else {
-                                    break;
-                                };
-                                chars.next();
-                                byte = byte * 8 + next.to_digit(8).unwrap() as u8;
-                            }
-                            out.push(byte);
-                        }
-                        Some(other) => {
-                            out.push(b'\\');
-                            out.extend(other.to_string().as_bytes());
-                        }
-                        None => out.push(b'\\'),
-                    }
-                } else {
-                    out.extend(c.to_string().as_bytes());
-                }
-                continue;
-            }
-            match chars.next() {
-                Some('%') => out.push(b'%'),
-                Some(kind @ ('s' | 'd' | 'c')) => {
-                    let value = values.get(value_index).map(String::as_str);
-                    match kind {
-                        's' => out.extend(value.unwrap_or_default().as_bytes()),
-                        'd' => match value {
-                            Some(value) => {
-                                let (number, error) = printf_integer(value);
-                                out.extend(number.to_string().as_bytes());
-                                if let Some(error) = error {
-                                    status = 1;
-                                    stderr.extend(format!("printf: {value}: {error}\n").as_bytes());
-                                }
-                            }
-                            None => out.push(b'0'),
-                        },
-                        'c' => {
-                            out.push(
-                                value
-                                    .and_then(|value| value.as_bytes().first().copied())
-                                    .unwrap_or(0),
-                            );
-                        }
-                        _ => unreachable!(),
-                    }
-                    value_index += 1;
-                }
-                Some(other) => return Err(unsupported_option(&format!("%{other}"))),
-                None => out.push(b'%'),
-            }
-        }
-        if value_index >= values.len() || value_index == pass_start {
-            break;
-        }
-    }
-    Ok((out, stderr, status))
-}
-
 fn printf_format_args(args: &[String]) -> &[String] {
     if args.first().is_some_and(|arg| arg == "--") {
         &args[1..]
@@ -3610,6 +3536,20 @@ pub(crate) fn run_builtin_interruptible(
     effects: &BuiltinEffects,
     cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
+    run_builtin_with_output_budget(name, args, input, cwd, filesystem, effects, cancel_reason,
+        crate::api::ExecutionLimits::default().combined_observed_bytes)
+}
+
+pub(crate) fn run_builtin_with_output_budget(
+    name: &str,
+    args: &[String],
+    input: &[u8],
+    cwd: &Path,
+    filesystem: &FileSystem,
+    effects: &BuiltinEffects,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+    output_budget: u64,
+) -> Result<BuiltinOutput, FlintError> {
     match name {
         ":" | "true" | "false" => Ok(output(Vec::new(), if name == "false" { 1 } else { 0 }, cwd)),
         "echo" => {
@@ -3624,7 +3564,14 @@ pub(crate) fn run_builtin_interruptible(
         "printf" => {
             let args = printf_format_args(args);
             let format = args.first().map(String::as_str).unwrap_or_default();
-            let (stdout, stderr, status) = printf_bytes(format, &args[args.len().min(1)..])?;
+            let (stdout, stderr, status) = printf_format::render(
+                format, &args[args.len().min(1)..], usize::try_from(output_budget).unwrap_or(usize::MAX),
+                printf_integer, || check_cancellation(cancel_reason),
+            ).map_err(|failure| match failure {
+                printf_format::Failure::Unsupported(ch) => unsupported_option(&format!("%{ch}")),
+                printf_format::Failure::OutputLimit => FlintError::new(ErrorCode::OutputLimitExceeded, "combined output limit exceeded"),
+                printf_format::Failure::Interrupted(error) => error,
+            })?;
             let mut result = output(stdout, status, cwd);
             result.stderr = stderr;
             Ok(result)
@@ -5129,13 +5076,15 @@ pub(crate) fn run_builtin_interruptible(
             let mut any_child_failed = false;
             for invocation in plan.invocations {
                 let effects = interpret_builtin_effects(&plan.command, &invocation)?;
-                let result = run_builtin_with_effects(
+                let result = run_builtin_with_output_budget(
                     &plan.command,
                     &invocation,
                     &[],
                     cwd,
                     filesystem,
                     &effects,
+                    cancel_reason,
+                    output_budget.saturating_sub(combined.output_bytes()),
                 )?;
                 combined.stdout.extend(result.stdout);
                 combined.stderr.extend(result.stderr);
@@ -5797,6 +5746,24 @@ mod tests {
         DuTargetSnapshot, DuTraversalSnapshot, ErrorCode,
     };
     use crate::filesystem::FileSystem;
+
+    #[test]
+    fn p205_printf_xargs_low_level_shares_output_budget() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let fs = FileSystem::new(cwd).unwrap();
+        let argv = ["-n", "1", "printf", "%8s"].map(String::from);
+        let effects = interpret_builtin_effects("xargs", &argv).unwrap();
+        let run = |limit| {
+            super::run_builtin_with_output_budget(
+                "xargs", &argv, b"a b c d", cwd, &fs, &effects, None, limit,
+            )
+        };
+        assert_eq!(run(31).unwrap_err().code, ErrorCode::OutputLimitExceeded);
+        let result = run(32).unwrap();
+        assert_eq!(result.output_bytes(), 32);
+        assert_eq!(result.stdout, b"       a       b       c       d");
+    }
 
     #[test]
     fn sleep_clamp_and_deadline_use_controllable_time() {

@@ -3916,6 +3916,12 @@ Supported options are intentionally narrow:
   writes the first argument byte, or NUL for an empty or missing argument.
   Escapes include `\a`, `\b`, `\e`/`\E`, `\f`, `\n`, `\r`, `\t`, `\v`, `\\`,
   and `\0` followed by up to two octal digits; unknown escapes remain literal.
+  A literal field width pads the value to a minimum byte count: right-aligned
+  by default, left-aligned with `-`. String precision truncates bytes; decimal
+  precision sets a minimum digit count (zero with precision zero emits no
+  digits). `0` pads signed decimals after the sign unless a precision or `-`
+  is present. Field padding uses the existing execution output budget. Dynamic
+  widths/precisions (`*`), floats, and format-driven assignments are not supported.
 - `echo`: only an exact leading `-n` is parsed as an option; later `-n` and
   other dash-prefixed words are literal operands.
 - `ls`: `-a`, `-A`, `-d`, `-1`, and combinations; plain listings are

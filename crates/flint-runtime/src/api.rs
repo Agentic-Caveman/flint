@@ -1,6 +1,6 @@
 use crate::builtins::{
     interpret_builtin_effects_with_home, interpret_builtin_effects_with_shell, parse_timeout_plan,
-    plan_exit, plan_xargs, run_builtin_interruptible, run_sleep_interruptible,
+    plan_exit, plan_xargs, run_builtin_with_output_budget, run_sleep_interruptible,
     BuiltinEffects, BuiltinOutput, DuEntrySnapshot, DuPlan, DuTargetSnapshot, DuTraversalSnapshot,
     ExitPlan, FOUNDATION_BUILTINS, XARGS_CHILD_FAILURE_STATUS,
 };
@@ -312,6 +312,7 @@ impl FlintRuntime {
                     None,
                     true,
                     0,
+                    0,
                     None,
                     None,
                     &mut shell,
@@ -567,6 +568,14 @@ impl Default for ExecutionBudget {
 }
 
 impl ExecutionBudget {
+    fn remaining_output_bytes(&self, limit: u64, buffered: u64) -> u64 {
+        // The outer collector charges buffered results, so only deduct their
+        // lengths from this snapshot; charging here would count them twice.
+        limit
+            .saturating_sub(self.observed_bytes.load(Ordering::Relaxed))
+            .saturating_sub(buffered)
+    }
+
     fn evidence_snapshot(&self) -> Vec<EvidenceEvent> {
         self.evidence_events
             .lock()
@@ -672,6 +681,8 @@ async fn execute_request(
     operation_prefix: String,
     parent_operation_id: Option<String>,
     capture_partial: bool,
+    // The ancestor frames still hold these bytes; only their owners charge them.
+    inherited_buffered_output: u64,
     // The status `$?` starts from. A top-level request starts fresh at 0; a
     // nested command substitution inherits the enclosing shell's last
     // completed pipeline status, exactly as embedded's sub_state clone does.
@@ -802,6 +813,9 @@ async fn execute_request(
             let pipeline_logical_cwd = logical_cwd.clone();
             let mut pipeline_code = 0;
             'stages: for (command_index, command) in pipeline.commands.iter().enumerate() {
+                let buffered_output = inherited_buffered_output
+                    .saturating_add(stdout.len() as u64)
+                    .saturating_add(stderr.len() as u64);
                 let operation = OperationIdentity::new(
                     format!("{operation_prefix}/list:{list_position}/pipeline:{index}/stage:{command_index}"),
                     parent_operation_id.clone(),
@@ -866,6 +880,7 @@ async fn execute_request(
                         operation: &operation,
                         word_index,
                         body_index: 0,
+                        buffered_output,
                         cwd: &pipeline_cwd,
                         logical_cwd: &pipeline_logical_cwd,
                         exports: &command_exports,
@@ -1271,6 +1286,7 @@ async fn execute_request(
                     operation: &operation,
                     word_index: command.words.len(),
                     body_index: 0,
+                    buffered_output,
                     cwd: &pipeline_cwd,
                     logical_cwd: &pipeline_logical_cwd,
                     exports: &command_exports,
@@ -1417,6 +1433,9 @@ async fn execute_request(
                     substitution_stderr
                         .extend_from_slice(language::trace(&raw_head, &args).as_bytes());
                 }
+                // Expansion diagnostics are now pending output of this stage,
+                // separate from the substitutions' own capture accounting.
+                let buffered_output = buffered_output.saturating_add(substitution_stderr.len() as u64);
                 let mut shell_logical = None;
                 let (result, command_kind) = if dispatch_shell {
                     let input_override =
@@ -1452,6 +1471,7 @@ async fn execute_request(
                         stage,
                         &mut scope,
                         last_code,
+                        buffered_output,
                     );
                     let completed = Box::pin(interpreter.run(command, &raw_head, &args)).await;
                     stage.broker = outer_broker;
@@ -2194,6 +2214,7 @@ async fn execute_request(
                                     filesystem: &filesystem,
                                     input: &[],
                                     deadline: None,
+                                    buffered_output: buffered_output.saturating_add(combined.output_bytes()),
                                     context: ChildContext {
                                         id: &id,
                                         request: &request,
@@ -2404,6 +2425,7 @@ async fn execute_request(
                                     filesystem: &filesystem,
                                     input: &command_input,
                                     deadline: None,
+                                    buffered_output,
                                     context: ChildContext {
                                         id: &id,
                                         request: &request,
@@ -2567,6 +2589,7 @@ async fn execute_request(
                                     filesystem: &filesystem,
                                     input: &command_input,
                                     deadline: effective,
+                                    buffered_output,
                                     context: ChildContext {
                                         id: &id,
                                         request: &request,
@@ -2680,6 +2703,7 @@ async fn execute_request(
                         match run_native_builtin(
                             &name, &args, command_input, &pipeline_cwd, &filesystem,
                             effects, &cancel_reason, None,
+                            budget.remaining_output_bytes(request.limits.combined_observed_bytes, buffered_output),
                         ).await {
                             Ok(result) => result,
                             Err(error)
@@ -3086,6 +3110,8 @@ struct RuntimeSubstitution<'a> {
     operation: &'a OperationIdentity,
     word_index: usize,
     body_index: usize,
+    // Excludes the mutable stderr stream below, which may grow between splices.
+    buffered_output: u64,
     cwd: &'a Path,
     logical_cwd: &'a Path,
     exports: &'a BTreeSet<String>,
@@ -3114,6 +3140,9 @@ impl CommandSubstitution for RuntimeSubstitution<'_> {
         Box::pin(async move {
             let body_index = self.body_index;
             self.body_index += 1;
+            // A previous capture already charged its stderr, but any pending
+            // forwarding is a separate emission by this enclosing frame.
+            let pending = self.buffered_output.saturating_add(self.stderr.len() as u64);
             match run_command_substitution(
                 body,
                 self.id,
@@ -3126,6 +3155,7 @@ impl CommandSubstitution for RuntimeSubstitution<'_> {
                 self.operation,
                 self.word_index,
                 body_index,
+                pending,
                 self.cwd,
                 self.logical_cwd,
                 variables,
@@ -3202,6 +3232,7 @@ async fn run_command_substitution(
     operation: &OperationIdentity,
     word_index: usize,
     body_index: usize,
+    inherited_buffered_output: u64,
     cwd: &Path,
     logical_cwd: &Path,
     variables: &BTreeMap<String, String>,
@@ -3272,6 +3303,7 @@ async fn run_command_substitution(
         nested_operation_prefix.clone(),
         Some(nested_operation_prefix.clone()),
         false,
+        inherited_buffered_output,
         status,
         Some(exports.clone()),
         Some(logical_cwd.to_path_buf()),
@@ -5964,6 +5996,8 @@ struct BuiltinChildInvocation<'a> {
     filesystem: &'a crate::filesystem::FileSystem,
     input: &'a [u8],
     deadline: Option<std::time::Instant>,
+    // Output already held by enclosing collectors, not yet charged by the budget.
+    buffered_output: u64,
     context: ChildContext<'a>,
 }
 
@@ -6080,6 +6114,7 @@ async fn run_builtin_child(
         filesystem,
         input,
         deadline,
+        buffered_output,
         context,
     } = child;
     let ChildContext {
@@ -6244,6 +6279,7 @@ async fn run_builtin_child(
                 filesystem,
                 input: &[],
                 deadline,
+                buffered_output: buffered_output.saturating_add(combined.output_bytes()),
                 context: ChildContext {
                     id,
                     request,
@@ -6281,7 +6317,8 @@ async fn run_builtin_child(
         ));
     }
     run_native_builtin(command, invocation, input.to_vec(), pipeline_cwd, filesystem,
-        child_effects, &budget.cancel_reason, deadline).await.map_err(failed)
+        child_effects, &budget.cancel_reason, deadline,
+        budget.remaining_output_bytes(request.limits.combined_observed_bytes, buffered_output)).await.map_err(failed)
 }
 
 /// Already-authorized synchronous builtin body. Join it: never detach native
@@ -6297,6 +6334,7 @@ async fn run_native_builtin(
     effects: BuiltinEffects,
     cancel: &Arc<AtomicU8>,
     deadline: Option<std::time::Instant>,
+    output_budget: u64,
 ) -> Result<BuiltinOutput, FlintError> {
     let name = name.to_owned();
     let args = args.to_vec();
@@ -6308,7 +6346,7 @@ async fn run_native_builtin(
         if name == "sleep" {
             run_sleep_interruptible(&args, deadline, &cwd, Some(&reason))
         } else {
-            run_builtin_interruptible(&name, &args, &input, &cwd, &filesystem, &effects, Some(&reason))
+            run_builtin_with_output_budget(&name, &args, &input, &cwd, &filesystem, &effects, Some(&reason), output_budget)
         }
     }).await.map_err(|e| FlintError::new(ErrorCode::InternalError, format!("native builtin task failed: {e}")))?
 }
