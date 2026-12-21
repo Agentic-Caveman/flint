@@ -1144,3 +1144,29 @@ async fn relative_sed_preserves_independent_read_target_write_and_backup_write()
         }
     }
 }
+
+#[tokio::test]
+async fn p207_sort_declares_only_actual_file_reads_and_preserves_deny() {
+    let cwd = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let file = cwd.path().join("input");
+    std::fs::write(&file, b"a:20\nb:1\n").unwrap();
+    for (denied, want) in [("2", ExecutionOutcome::Completed), ("input", ExecutionOutcome::Denied)] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runtime = runtime(denied, seen.clone());
+        let result = runtime.execute(request("sort -t : -k 2 -n input", cwd.path(), state.path())).await.unwrap();
+        assert_eq!(result.outcome, want, "{result:?}");
+        let seen = seen.lock().unwrap();
+        let reads: Vec<_> = seen.iter().filter_map(|req| match req {
+            AuthorizationRequest::FileRead{path, ..} => Some(path),
+            _ => None,
+        }).collect();
+        assert!(!reads.is_empty() && reads.iter().all(|path| path.ends_with("input")), "{reads:?}");
+        assert!(seen.iter().all(|req| !matches!(req, AuthorizationRequest::ExternalProcess { .. })));
+        if want == ExecutionOutcome::Completed {
+            assert_eq!(result.stdout.retained, b"b:1\na:20\n");
+        } else {
+            assert!(result.stdout.retained.is_empty());
+        }
+    }
+}

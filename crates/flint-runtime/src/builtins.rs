@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 mod printf_format;
 #[path = "cat_format.rs"]
 mod cat_format;
+#[path = "sort_keys.rs"]
+mod sort_keys;
 #[path = "text_coreutils.rs"]
 mod text_coreutils;
 pub(crate) use text_coreutils::diff_files;
@@ -1068,9 +1070,7 @@ pub(crate) struct WcPlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SortPlan {
-    pub(crate) reverse: bool,
-    pub(crate) numeric: bool,
-    pub(crate) unique: bool,
+    pub(crate) order: sort_keys::Options,
     pub(crate) paths: Vec<String>,
     /// See HeadTailPlan::refusal.
     pub(crate) refusal: Option<String>,

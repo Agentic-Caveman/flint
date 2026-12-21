@@ -105,40 +105,10 @@ pub(super) fn parse_wc(args: &[String]) -> Result<WcPlan, FlintError> {
     })
 }
 pub(super) fn parse_sort(args: &[String]) -> Result<SortPlan, FlintError> {
-    let (mut reverse, mut numeric, mut unique) = (false, false, false);
-    let mut paths = Vec::new();
-    let mut options = true;
-    for a in args {
-        if options && a == "--" {
-            options = false;
-        } else if options && matches!(a.as_str(), "--reverse" | "--unique" | "--numeric-sort") {
-            reverse |= a == "--reverse";
-            unique |= a == "--unique";
-            numeric |= a == "--numeric-sort";
-        } else if options && a.starts_with('-') && a != "-" {
-            let flags = &a[1..];
-            if flags.is_empty() || !flags.chars().all(|c| matches!(c, 'r' | 'n' | 'u')) {
-                return Err(bad_flag(
-                    "sort",
-                    a,
-                    "-r --reverse -u --unique -n --numeric-sort",
-                ));
-            }
-            reverse |= flags.contains('r');
-            numeric |= flags.contains('n');
-            unique |= flags.contains('u');
-        } else {
-            paths.push(a.clone());
-        }
-    }
-    Ok(SortPlan {
-        reverse,
-        numeric,
-        unique,
-        paths,
-        refusal: None,
-    })
+    let (order, paths) = sort_keys::Options::parse(args).map_err(unsupported)?;
+    Ok(SortPlan { order, paths, refusal: None })
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UniqPlan {
     pub count: bool,
@@ -367,64 +337,6 @@ pub(super) fn byte_records(input: &[u8]) -> impl Iterator<Item = &[u8]> {
         .map(|record| record.strip_suffix(b"\n").unwrap_or(record))
 }
 
-// GNU numeric sort compares the leading decimal number, not an i64
-// parsed from the entire record. Keep borrowed digit slices so the order
-// is exact even for values beyond machine integer or floating precision.
-#[derive(Clone, Copy)]
-struct DecimalKey<'a> {
-    negative: bool,
-    integer: &'a [u8],
-    fraction: &'a [u8],
-}
-impl<'a> DecimalKey<'a> {
-    fn new(mut raw: &'a [u8]) -> Self {
-        while raw.first().is_some_and(|b| matches!(b, b' ' | b'\t')) {
-            raw = &raw[1..];
-        }
-        let negative = raw.first() == Some(&b'-');
-        if negative {
-            raw = &raw[1..];
-        }
-        let digits = raw.iter().take_while(|b| b.is_ascii_digit()).count();
-        let mut integer = &raw[..digits];
-        while integer.first() == Some(&b'0') {
-            integer = &integer[1..];
-        }
-        let mut fraction = if raw.get(digits) == Some(&b'.') {
-            let rest = &raw[digits + 1..];
-            &rest[..rest.iter().take_while(|b| b.is_ascii_digit()).count()]
-        } else {
-            &raw[..0]
-        };
-        while fraction.last() == Some(&b'0') {
-            fraction = &fraction[..fraction.len() - 1];
-        }
-        Self {
-            negative: negative && (!integer.is_empty() || !fraction.is_empty()),
-            integer,
-            fraction,
-        }
-    }
-    fn cmp(self, other: Self) -> std::cmp::Ordering {
-        if self.negative != other.negative {
-            return other.negative.cmp(&self.negative);
-        }
-        let magnitude = self
-            .integer
-            .len()
-            .cmp(&other.integer.len())
-            .then_with(|| self.integer.cmp(other.integer))
-            .then_with(|| self.fraction.cmp(other.fraction));
-        if self.negative {
-            magnitude.reverse()
-        } else {
-            magnitude
-        }
-    }
-}
-
-/// Keep the standard stable sort for small runs, then merge them stably.
-/// A run bounds uninterrupted comparison work, not the accepted input size.
 fn sort_with_stop<T: Copy>(
     items: &mut Vec<T>,
     compare: impl Fn(&T, &T) -> std::cmp::Ordering,
@@ -478,38 +390,22 @@ pub(super) fn sort(
         Ok(bytes) => bytes,
         Err(failure) => return Ok(operand_failure("sort", operand, failure, cwd)),
     };
-    let mut lines = Vec::new();
+    let order = plan.order;
+    let mut rows = Vec::new();
     for line in byte_records(&bytes) {
         check_cancellation(cancel_reason)?;
-        lines.push((line, plan.numeric.then(|| DecimalKey::new(line))));
+        rows.push(order.record(line));
     }
-    let compare = |left: &(&[u8], Option<DecimalKey<'_>>),
-                   right: &(&[u8], Option<DecimalKey<'_>>)| {
-        match (left.1, right.1) {
-            (Some(left), Some(right)) => left.cmp(right),
-            _ => left.0.cmp(right.0),
-        }
-    };
-    sort_with_stop(&mut lines, |left, right| {
-        let mut order = compare(left, right);
-        if plan.numeric && !plan.unique {
-            order = order.then_with(|| left.0.cmp(right.0));
-        }
-        if plan.reverse {
-            order.reverse()
-        } else {
-            order
-        }
-    }, cancel_reason)?;
+    sort_with_stop(&mut rows, |a,b| order.cmp(a,b), cancel_reason)?;
     let mut out = Vec::new();
     let mut previous = None;
-    for row in lines {
+    for row in rows {
         check_cancellation(cancel_reason)?;
-        if plan.unique && previous.as_ref().is_some_and(|p| compare(p, &row).is_eq()) {
+        if order.unique && previous.as_ref().is_some_and(|p| order.value_cmp(p, &row).is_eq()) {
             continue;
         }
         previous = Some(row);
-        out.extend_from_slice(row.0);
+        out.extend_from_slice(row.line);
         out.push(b'\n');
     }
     Ok(output(out, 0, cwd))

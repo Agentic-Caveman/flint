@@ -1,0 +1,343 @@
+{
+  "gnu_version": "sort (GNU coreutils) 8.32",
+  "gnu_sort_sha256": "7c5df851d821e23988641f35442a06652ce834ed724456511798ce60314cab9a",
+  "locale": "C",
+  "cases": [
+    {
+      "id": "plain",
+      "group": "control",
+      "input": "620a610a410aff0a0d0a00610a62",
+      "stdout_gnu": "00610a0d0a410a610a620a620aff0a",
+      "gnu_code": 0,
+      "argv": ""
+    },
+    {
+      "id": "r",
+      "group": "control",
+      "input": "620a610a410aff0a0d0a00610a62",
+      "stdout_gnu": "ff0a620a620a610a410a0d0a00610a",
+      "gnu_code": 0,
+      "argv": "-r"
+    },
+    {
+      "id": "u",
+      "group": "control",
+      "input": "620a610a410aff0a0d0a00610a62",
+      "stdout_gnu": "00610a0d0a410a610a620aff0a",
+      "gnu_code": 0,
+      "argv": "-u"
+    },
+    {
+      "id": "n",
+      "group": "control",
+      "input": "313020540a303220580a2e303320646f740a322e3020590a2d313020510a2d32205a0a6e6f6e6e756d657269630a",
+      "stdout_gnu": "2d313020510a2d32205a0a6e6f6e6e756d657269630a2e303320646f740a303220580a322e3020590a313020540a",
+      "gnu_code": 0,
+      "argv": "-n"
+    },
+    {
+      "id": "rn",
+      "group": "control",
+      "input": "313020540a303220580a2e303320646f740a322e3020590a2d313020510a2d32205a0a6e6f6e6e756d657269630a",
+      "stdout_gnu": "313020540a322e3020590a303220580a2e303320646f740a6e6f6e6e756d657269630a2d32205a0a2d313020510a",
+      "gnu_code": 0,
+      "argv": "-rn"
+    },
+    {
+      "id": "nu",
+      "group": "control",
+      "input": "313020540a303220580a2e303320646f740a322e3020590a2d313020510a2d32205a0a6e6f6e6e756d657269630a",
+      "stdout_gnu": "2d313020510a2d32205a0a6e6f6e6e756d657269630a2e303320646f740a303220580a313020540a",
+      "gnu_code": 0,
+      "argv": "-nu"
+    },
+    {
+      "id": "long",
+      "group": "control",
+      "input": "313020540a303220580a2e303320646f740a322e3020590a2d313020510a2d32205a0a6e6f6e6e756d657269630a",
+      "stdout_gnu": "2d313020510a2d32205a0a6e6f6e6e756d657269630a2e303320646f740a303220580a313020540a",
+      "gnu_code": 0,
+      "argv": "--numeric-sort --unique"
+    },
+    {
+      "id": "empty",
+      "group": "control",
+      "input": "",
+      "stdout_gnu": "",
+      "gnu_code": 0,
+      "argv": ""
+    },
+    {
+      "id": "blank-and-nonewline",
+      "group": "control",
+      "input": "620d0a0a78",
+      "stdout_gnu": "0a620d0a780a",
+      "gnu_code": 0,
+      "argv": ""
+    },
+    {
+      "id": "colon-number",
+      "group": "positive",
+      "input": "61613a3130303a7a7a0a62623a32303a67670a63633a333a62620a7a7a3a32303a67670a3a3a6e610a7a610a6178783a3a0a613a613a0a",
+      "stdout_gnu": "61613a3130303a7a7a0a7a7a3a32303a67670a62623a32303a67670a63633a333a62620a7a610a6178783a3a0a613a613a0a3a3a6e610a",
+      "gnu_code": 0,
+      "argv": "-t: -k2 -rn"
+    },
+    {
+      "id": "colon-duplicate-key",
+      "group": "positive",
+      "input": "61613a3130303a7a7a0a62623a32303a67670a63633a333a62620a7a7a3a32303a67670a3a3a6e610a7a610a6178783a3a0a613a613a0a",
+      "stdout_gnu": "7a610a63633a333a62620a62623a32303a67670a3a3a6e610a61613a3130303a7a7a0a",
+      "gnu_code": 0,
+      "argv": "-u -t: -k3"
+    },
+    {
+      "id": "colon-reverse-text",
+      "group": "positive",
+      "input": "61613a3130303a7a7a0a62623a32303a67670a63633a333a62620a7a7a3a32303a67670a3a3a6e610a7a610a6178783a3a0a613a613a0a",
+      "stdout_gnu": "613a613a0a3a3a6e610a6178783a3a0a63633a333a62620a7a7a3a32303a67670a62623a32303a67670a61613a3130303a7a7a0a7a610a",
+      "gnu_code": 0,
+      "argv": "-t: -k2 -r"
+    },
+    {
+      "id": "colon-key-through-end",
+      "group": "positive",
+      "input": "61613a3130303a7a7a0a62623a32303a67670a63633a333a62620a7a7a3a32303a67670a3a3a6e610a7a610a6178783a3a0a613a613a0a",
+      "stdout_gnu": "7a610a61613a3130303a7a7a0a62623a32303a67670a7a7a3a32303a67670a63633a333a62620a6178783a3a0a3a3a6e610a613a613a0a",
+      "gnu_code": 0,
+      "argv": "-t: -k2"
+    },
+    {
+      "id": "colon-missing-fields",
+      "group": "positive",
+      "input": "61613a3130303a7a7a0a62623a32303a67670a63633a333a62620a7a7a3a32303a67670a3a3a6e610a7a610a6178783a3a0a613a613a0a",
+      "stdout_gnu": "3a3a6e610a613a613a0a61613a3130303a7a7a0a6178783a3a0a62623a32303a67670a63633a333a62620a7a610a7a7a3a32303a67670a",
+      "gnu_code": 0,
+      "argv": "-t: -k4"
+    },
+    {
+      "id": "whitespace-through-end",
+      "group": "positive",
+      "input": "6120205a20610a62096220420a63202041207a0a61206220410a630909410a73696e676c650a656d70747909",
+      "stdout_gnu": "73696e676c650a656d707479090a630909410a62096220420a63202041207a0a6120205a20610a61206220410a",
+      "gnu_code": 0,
+      "argv": "-k2"
+    },
+    {
+      "id": "whitespace-field-four",
+      "group": "positive",
+      "input": "6120205a20610a62096220420a63202041207a0a61206220410a630909410a73696e676c650a656d70747909",
+      "stdout_gnu": "6120205a20610a61206220410a62096220420a630909410a63202041207a0a656d707479090a73696e676c650a",
+      "gnu_code": 0,
+      "argv": "-k4"
+    },
+    {
+      "id": "whitespace-field-five-number",
+      "group": "positive",
+      "input": "6120205a20610a62096220420a63202041207a0a61206220410a630909410a73696e676c650a656d70747909",
+      "stdout_gnu": "73696e676c650a656d707479090a63202041207a0a630909410a62096220420a61206220410a6120205a20610a",
+      "gnu_code": 0,
+      "argv": "-k5 -rn"
+    },
+    {
+      "id": "whitespace-field-one",
+      "group": "positive",
+      "input": "313020540a303220580a2e303320646f740a322e3020590a2d313020510a2d32205a0a6e6f6e6e756d657269630a",
+      "stdout_gnu": "313020540a322e3020590a303220580a2e303320646f740a6e6f6e6e756d657269630a2d32205a0a2d313020510a",
+      "gnu_code": 0,
+      "argv": "-k1 -rn"
+    },
+    {
+      "id": "space-tab-distinct",
+      "group": "positive",
+      "input": "6120205a20610a62096220420a63202041207a0a61206220410a630909410a73696e676c650a656d70747909",
+      "stdout_gnu": "73696e676c650a656d707479090a630909410a62096220420a63202041207a0a6120205a20610a61206220410a",
+      "gnu_code": 0,
+      "argv": "-k2"
+    },
+    {
+      "id": "key-three-number",
+      "group": "positive",
+      "input": "6120205a20610a62096220420a63202041207a0a61206220410a630909410a73696e676c650a656d70747909",
+      "stdout_gnu": "6120205a20610a61206220410a62096220420a630909410a63202041207a0a656d707479090a73696e676c650a",
+      "gnu_code": 0,
+      "argv": "-k3 -n"
+    },
+    {
+      "id": "large-number",
+      "group": "positive",
+      "input": "623a393939393939393939393939393939393939393939393939390a613a31303030303030303030303030303030303030303030303030300a7a3a2d302e3030303030303030303030303030303030303030310a",
+      "stdout_gnu": "7a3a2d302e3030303030303030303030303030303030303030310a623a393939393939393939393939393939393939393939393939390a613a31303030303030303030303030303030303030303030303030300a",
+      "gnu_code": 0,
+      "argv": "-t: -k2 -n"
+    },
+    {
+      "id": "human",
+      "group": "positive",
+      "input": "2d304b207a65726f0a304d207a65726f320a30206e6f6e650a2d302e314b206f6e650a2d374d2074776f0a2d313030304b2074687265650a312e303147206f6e650a31303030304d2074776f0a314b2074687265650a326b20666f75720a31306d20666976650a31304d207369780a314d694220736576656e0a6e616e6f0a",
+      "stdout_gnu": "2d374d2074776f0a2d313030304b2074687265650a2d302e314b206f6e650a2d304b207a65726f0a30206e6f6e650a304d207a65726f320a6e616e6f0a31306d20666976650a314b2074687265650a326b20666f75720a314d694220736576656e0a31304d207369780a31303030304d2074776f0a312e303147206f6e650a",
+      "gnu_code": 0,
+      "argv": "-h"
+    },
+    {
+      "id": "human-reverse",
+      "group": "positive",
+      "input": "2d304b207a65726f0a304d207a65726f320a30206e6f6e650a2d302e314b206f6e650a2d374d2074776f0a2d313030304b2074687265650a312e303147206f6e650a31303030304d2074776f0a314b2074687265650a326b20666f75720a31306d20666976650a31304d207369780a314d694220736576656e0a6e616e6f0a",
+      "stdout_gnu": "312e303147206f6e650a31303030304d2074776f0a31304d207369780a314d694220736576656e0a326b20666f75720a314b2074687265650a31306d20666976650a6e616e6f0a304d207a65726f320a30206e6f6e650a2d304b207a65726f0a2d302e314b206f6e650a2d313030304b2074687265650a2d374d2074776f0a",
+      "gnu_code": 0,
+      "argv": "-rh"
+    },
+    {
+      "id": "human-unique",
+      "group": "positive",
+      "input": "2d304b207a65726f0a304d207a65726f320a30206e6f6e650a2d302e314b206f6e650a2d374d2074776f0a2d313030304b2074687265650a312e303147206f6e650a31303030304d2074776f0a314b2074687265650a326b20666f75720a31306d20666976650a31304d207369780a314d694220736576656e0a6e616e6f0a",
+      "stdout_gnu": "2d374d2074776f0a2d313030304b2074687265650a2d302e314b206f6e650a2d304b207a65726f0a31306d20666976650a314b2074687265650a326b20666f75720a314d694220736576656e0a31304d207369780a31303030304d2074776f0a312e303147206f6e650a",
+      "gnu_code": 0,
+      "argv": "-hu"
+    },
+    {
+      "id": "versions",
+      "group": "positive",
+      "input": "0a2e0a2e2e0a2e610a2e2e780a7e646576656c0a76320a7631300a7630320a76312e31300a76312e30390a76312e390a76312e307e7263310a76312e300a76312e302e7461722e677a0a76312e302e7461722e787a0a7031ff0a7031610a320a30310a",
+      "stdout_gnu": "0a2e0a2e2e0a2e2e780a2e610a7e646576656c0a30310a320a7031610a7031ff0a76312e307e7263310a76312e300a76312e302e7461722e677a0a76312e302e7461722e787a0a76312e30390a76312e390a76312e31300a7630320a76320a7631300a",
+      "gnu_code": 0,
+      "argv": "-V"
+    },
+    {
+      "id": "versions-reverse",
+      "group": "positive",
+      "input": "0a2e0a2e2e0a2e610a2e2e780a7e646576656c0a76320a7631300a7630320a76312e31300a76312e30390a76312e390a76312e307e7263310a76312e300a76312e302e7461722e677a0a76312e302e7461722e787a0a7031ff0a7031610a320a30310a",
+      "stdout_gnu": "7631300a76320a7630320a76312e31300a76312e390a76312e30390a76312e302e7461722e787a0a76312e302e7461722e677a0a76312e300a76312e307e7263310a7031ff0a7031610a320a30310a7e646576656c0a2e610a2e2e780a2e2e0a2e0a0a",
+      "gnu_code": 0,
+      "argv": "-Vr"
+    },
+    {
+      "id": "versions-unique",
+      "group": "positive",
+      "input": "0a2e0a2e2e0a2e610a2e2e780a7e646576656c0a76320a7631300a7630320a76312e31300a76312e30390a76312e390a76312e307e7263310a76312e300a76312e302e7461722e677a0a76312e302e7461722e787a0a7031ff0a7031610a320a30310a",
+      "stdout_gnu": "0a2e0a2e2e0a2e2e780a2e610a7e646576656c0a30310a320a7031610a7031ff0a76312e307e7263310a76312e300a76312e302e7461722e677a0a76312e302e7461722e787a0a76312e30390a76312e390a76312e31300a7630320a76320a7631300a",
+      "gnu_code": 0,
+      "argv": "-Vu"
+    },
+    {
+      "id": "key-byte",
+      "group": "positive",
+      "input": "623aff0a633a000a633a800a623a010a7a3a5c0a",
+      "stdout_gnu": "633a000a623a010a7a3a5c0a633a800a623aff0a",
+      "gnu_code": 0,
+      "argv": "-t: -k2"
+    },
+    {
+      "id": "separated-opts",
+      "group": "positive",
+      "input": "61613a3130303a7a7a0a62623a32303a67670a63633a333a62620a7a7a3a32303a67670a3a3a6e610a7a610a6178783a3a0a613a613a0a",
+      "stdout_gnu": "3a3a6e610a613a613a0a6178783a3a0a7a610a63633a333a62620a62623a32303a67670a7a7a3a32303a67670a61613a3130303a7a7a0a",
+      "gnu_code": 0,
+      "argv": "-t : -k 2 -n"
+    },
+    {
+      "id": "long-field",
+      "group": "positive",
+      "input": "61613a3130303a7a7a0a62623a32303a67670a63633a333a62620a7a7a3a32303a67670a3a3a6e610a7a610a6178783a3a0a613a613a0a",
+      "stdout_gnu": "7a610a61613a3130303a7a7a0a62623a32303a67670a7a7a3a32303a67670a63633a333a62620a6178783a3a0a3a3a6e610a613a613a0a",
+      "gnu_code": 0,
+      "argv": "--field-separator=: --key=2"
+    },
+    {
+      "id": "delimiter-hyphen",
+      "group": "positive",
+      "input": "612d7a0a622d610a6e6f6879700a",
+      "stdout_gnu": "6e6f6879700a622d610a612d7a0a",
+      "gnu_code": 0,
+      "argv": "-t - -k 2"
+    },
+    {
+      "id": "human-long",
+      "group": "positive",
+      "input": "2d304b207a65726f0a304d207a65726f320a30206e6f6e650a2d302e314b206f6e650a2d374d2074776f0a2d313030304b2074687265650a312e303147206f6e650a31303030304d2074776f0a314b2074687265650a326b20666f75720a31306d20666976650a31304d207369780a314d694220736576656e0a6e616e6f0a",
+      "stdout_gnu": "312e303147206f6e650a31303030304d2074776f0a31304d207369780a314d694220736576656e0a326b20666f75720a314b2074687265650a31306d20666976650a6e616e6f0a304d207a65726f320a30206e6f6e650a2d304b207a65726f0a2d302e314b206f6e650a2d313030304b2074687265650a2d374d2074776f0a",
+      "gnu_code": 0,
+      "argv": "--human-numeric-sort --reverse"
+    },
+    {
+      "id": "version-long",
+      "group": "positive",
+      "input": "0a2e0a2e2e0a2e610a2e2e780a7e646576656c0a76320a7631300a7630320a76312e31300a76312e30390a76312e390a76312e307e7263310a76312e300a76312e302e7461722e677a0a76312e302e7461722e787a0a7031ff0a7031610a320a30310a",
+      "stdout_gnu": "0a2e0a2e2e0a2e2e780a2e610a7e646576656c0a30310a320a7031610a7031ff0a76312e307e7263310a76312e300a76312e302e7461722e677a0a76312e302e7461722e787a0a76312e30390a76312e390a76312e31300a7630320a76320a7631300a",
+      "gnu_code": 0,
+      "argv": "--version-sort --unique"
+    },
+    {
+      "id": "version-nul",
+      "group": "positive",
+      "input": "7630007a0a763000620a76300a2e0a2e2e0a2e610a2e2e780a",
+      "stdout_gnu": "2e0a2e2e0a2e2e780a2e610a7630007a0a",
+      "gnu_code": 0,
+      "argv": "-Vu"
+    },
+    {
+      "id": "field-missing",
+      "group": "invalid",
+      "input": "630a610a",
+      "stdout_gnu": "",
+      "gnu_code": 2,
+      "argv": "-k"
+    },
+    {
+      "id": "field-zero",
+      "group": "invalid",
+      "input": "630a610a",
+      "stdout_gnu": "",
+      "gnu_code": 2,
+      "argv": "-k0"
+    },
+    {
+      "id": "bad-delim",
+      "group": "invalid",
+      "input": "630a610a",
+      "stdout_gnu": "",
+      "gnu_code": 2,
+      "argv": "-t::"
+    },
+    {
+      "id": "delim-missing",
+      "group": "invalid",
+      "input": "630a610a",
+      "stdout_gnu": "",
+      "gnu_code": 2,
+      "argv": "-t"
+    },
+    {
+      "id": "mode-conflict",
+      "group": "invalid",
+      "input": "630a610a",
+      "stdout_gnu": "",
+      "gnu_code": 2,
+      "argv": "-n -h"
+    },
+    {
+      "id": "mode-conflict-v",
+      "group": "invalid",
+      "input": "630a610a",
+      "stdout_gnu": "",
+      "gnu_code": 2,
+      "argv": "-V -h"
+    },
+    {
+      "id": "unknown",
+      "group": "invalid",
+      "input": "630a610a",
+      "stdout_gnu": "",
+      "gnu_code": 2,
+      "argv": "--not-a-sort-switch"
+    },
+    {
+      "id": "missing-file",
+      "group": "io-error",
+      "input": "",
+      "stdout_gnu": "",
+      "gnu_code": 2,
+      "argv": "absent.fixture"
+    }
+  ]
+}
