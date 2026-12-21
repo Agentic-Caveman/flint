@@ -1,0 +1,153 @@
+{
+  "reference": "cat (GNU coreutils) 8.32",
+  "sha256": "f1b37048ee5c70fdc31dde509e562261c9b2d102d94c903393f55b45e883ef90",
+  "cases": [
+    {
+      "id": "plain",
+      "argv": "x",
+      "feed": "",
+      "status": 0,
+      "sha256": "6e594c930ac6d814f01aae83a7b601c4efe13f99cb525e837624436f82339b39"
+    },
+    {
+      "id": "number",
+      "argv": "-n x",
+      "feed": "",
+      "status": 0,
+      "sha256": "5d3c3a85cc979b046d70b772cf87af20f996b2a18a05a9d303f1d8c2fcbe9045"
+    },
+    {
+      "id": "number-long",
+      "argv": "--number x",
+      "feed": "",
+      "status": 0,
+      "sha256": "5d3c3a85cc979b046d70b772cf87af20f996b2a18a05a9d303f1d8c2fcbe9045"
+    },
+    {
+      "id": "empty",
+      "argv": "-n empty",
+      "feed": "",
+      "status": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "empty-line",
+      "argv": "-n lf",
+      "feed": "",
+      "status": 0,
+      "sha256": "0c2ea4d281c8a94eac711d0d534a5a530d70f7cc1f7bc336996adbcee329e3f5"
+    },
+    {
+      "id": "multi",
+      "argv": "-n empty x join lf x",
+      "feed": "",
+      "status": 0,
+      "sha256": "ff1a91ae8eee21ebe9140ca36d3a409c658c80b9a3fae5cc293a62bb854d6101"
+    },
+    {
+      "id": "show-all",
+      "argv": "-A x join",
+      "feed": "",
+      "status": 0,
+      "sha256": "740cdf6a5d312e62923d7794f6fbd9b5d91fd8da2045c73ba2029853c3141ee1"
+    },
+    {
+      "id": "all-bytes",
+      "argv": "-A binary",
+      "feed": "",
+      "status": 0,
+      "sha256": "9ca9b54f28d431dc1f4b09d11bf6c00a4b6072494ed125384778ac068084dfe8"
+    },
+    {
+      "id": "visible",
+      "argv": "-v binary",
+      "feed": "",
+      "status": 0,
+      "sha256": "92d70fc8dac340ebba2a797488362712cfa48756042bcdd2cfcf315efc836f1e"
+    },
+    {
+      "id": "visible-long",
+      "argv": "--show-nonprinting x",
+      "feed": "",
+      "status": 0,
+      "sha256": "41bd8532a448eca74c51af53c8950911fb8fc670220e6c4412084295fbd8c685"
+    },
+    {
+      "id": "all-long",
+      "argv": "--show-all x",
+      "feed": "",
+      "status": 0,
+      "sha256": "134fa0b7faadc8d9817edd9c2d06b61b3ad8dc19d098fd2968df22c0f6e0f74e"
+    },
+    {
+      "id": "combined",
+      "argv": "-nAv x join",
+      "feed": "",
+      "status": 0,
+      "sha256": "04cf5a62875cdb363b3ca8e2d5739ac945d04664a3ee5d5f3baa301eb2c5f5a0"
+    },
+    {
+      "id": "number-binary",
+      "argv": "-n binary",
+      "feed": "",
+      "status": 0,
+      "sha256": "5beb27ba438e142faf6a708f075bda382de1b1e7f7e864fb7ffe3ac91df83123"
+    },
+    {
+      "id": "stdin-number",
+      "argv": "-n",
+      "feed": "0a5a0a5a",
+      "status": 0,
+      "sha256": "808dcf70711dfd8456868f3fbe022530b22deae32dc41ec581de6cd436d8524e"
+    },
+    {
+      "id": "stdin-repeat",
+      "argv": "-n - x -",
+      "feed": "737464696e",
+      "status": 0,
+      "sha256": "c23d6208348449aab2b0a44b900d36564403bd0eb78db3a4c74e05ff73d4bf2a"
+    },
+    {
+      "id": "dash-file",
+      "argv": "--number -- -n",
+      "feed": "",
+      "status": 0,
+      "sha256": "ade5cce24f2e416756c12fc747ac3377a9ac8275267a44136659fb26084a1df9"
+    },
+    {
+      "id": "dash-only",
+      "argv": "-A -- -n",
+      "feed": "",
+      "status": 0,
+      "sha256": "b18df47e5036f43a1f46103d83025679607f2359ed4dbfdc5f247979d9cb4e5a"
+    },
+    {
+      "id": "multi-error",
+      "argv": "-n x absent join",
+      "feed": "",
+      "status": 1,
+      "sha256": "bec37462c06354b083c56d5a12026b182e4d7431c5cb47afadbd228188397755"
+    },
+    {
+      "id": "unknown",
+      "argv": "-X x",
+      "feed": "",
+      "status": 1,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "n-value",
+      "argv": "--number=z x",
+      "feed": "",
+      "status": 1,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "chunk-seam",
+      "argv": "-n seam x",
+      "feed": "",
+      "status": 0,
+      "sha256": "60db5d06a9cf4dfaf298caa2c217c174c932d235f9454253daef47f20c7b4cd1"
+    }
+  ]
+}

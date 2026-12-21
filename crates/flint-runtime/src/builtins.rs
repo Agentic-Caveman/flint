@@ -6,6 +6,8 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+#[path = "cat_format.rs"]
+mod cat_format;
 #[path = "text_coreutils.rs"]
 mod text_coreutils;
 pub(crate) use text_coreutils::diff_files;
@@ -527,6 +529,7 @@ pub(crate) enum CatInput {
 /// nothing. Keeping the two distinct is why this is a plan and not a bool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CatPlan {
+    format: cat_format::Options,
     pub(crate) inputs: Vec<CatInput>,
 }
 
@@ -2035,11 +2038,12 @@ pub(crate) fn parse_timeout_plan(args: &[String]) -> Result<TimeoutPlan, FlintEr
 /// - `-` or `/dev/stdin` — stdin again, at this operand's position;
 /// - `/dev/null` — an always-empty input.
 ///
-/// Everything else is an ordinary file operand. `cat` reads no flags, so a
-/// `-`-prefixed word is either the stdin operand or a refusal: it is never
+/// Everything else is an ordinary file operand. A recognized formatting
+/// option is not a path; an unknown option is refused, never
 /// silently dropped. `--` ends option parsing, exactly as it does for `ls` and
 /// `du` here, so `cat -- -weird` names a file called `-weird`.
 fn parse_cat_plan(args: &[String]) -> Result<CatPlan, FlintError> {
+    let mut format = cat_format::Options::default();
     let mut inputs = Vec::new();
     let mut options = true;
     for arg in args {
@@ -2048,6 +2052,7 @@ fn parse_cat_plan(args: &[String]) -> Result<CatPlan, FlintError> {
             continue;
         }
         if options && arg.starts_with('-') && arg != "-" {
+            if format.accept(arg) { continue; }
             return Err(unsupported_option(arg));
         }
         inputs.push(match arg.as_str() {
@@ -2056,7 +2061,7 @@ fn parse_cat_plan(args: &[String]) -> Result<CatPlan, FlintError> {
             path => CatInput::File(path.to_string()),
         });
     }
-    Ok(CatPlan { inputs })
+    Ok(CatPlan { inputs, format })
 }
 
 /// The cd operand exactly as embedded reads it (D-14): the FIRST argument --
@@ -3765,17 +3770,25 @@ pub(crate) fn run_builtin_interruptible(
             // makes the command fail, and that is a shell result, not an abort.
             let plan = effects.cat_plan.as_ref().expect("cat interpretation");
             let mut out = Vec::new();
+            let mut formatter = cat_format::Formatter::new(plan.format);
+            let mut append = |input: &[u8]| -> Result<(), FlintError> {
+                for chunk in input.chunks(64 * 1024) {
+                    check_cancellation(cancel_reason)?;
+                    formatter.append(chunk, &mut out);
+                }
+                Ok(())
+            };
             let mut stderr = Vec::new();
             let mut code = 0;
             if plan.inputs.is_empty() {
-                out.extend_from_slice(input);
+                append(input)?;
             }
             let mut unread_stdin = input;
             for source in &plan.inputs {
                 check_cancellation(cancel_reason)?;
                 let path = match source {
                     CatInput::Stdin => {
-                        out.extend_from_slice(std::mem::take(&mut unread_stdin));
+                        append(std::mem::take(&mut unread_stdin))?;
                         continue;
                     }
                     CatInput::Empty => continue,
@@ -3787,8 +3800,9 @@ pub(crate) fn run_builtin_interruptible(
                     code = reported.code;
                     continue;
                 }
-                match read_path(filesystem, path, cwd) {
-                    Ok(bytes) => out.extend(bytes),
+                match filesystem.read_interruptible(cwd, Path::new(path), None, cancel_reason) {
+                    Ok(bytes) => append(&bytes)?,
+                    Err(error) if matches!(error.code, ErrorCode::Cancelled | ErrorCode::TimedOut | ErrorCode::IoDenied | ErrorCode::PolicyDenied) => return Err(error),
                     Err(error) => {
                         let reported = operand_failure(
                             "cat",
