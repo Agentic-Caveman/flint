@@ -188,36 +188,16 @@ pub(crate) fn from_metadata(m: &std::fs::Metadata, plan: &DuPlan) -> io::Result<
 }
 #[cfg(windows)]
 pub(crate) fn from_file(file: &std::fs::File, plan: &DuPlan) -> io::Result<Usage> {
-    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileCompressionInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
         FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
-        FILE_COMPRESSION_INFO, FILE_ID_INFO, FILE_STANDARD_INFO,
     };
     let m = file.metadata()?;
     let attr = m.file_attributes();
     if attr & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Ok(Usage::skipped());
     }
-    let mut stdinfo = FILE_STANDARD_INFO::default();
-    // SAFETY: each query uses its matching information class and typed output
-    // size, with the source handle owned and live through the call.
-    macro_rules! query {
-        ($kind:expr,$buf:ident) => {{
-            let ok = unsafe {
-                GetFileInformationByHandleEx(
-                    file.as_raw_handle(),
-                    $kind,
-                    std::ptr::from_mut(&mut $buf).cast(),
-                    std::mem::size_of_val(&$buf) as u32,
-                )
-            };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }};
-    }
-    query!(FileStandardInfo, stdinfo);
+    let (allocation, links) = crate::process::file_allocation_and_links(file)?;
     let bytes = if plan.apparent {
         if m.is_file() {
             m.len()
@@ -225,25 +205,16 @@ pub(crate) fn from_file(file: &std::fs::File, plan: &DuPlan) -> io::Result<Usage
             0
         }
     } else {
-        let allocated = if !m.is_dir()
-            && attr & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0
-        {
-            let mut compressed = FILE_COMPRESSION_INFO::default();
-            query!(FileCompressionInfo, compressed);
-            compressed.CompressedFileSize
+        if !m.is_dir() && attr & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
+            crate::process::file_compressed_storage(file)?
         } else {
-            stdinfo.AllocationSize
-        };
-        u64::try_from(allocated).map_err(|_| io::Error::other("invalid filesystem allocation"))?
+            allocation
+        }
     };
-    let multi = !m.is_dir() && stdinfo.NumberOfLinks > 1 && !plan.count_links;
+    let multi = !m.is_dir() && links > 1 && !plan.count_links;
     let (volume, hard_link) = if multi || plan.one_device {
-        let mut id = FILE_ID_INFO::default();
-        query!(FileIdInfo, id);
-        (
-            Some(id.VolumeSerialNumber),
-            multi.then(|| u128::from_le_bytes(id.FileId.Identifier)),
-        )
+        let (volume, id) = crate::process::volume_file_id(file)?;
+        (Some(volume), multi.then_some(id))
     } else {
         (None, None)
     };

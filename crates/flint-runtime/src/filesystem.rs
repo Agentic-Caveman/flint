@@ -2673,6 +2673,29 @@ fn glob_match_masked(pattern: &str, mask: &[bool], value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn du_measurement_stays_bound_to_an_attribute_only_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("input");
+        std::fs::write(&path, vec![b'a'; 8192]).unwrap();
+        let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(&path).unwrap();
+        let plan = crate::du_usage::parse(&["-x".into()]).unwrap();
+        let before = crate::du_usage::from_file(&file, &plan).unwrap();
+        let id = crate::process::volume_file_id(&file).unwrap();
+        std::fs::rename(&path, temp.path().join("original")).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        let replacement = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(&path).unwrap();
+        assert_ne!(id, crate::process::volume_file_id(&replacement).unwrap());
+        assert_eq!(id, crate::process::volume_file_id(&file).unwrap());
+        assert_eq!(before.bytes, crate::du_usage::from_file(&file, &plan).unwrap().bytes);
+        let logical = crate::du_usage::parse(&["-b".into()]).unwrap();
+        assert_eq!(crate::du_usage::from_file(&file, &logical).unwrap().bytes, 8192);
+        assert_eq!(crate::du_usage::from_file(&replacement, &logical).unwrap().bytes, 3);
+    }
+
     use super::*;
 
     #[test]
