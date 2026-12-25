@@ -773,6 +773,38 @@ impl FileSystem {
         fs::symlink_metadata(self.resolve_entry(cwd, path, EffectKind::Read)?).map_err(io_error)
     }
 
+    pub(crate) fn du_usage(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        plan: &crate::du_usage::DuPlan,
+    ) -> Result<crate::du_usage::Usage, FlintError> {
+        let path = self.resolve_entry(cwd, path, EffectKind::Read)?;
+        #[cfg(unix)]
+        {
+            let meta = fs::symlink_metadata(&path).map_err(|e| io_error_for_path(&path, e))?;
+            crate::du_usage::from_metadata(&meta, plan).map_err(|e| io_error_for_path(&path, e))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            };
+            let f = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .map_err(|e| io_error_for_path(&path, e))?;
+            let actual =
+                crate::process::canonical_file_path(&f).map_err(|e| io_error_for_path(&path, e))?;
+            if !same_path_identity(&actual, &path) {
+                return Err(denied(&path));
+            }
+            crate::du_usage::from_file(&f, plan).map_err(|e| io_error_for_path(&path, e))
+        }
+    }
+
     /// C45: the symlink-read primitive the inventory previously lacked. The
     /// operand passes the same declared-entry gate as every other read.
     pub fn read_link(&self, cwd: &Path, path: &Path) -> Result<PathBuf, FlintError> {

@@ -3932,7 +3932,7 @@ Supported options are intentionally narrow:
 - `cp`: files and `-r` directories; no metadata-preservation claims.
 - `mv`: workspace-local rename, with copy-and-delete fallback through the broker.
 - `diff`: exactly two file operands; normal-format output and status `0`/`1`/`2`.
-- `du`: `-sh PATH` only, with deterministic human-readable size output.
+- Native `du` reports filesystem-reported allocated bytes, rounded up **after** summing, with KiB display by default. The old logical-file view is available as `--apparent-size` (or `-b` for bytes); add `--count-links` to charge each hard-link name separately. `-B1` displays allocated bytes without rounding. `-m` selects MiB, `-h` human units, `-s` the operand total, `-d N`/ `--max-depth=N` limits displayed depth only, and `-x` excludes other devices from each operand. Reparse descendants are not traversed. Windows uses allocation from the authorized object handle, including resident, compressed and sparse storage, not Git-for-Windows block emulation or whole-volume overhead. Totals need not equal GNU/MSYS output.
 - `head`/`tail`: `-n N` and `-c N`.
 - `wc`: `-l`, `-w`, `-c`.
 - `sort`: `-r`, `-n`, `-u`.

@@ -1207,31 +1207,21 @@ pub(crate) struct DiffPlan {
     pub(crate) mode: DiffMode,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DuPlan {
-    pub(crate) targets: Vec<String>,
-    pub(crate) summarize: bool,
-    pub(crate) human_readable: bool,
-}
+pub(crate) use crate::du_usage::DuPlan;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DuTraversalSnapshot {
     pub(crate) targets: Vec<DuTargetSnapshot>,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DuTargetSnapshot {
     pub(crate) display: String,
-    pub(crate) bytes: u64,
-    pub(crate) is_directory: bool,
     pub(crate) entries_postorder: Vec<DuEntrySnapshot>,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DuEntrySnapshot {
     pub(crate) display: String,
     pub(crate) bytes: u64,
-    pub(crate) is_directory: bool,
 }
 
 /// One checksum operand, in the order the user wrote it.
@@ -2785,34 +2775,7 @@ fn parse_diff_plan(args: &[String]) -> Result<DiffPlan, FlintError> {
 }
 
 fn parse_du_plan(args: &[String]) -> Result<DuPlan, FlintError> {
-    let mut targets = Vec::new();
-    let mut summarize = false;
-    let mut human_readable = false;
-    let mut operands_only = false;
-    for arg in args {
-        if operands_only {
-            targets.push(arg.clone());
-            continue;
-        }
-        match arg.as_str() {
-            "--" => operands_only = true,
-            "-s" | "--summarize" => summarize = true,
-            "-sh" => {
-                summarize = true;
-                human_readable = true;
-            }
-            option if option.starts_with('-') => return Err(unsupported_option(arg)),
-            _ => targets.push(arg.clone()),
-        }
-    }
-    if targets.is_empty() {
-        targets.push(".".into());
-    }
-    Ok(DuPlan {
-        targets,
-        summarize,
-        human_readable,
-    })
+    crate::du_usage::parse(args).map_err(|e| FlintError::new(ErrorCode::UnsupportedConstruct, e))
 }
 
 fn parse_test_plan(name: &str, args: &[String]) -> Result<TestPlan, FlintError> {
@@ -3844,31 +3807,12 @@ pub(crate) fn run_builtin_with_output_budget(
             let mut out = String::new();
             for (target, snapshot) in plan.targets.iter().zip(&snapshot.targets) {
                 check_cancellation(cancel_reason)?;
-                let display = target.trim_end_matches(['/', '\\']);
-                if snapshot.display != display {
-                    return Err(FlintError::new(
-                        ErrorCode::InternalError,
-                        "du traversal target changed after authorization",
-                    ));
+                if snapshot.display != *target {
+                    return Err(FlintError::new(ErrorCode::InternalError,"du traversal target changed after authorization"));
                 }
-                if plan.summarize || !snapshot.is_directory {
-                    let size = if plan.human_readable {
-                        human_size(snapshot.bytes)
-                    } else {
-                        snapshot.bytes.div_ceil(1024).to_string()
-                    };
-                    out.push_str(&format!("{size}\t{display}\n"));
-                } else {
-                    for entry in &snapshot.entries_postorder {
-                        check_cancellation(cancel_reason)?;
-                        if entry.is_directory {
-                            out.push_str(&format!(
-                                "{}\t{}\n",
-                                entry.bytes.div_ceil(1024),
-                                entry.display
-                            ));
-                        }
-                    }
+                for entry in &snapshot.entries_postorder {
+                    check_cancellation(cancel_reason)?;
+                    out.push_str(&format!("{}\t{}\n", plan.format_size(entry.bytes), entry.display));
                 }
             }
             Ok(output(out.into_bytes(), 0, cwd))
@@ -5969,12 +5913,9 @@ mod tests {
         effects.du_snapshot = Some(DuTraversalSnapshot {
             targets: vec![DuTargetSnapshot {
                 display: "authorized.bin".into(),
-                bytes: 1536,
-                is_directory: false,
                 entries_postorder: vec![DuEntrySnapshot {
                     display: "authorized.bin".into(),
                     bytes: 1536,
-                    is_directory: false,
                 }],
             }],
         });

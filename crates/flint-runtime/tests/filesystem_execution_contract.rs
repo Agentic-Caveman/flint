@@ -295,7 +295,7 @@ async fn du_sh_reports_recursive_workspace_size_in_human_readable_form() {
 
     let result = host
         .runtime()
-        .execute(request("du -sh .", workspace.path(), state.path()))
+        .execute(request("du --apparent-size -sh .", workspace.path(), state.path()))
         .await
         .unwrap();
 
@@ -307,7 +307,7 @@ async fn du_sh_reports_recursive_workspace_size_in_human_readable_form() {
     let small = host
         .runtime()
         .execute(request(
-            "du -sh nested/two.bin",
+            "du --apparent-size -sh nested/two.bin",
             workspace.path(),
             state.path(),
         ))
@@ -339,7 +339,7 @@ async fn du_defaults_to_postorder_and_summarizes_multiple_targets() {
 
     let tree = host
         .runtime()
-        .execute(request("du", workspace.path(), state.path()))
+        .execute(request("du --apparent-size", workspace.path(), state.path()))
         .await
         .unwrap();
     assert_eq!(tree.outcome, ExecutionOutcome::Completed, "{tree:?}");
@@ -350,7 +350,7 @@ async fn du_defaults_to_postorder_and_summarizes_multiple_targets() {
 
     let summary = host
         .runtime()
-        .execute(request("du -s Alpha Beta", workspace.path(), state.path()))
+        .execute(request("du --apparent-size -s Alpha Beta", workspace.path(), state.path()))
         .await
         .unwrap();
     assert_eq!(summary.outcome, ExecutionOutcome::Completed, "{summary:?}");
@@ -359,7 +359,7 @@ async fn du_defaults_to_postorder_and_summarizes_multiple_targets() {
     let long_summary = host
         .runtime()
         .execute(request(
-            "du --summarize Alpha Beta",
+            "du --apparent-size --summarize Alpha Beta",
             workspace.path(),
             state.path(),
         ))
@@ -417,6 +417,47 @@ async fn p210_ls_denies_metadata_and_recursive_reads_but_ignores_exclusions() {
 }
 
 #[tokio::test]
+async fn du_hardlinks_and_depth_preserve_totals_on_the_normal_runtime() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join("tree/deep/nested")).unwrap();
+    std::fs::write(
+        workspace.path().join("tree/deep/nested/a"),
+        vec![b'x'; 2049],
+    )
+    .unwrap();
+    std::fs::hard_link(
+        workspace.path().join("tree/deep/nested/a"),
+        workspace.path().join("tree/b"),
+    )
+    .unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: workspace.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
+    for (cmd, expected) in [
+        ("du -bx -d 1 tree", "0\ttree/deep\n2049\ttree\n"),
+        ("du -bl -d0 tree", "4098\ttree\n"),
+        ("du -mxd0 tree", "1\ttree\n"),
+    ] {
+        let result = host
+            .runtime()
+            .execute(request(cmd, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.outcome,
+            ExecutionOutcome::Completed,
+            "{cmd}: {result:?}"
+        );
+        assert_eq!(result.stdout.retained, expected.as_bytes(), "{cmd}");
+    }
+}
+
+#[tokio::test]
 async fn du_denies_a_descendant_before_running_the_builtin() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
@@ -436,7 +477,7 @@ async fn du_denies_a_descendant_before_running_the_builtin() {
         .unwrap();
 
     let result = runtime
-        .execute(request("du -sh tree", workspace.path(), state.path()))
+        .execute(request("du -m -x -d 0 tree", workspace.path(), state.path()))
         .await
         .unwrap();
 
@@ -476,7 +517,7 @@ async fn du_executes_the_authorized_size_snapshot_without_rewalking() {
         .unwrap();
 
     let result = runtime
-        .execute(request("du -s tree", workspace.path(), state.path()))
+        .execute(request("du --apparent-size -s tree", workspace.path(), state.path()))
         .await
         .unwrap();
 
@@ -509,7 +550,7 @@ async fn du_does_not_follow_in_workspace_junctions() {
 
     let result = host
         .runtime()
-        .execute(request("du tree", workspace.path(), state.path()))
+        .execute(request("du --apparent-size tree", workspace.path(), state.path()))
         .await
         .unwrap();
 

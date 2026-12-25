@@ -7,6 +7,7 @@ pub mod api;
 pub mod archive;
 pub mod builtins;
 pub mod capability;
+mod du_usage;
 pub mod evidence;
 mod diff_options;
 pub mod executor;

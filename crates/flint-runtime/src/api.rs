@@ -4979,41 +4979,26 @@ async fn collect_authorized_du_traversal(
     budget: &ExecutionBudget,
     operation: &OperationIdentity,
 ) -> Result<DuTraversalSnapshot, FlintError> {
+    use crate::du_usage::Seen;
     struct Frame {
-        source: PathBuf,
         display: String,
-        root: bool,
-        initialized: bool,
-        is_directory: bool,
-        children: Vec<PathBuf>,
-        next_child: usize,
+        depth: usize,
         bytes: u64,
-        entries_postorder: Vec<DuEntrySnapshot>,
+        children: std::vec::IntoIter<PathBuf>,
     }
-
     let mut snapshot = DuTraversalSnapshot::default();
+    let mut seen = Seen::default();
     for target in &plan.targets {
-        let display = target.trim_end_matches(['/', '\\']).to_string();
-        let mut frames = vec![Frame {
-            source: PathBuf::from(target),
-            display: display.clone(),
-            root: true,
-            initialized: false,
-            is_directory: false,
-            children: Vec::new(),
-            next_child: 0,
-            bytes: 0,
-            entries_postorder: Vec::new(),
-        }];
-        while !frames.is_empty() {
+        let mut entries = Vec::new();
+        let mut frames: Vec<Frame> = Vec::new();
+        let mut root_volume = None;
+        let mut next = Some((PathBuf::from(target), target.clone()));
+        loop {
             tokio::task::consume_budget().await;
             check_cancellation(Some(&budget.cancel_reason))?;
-            if !frames.last().expect("du frame").initialized {
-                let (source, is_root) = {
-                    let frame = frames.last().expect("du frame");
-                    (frame.source.clone(), frame.root)
-                };
-                if !is_root {
+            if let Some((source, display)) = next.take() {
+                let depth = frames.len();
+                if depth > 0 {
                     authorize_descendant_read(
                         execution_id,
                         command,
@@ -5028,83 +5013,65 @@ async fn collect_authorized_du_traversal(
                     )
                     .await?;
                 }
-                let metadata = filesystem.entry_metadata(cwd, &source)?;
-                let is_reparse = crate::filesystem::is_reparse_point(&metadata);
-                let is_directory = metadata.is_dir() && !is_reparse;
-                let children = if is_directory {
-                    filesystem.read_dir(cwd, &source)?
-                } else {
-                    Vec::new()
-                };
-                let frame = frames.last_mut().expect("du frame");
-                frame.initialized = true;
-                frame.is_directory = is_directory;
-                if is_directory {
-                    frame.children = children;
-                } else if !is_reparse {
-                    frame.bytes = metadata.len();
-                    frame.entries_postorder.push(DuEntrySnapshot {
-                        display: frame.display.clone(),
-                        bytes: metadata.len(),
-                        is_directory: false,
-                    });
+                let usage = filesystem.du_usage(cwd, &source, plan)?;
+                if depth == 0 {
+                    root_volume = usage.volume;
                 }
-                continue;
-            }
-
-            let child = {
-                let frame = frames.last_mut().expect("du frame");
-                if frame.next_child < frame.children.len() {
-                    let child = frame.children[frame.next_child].clone();
-                    frame.next_child += 1;
-                    let name = child
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .ok_or_else(|| {
-                            FlintError::new(ErrorCode::IoDenied, "du encountered an unnamed entry")
+                if seen.admit(usage, root_volume, plan) {
+                    if usage.directory {
+                        frames.push(Frame {
+                            display,
+                            depth,
+                            bytes: usage.bytes,
+                            children: filesystem.read_dir(cwd, &source)?.into_iter(),
+                        });
+                    } else if let Some(parent) = frames.last_mut() {
+                        parent.bytes = parent.bytes.checked_add(usage.bytes).ok_or_else(|| {
+                            FlintError::new(ErrorCode::IoDenied, "du: size overflow")
                         })?;
-                    Some((child, format!("{}/{}", frame.display, name)))
-                } else {
-                    None
+                    } else {
+                        entries.push(DuEntrySnapshot {
+                            display,
+                            bytes: usage.bytes,
+                        });
+                    }
+                } else if depth == 0 && usage.skip {
+                    // Existing no-follow treatment of an explicit reparse root.
+                    entries.push(DuEntrySnapshot { display, bytes: 0 });
                 }
+            }
+            let Some(frame) = frames.last_mut() else {
+                break;
             };
-            if let Some((source, display)) = child {
-                frames.push(Frame {
-                    source,
-                    display,
-                    root: false,
-                    initialized: false,
-                    is_directory: false,
-                    children: Vec::new(),
-                    next_child: 0,
-                    bytes: 0,
-                    entries_postorder: Vec::new(),
-                });
+            if let Some(child) = frame.children.next() {
+                let name = child
+                    .file_name()
+                    .ok_or_else(|| {
+                        FlintError::new(ErrorCode::IoDenied, "du encountered an unnamed entry")
+                    })?
+                    .to_string_lossy();
+                let display = format!("{}/{}", frame.display.trim_end_matches(['/', '\\']), name);
+                next = Some((child, display));
                 continue;
             }
-
-            let mut finished = frames.pop().expect("du frame");
-            if finished.is_directory {
-                finished.entries_postorder.push(DuEntrySnapshot {
-                    display: finished.display.clone(),
+            let finished = frames.pop().expect("du frame");
+            if plan.visible(finished.depth) {
+                entries.push(DuEntrySnapshot {
+                    display: finished.display,
                     bytes: finished.bytes,
-                    is_directory: true,
                 });
             }
             if let Some(parent) = frames.last_mut() {
-                parent.bytes = parent.bytes.saturating_add(finished.bytes);
-                parent
-                    .entries_postorder
-                    .append(&mut finished.entries_postorder);
-            } else {
-                snapshot.targets.push(DuTargetSnapshot {
-                    display: display.clone(),
-                    bytes: finished.bytes,
-                    is_directory: finished.is_directory,
-                    entries_postorder: finished.entries_postorder,
-                });
+                parent.bytes = parent
+                    .bytes
+                    .checked_add(finished.bytes)
+                    .ok_or_else(|| FlintError::new(ErrorCode::IoDenied, "du: size overflow"))?;
             }
         }
+        snapshot.targets.push(DuTargetSnapshot {
+            display: target.clone(),
+            entries_postorder: entries,
+        });
     }
     Ok(snapshot)
 }
