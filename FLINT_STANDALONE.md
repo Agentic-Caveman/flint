@@ -3924,14 +3924,25 @@ Supported options are intentionally narrow:
   widths/precisions (`*`), floats, and format-driven assignments are not supported.
 - `echo`: only an exact leading `-n` is parsed as an option; later `-n` and
   other dash-prefixed words are literal operands.
-- `ls`: `-a`, `-A`, `-d`, `-1`, and combinations; plain listings are
-  newline-delimited, and multiple operands list files first followed by
-  labelled directory sections.
+- Native `ls` supports newline-delimited and long listings, recursive sections
+  (`-R`), size (`-S`) or time (`-t`) ordering, human sizes (`-lh`), tested
+  `--ignore` patterns and `--time-style=long-iso`. Existing dot-file, operand
+  and section ordering still apply. Recursive/metadata reads require the actual
+  descendant grants; listing an entry does not grant a traversal through it.
+  Unavailable POSIX ownership/mode fields are not fabricated on Windows.
 - `mkdir`: `-p`.
 - `rm`: `-f`, `-r`, `-rf`; root deletion and workspace escape are always denied.
 - `cp`: files and `-r` directories; no metadata-preservation claims.
 - `mv`: workspace-local rename, with copy-and-delete fallback through the broker.
-- `diff`: exactly two file operands; normal-format output and status `0`/`1`/`2`.
+- Native `diff` compares two operands; normal, brief, recursive, labelled unified
+  and context output are available. `--strip-trailing-cr` strips CR before LF;
+  `-w` ignores ASCII whitespace within each record, not entire blank records.
+  `-U N`/`-C N` choose context width. Recursive `--exclude` supports basename
+  literals, `*` and `?` (not bracket classes or escapes). `--{old,new,changed,unchanged}-group-format=...`
+  supports literals, `%%`, `%<`, `%>` and `%=` within the existing output budget.
+  Equal/different/trouble statuses are `0`/`1`/`2`; `-v` identifies Flint,
+  not GNU diffutils. Unsupported syntax is a typed refusal, not a fallback to
+  an external executable. These cases do not establish full GNU compatibility.
 - Native `du` reports filesystem-reported allocated bytes, rounded up **after** summing, with KiB display by default. The old logical-file view is available as `--apparent-size` (or `-b` for bytes); add `--count-links` to charge each hard-link name separately. `-B1` displays allocated bytes without rounding. `-m` selects MiB, `-h` human units, `-s` the operand total, `-d N`/ `--max-depth=N` limits displayed depth only, and `-x` excludes other devices from each operand. Reparse descendants are not traversed. Windows uses allocation from the authorized object handle, including resident, compressed and sparse storage, not Git-for-Windows block emulation or whole-volume overhead. Totals need not equal GNU/MSYS output.
 - `head`/`tail`: `-n N` and `-c N`.
 - `wc`: `-l`, `-w`, `-c`.
