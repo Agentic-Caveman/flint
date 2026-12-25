@@ -743,7 +743,7 @@ impl FileSystem {
         self.read_dir_with_check(cwd, path, &|| Ok(()))
     }
 
-    fn read_dir_with_check(
+    pub(crate) fn read_dir_with_check(
         &self,
         cwd: &Path,
         path: &Path,

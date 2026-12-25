@@ -2010,7 +2010,40 @@ async fn execute_request(
                     } else {
                         None
                     };
-                    let result = if let Some(result) = directory_diff {
+                    let result = if let Some(plan) = effects.ls_plan.as_ref().filter(|plan| plan.needs_descendants()) {
+                        match run_host_ls(
+                            &name,
+                            plan,
+                            &pipeline_cwd,
+                            &filesystem,
+                            ChildContext {
+                                id: &id,
+                                request: &request,
+                                services: &services,
+                                events: &events,
+                                evidence: &mut evidence,
+                                budget,
+                                operation: &operation,
+                            },
+                            buffered_output,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(out) => out,
+                            Err(error) => {
+                                let outcome = error_outcome(&error);
+                                return Ok(failed_result_with_evidence(
+                                    id,
+                                    interruption_outcome(&error, outcome),
+                                    error,
+                                    &request.limits,
+                                    evidence,
+                                )
+                                .into());
+                            }
+                        }
+                    } else if let Some(result) = directory_diff {
                         result
                     } else if matches!(name.as_str(), "which" | "type") {
                         crate::builtins::lookup_command(&name, &args, &pipeline_cwd, |command| {
@@ -5992,6 +6025,73 @@ struct ChildContext<'a> {
     operation: &'a OperationIdentity,
 }
 
+/// Keep blocking directory reads on a joined worker. Its only authority hook is
+/// a synchronous per-entry rendezvous with the host's existing policy evaluator.
+async fn run_host_ls(
+    name: &str,
+    plan: &crate::builtins::LsPlan,
+    cwd: &Path,
+    fs: &crate::filesystem::FileSystem,
+    ctx: ChildContext<'_>,
+    buffered: u64,
+    deadline: Option<std::time::Instant>,
+) -> Result<BuiltinOutput, FlintError> {
+    type Check = (
+        PathBuf,
+        tokio::sync::oneshot::Sender<Result<(), FlintError>>,
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Check>(1);
+    let plan = plan.clone();
+    let target = cwd.to_path_buf();
+    let filesystem = fs.clone();
+    let limit = ctx
+        .budget
+        .remaining_output_bytes(ctx.request.limits.combined_observed_bytes, buffered);
+    let reason = ctx.budget.cancel_reason.clone();
+    let work = tokio::task::spawn_blocking(move || {
+        let closed = || {
+            FlintError::new(
+                ErrorCode::PolicyDenied,
+                "ls descendant authorization closed",
+            )
+        };
+        let mut authorize = |path: &Path| {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            tx.blocking_send((path.to_path_buf(), reply))
+                .map_err(|_| closed())?;
+            answer.blocking_recv().map_err(|_| closed())?
+        };
+        crate::builtins::run_ls(
+            &plan.options,
+            &plan.targets,
+            &target,
+            &filesystem,
+            Some(&reason),
+            Some(&mut authorize),
+            limit,
+            deadline,
+        )
+    });
+    while let Some((path, reply)) = rx.recv().await {
+        let decision = authorize_descendant_read(
+            ctx.id,
+            name,
+            &path,
+            cwd,
+            fs,
+            ctx.services,
+            ctx.events,
+            ctx.evidence,
+            ctx.budget,
+            ctx.operation,
+        )
+        .await;
+        let _ = reply.send(decision);
+    }
+    work.await
+        .map_err(|e| FlintError::new(ErrorCode::InternalError, format!("ls task failed: {e}")))?
+}
+
 struct BuiltinChildInvocation<'a> {
     command: &'a str,
     invocation: &'a [String],
@@ -6241,6 +6341,39 @@ async fn run_builtin_child(
     }
     if timed_out() {
         return Ok(wrapper_output(124, pipeline_cwd));
+    }
+    if let Some(plan) = child_effects.ls_plan.as_ref().filter(|plan| plan.needs_descendants()) {
+        let actual = run_host_ls(
+            command,
+            plan,
+            pipeline_cwd,
+            filesystem,
+            ChildContext {
+                id,
+                request,
+                services,
+                events,
+                evidence,
+                budget,
+                operation,
+            },
+            buffered_output,
+            deadline,
+        )
+        .await;
+        if matches!(&actual,Err(error) if error.code==ErrorCode::TimedOut)
+            && timed_out()
+            && budget.cancel_reason.load(Ordering::Relaxed) == 0
+        {
+            return Ok(wrapper_output(124, pipeline_cwd));
+        }
+        return actual.map_err(|error| {
+            let outcome = error_outcome(&error);
+            ChildRefusal {
+                outcome: interruption_outcome(&error, outcome),
+                error,
+            }
+        });
     }
     if matches!(command, "export" | "unset") {
         // A dispatched child owns a temporary environment. Its assignments

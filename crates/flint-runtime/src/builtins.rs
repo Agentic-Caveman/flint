@@ -1113,6 +1113,12 @@ pub(crate) struct LsPlan {
     pub(crate) options: LsOptions,
     pub(crate) targets: Vec<String>,
 }
+impl LsPlan {
+    pub(crate) fn needs_descendants(&self) -> bool {
+        !self.options.directory && (self.options.recursive || self.options.long || self.options.time_sort || self.options.size_sort)
+    }
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MkdirPlan {
@@ -4368,7 +4374,7 @@ pub(crate) fn run_builtin_with_output_budget(
         }
         "ls" | "dir" => {
             let plan = effects.ls_plan.as_ref().expect("ls interpretation");
-            run_ls(&plan.options, &plan.targets, cwd, filesystem, cancel_reason)
+            run_ls(&plan.options,&plan.targets,cwd,filesystem,cancel_reason,None,output_budget,None)
         }
         "mkdir" | "md" => {
             let plan = effects.mkdir_plan.as_ref().expect("mkdir interpretation");
@@ -5418,6 +5424,10 @@ pub(crate) struct LsOptions {
     all: bool,
     almost_all: bool,
     directory: bool,
+    recursive: bool,
+    size_sort: bool,
+    human: bool,
+    ignore: Vec<String>,
     /// C38: `-l`/`--long` long-format rows.
     long: bool,
     /// C38: `-t` newest-first ordering.
@@ -5431,6 +5441,7 @@ pub(crate) struct LsOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LsTimeStyle {
     FullIso,
+    LongIso,
     Format(String),
 }
 
@@ -5438,7 +5449,8 @@ fn parse_ls_args(args: &[String]) -> Result<(LsOptions, Vec<String>), FlintError
     let mut options = LsOptions::default();
     let mut paths = Vec::new();
     let mut options_enabled = true;
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         if options_enabled && arg == "--" {
             options_enabled = false;
             continue;
@@ -5446,13 +5458,15 @@ fn parse_ls_args(args: &[String]) -> Result<(LsOptions, Vec<String>), FlintError
         if options_enabled && arg == "--time-style=locale" {
             return Err(FlintError::new(
                 ErrorCode::UnsupportedConstruct,
-                "Flint does not support ls --time-style=locale; supported: full-iso or +FORMAT; rewrite using the supported batch-shell subset",
+                "Flint does not support ls --time-style=locale; supported: full-iso, long-iso or +FORMAT; rewrite using the supported batch-shell subset",
             ));
         }
         if options_enabled && arg.starts_with("--time-style=") {
             let value = arg["--time-style=".len()..].to_string();
             options.time_style = Some(if value == "full-iso" {
                 LsTimeStyle::FullIso
+            } else if value == "long-iso" {
+                LsTimeStyle::LongIso
             } else if let Some(spec) = value.strip_prefix('+') {
                 // Validate the strftime set now so an unknown specifier
                 // refuses at parse, exactly as the date refusal does.
@@ -5462,93 +5476,132 @@ fn parse_ls_args(args: &[String]) -> Result<(LsOptions, Vec<String>), FlintError
                 return Err(FlintError::new(
                     ErrorCode::UnsupportedConstruct,
                     format!(
-                        "Flint does not support ls --time-style={value}; supported: full-iso or +FORMAT; rewrite using the supported batch-shell subset"
+                        "Flint does not support ls --time-style={value}; supported: full-iso, long-iso or +FORMAT; rewrite using the supported batch-shell subset"
                     ),
                 ));
             });
             continue;
         }
-        if options_enabled && arg == "-a" {
-            options.all = true;
-            continue;
-        }
-        if options_enabled && arg == "-A" {
-            options.almost_all = true;
-            continue;
-        }
-        if options_enabled && arg == "-d" {
-            options.directory = true;
-            continue;
-        }
-        if options_enabled && arg == "-l" {
-            options.long = true;
-            continue;
-        }
-        if options_enabled && arg == "-t" {
-            options.time_sort = true;
-            continue;
-        }
-        if options_enabled
-            && matches!(
-                arg.as_str(),
-                "--all" | "--almost-all" | "--directory" | "--long"
-            )
-        {
-            match arg.as_str() {
-                "--all" => options.all = true,
-                "--almost-all" => options.almost_all = true,
-                "--directory" => options.directory = true,
-                "--long" => options.long = true,
-                _ => unreachable!(),
-            }
-            continue;
-        }
-        if options_enabled && arg.starts_with('-') && arg != "-" {
-            for flag in arg[1..].chars() {
-                match flag {
-                    'a' => options.all = true,
-                    'A' => options.almost_all = true,
-                    'd' => options.directory = true,
-                    'l' => options.long = true,
-                    't' => options.time_sort = true,
-                    '1' => {}
-                    _ => {
-                        return Err(FlintError::new(
+        if options_enabled && matches!(arg.as_str(), "--ignore" | "-I") {
+            options.ignore.push(
+                args.next()
+                    .ok_or_else(|| {
+                        FlintError::new(
                             ErrorCode::UnsupportedConstruct,
-                            format!(
-                                "Flint does not support ls flag {arg} (supported: -a --all -A --almost-all -l --long -d --directory -t -1); rewrite using the supported batch-shell subset"
-                            ),
-                        ));
+                            "ls: missing ignore pattern",
+                        )
+                    })?
+                    .clone(),
+            );
+            continue;
+        }
+        if options_enabled {
+            if let Some(pattern) = arg.strip_prefix("--ignore=") {
+                options.ignore.push(pattern.into());
+                continue;
+            }
+            let short = match arg.as_str() {
+                "--all" => Some("a"),
+                "--almost-all" => Some("A"),
+                "--directory" => Some("d"),
+                "--long" => Some("l"),
+                "--recursive" => Some("R"),
+                "--human-readable" => Some("h"),
+                s if s.starts_with('-') && s != "-" => Some(&s[1..]),
+                _ => None,
+            };
+            if let Some(flags) = short {
+                for (offset, flag) in flags.char_indices() {
+                    match flag {
+                        'a' => { options.all=true; options.almost_all=false; }
+                        'A' => { options.almost_all=true; options.all=false; }
+                        'd' => options.directory=true, 'l' => options.long=true, '1' => {},
+                        't' => { options.time_sort=true; options.size_sort=false; }
+                        'S' => { options.size_sort=true; options.time_sort=false; }
+                        'h' => options.human=true, 'R' => options.recursive=true,
+                        'I' => {
+                            let rest = &flags[offset+1..];
+                            let pat = if rest.is_empty() { args.next().map(String::as_str).ok_or_else(|| FlintError::new(ErrorCode::UnsupportedConstruct, "ls: missing ignore pattern"))? } else { rest };
+                            options.ignore.push(pat.to_owned()); break;
+                        }
+                        _ => return Err(FlintError::new(ErrorCode::UnsupportedConstruct, format!("Flint does not support ls flag {arg}; rewrite using the supported batch-shell subset"))),
                     }
                 }
+                continue;
             }
-            continue;
         }
         paths.push(arg.clone());
     }
     Ok((options, paths))
 }
 
-fn run_ls(
+fn ls_ignored(pattern: &str, name: &str) -> bool {
+    if name.starts_with('.') && !pattern.starts_with('.') && !pattern.starts_with("\\.") {
+        return false;
+    }
+    let mut text = String::new();
+    let mut mask = Vec::new();
+    let mut it = pattern.chars();
+    while let Some(ch) = it.next() {
+        if ch == '\\' {
+            let Some(ch) = it.next() else { return false };
+            text.push(ch);
+            mask.push(false);
+        } else {
+            text.push(ch);
+            mask.push(true);
+        }
+    }
+    flint_core::pattern::matches(&text, &mask, name)
+}
+
+pub(crate) fn run_ls(
     options: &LsOptions,
     interpreted_targets: &[String],
     cwd: &Path,
     filesystem: &FileSystem,
     cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+    mut policy: Option<&mut dyn FnMut(&Path) -> Result<(), FlintError>>,
+    limit: u64,
+    deadline: Option<std::time::Instant>,
 ) -> Result<BuiltinOutput, FlintError> {
-    let options = options.clone();
-    let targets = interpreted_targets.to_vec();
+    if options.recursive && !options.directory && policy.is_none() {
+        return Err(FlintError::new(
+            ErrorCode::PolicyDenied,
+            "recursive ls requires descendant authorization",
+        ));
+    }
+    let checkpoint = || {
+        check_cancellation(cancel_reason)?;
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(FlintError::new(
+                ErrorCode::TimedOut,
+                "ls command deadline reached",
+            ));
+        }
+        Ok(())
+    };
+    let targets = interpreted_targets;
 
-    let mut files: Vec<(String, Option<std::fs::Metadata>)> = Vec::new();
+    let mut files: Vec<(String, Option<std::fs::Metadata>, PathBuf)> = Vec::new();
     let mut directories = Vec::new();
     let mut stderr = Vec::new();
     for target in targets {
-        check_cancellation(cancel_reason)?;
-        match filesystem.metadata(cwd, Path::new(&target)) {
-            Ok(metadata) if metadata.is_dir() && !options.directory => {
-                directories.push(target);
+        checkpoint()?;
+        let meta = if options.recursive {
+            filesystem.entry_metadata(cwd, Path::new(&target))
+        } else {
+            filesystem.metadata(cwd, Path::new(&target))
+        };
+        match meta {
+            Ok(metadata)
+                if metadata.is_dir()
+                    && !options.directory
+                    && (!options.recursive || !crate::filesystem::is_reparse_point(&metadata)) =>
+            {
+                directories.push((target.clone(), Some(metadata), PathBuf::from(target)));
             }
-            Ok(metadata) => files.push((target, Some(metadata))),
+            Ok(metadata) => files.push((target.clone(), Some(metadata), PathBuf::from(target))),
             Err(error) => {
                 let failure = OperandFailure::from_metadata_error(error)?;
                 stderr.push(format!(
@@ -5561,78 +5614,125 @@ fn run_ls(
 
     // `-t` orders newest-first; the name breaks ties. Byte-order sort is the
     // default everywhere else (the observed Alpha/Beta/delta/gamma order).
-    let order_entries = |entries: &mut Vec<(String, Option<std::fs::Metadata>)>| {
-        if options.time_sort {
-            entries.sort_by(|(a, a_meta), (b, b_meta)| {
+    let order_entries = |entries: &mut Vec<(String, Option<std::fs::Metadata>, PathBuf)>| {
+        if options.size_sort {
+            let size = |m: &Option<std::fs::Metadata>| {
+                m.as_ref().map(|v| if v.is_dir() { 0 } else { v.len() })
+            };
+            entries
+                .sort_by(|(a, am, _), (b, bm, _)| size(bm).cmp(&size(am)).then_with(|| a.cmp(b)));
+        } else if options.time_sort {
+            entries.sort_by(|(a, a_meta, _), (b, b_meta, _)| {
                 let a_time = a_meta.as_ref().and_then(|m| m.modified().ok());
                 let b_time = b_meta.as_ref().and_then(|m| m.modified().ok());
                 b_time.cmp(&a_time).then_with(|| a.cmp(b))
             });
         } else {
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            entries.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
         }
     };
     order_entries(&mut files);
-    directories.sort();
-
-    let section_count = usize::from(!files.is_empty()) + directories.len();
-    let labelled = section_count > 1;
-    let mut sections: Vec<(Option<String>, Vec<String>)> = Vec::new();
-    if !files.is_empty() {
-        let mut rows = Vec::new();
-        for (name, metadata) in &files {
-            check_cancellation(cancel_reason)?;
-            rows.push(render_ls_entry(name, metadata.as_ref(), &options)?);
+    order_entries(&mut directories);
+    let labelled = options.recursive || usize::from(!files.is_empty()) + directories.len() > 1;
+    let mut sections = 0usize;
+    let mut out = String::new();
+    let mut append = |s: &str| -> Result<(), FlintError> {
+        checkpoint()?;
+        if (out.len() as u64).saturating_add(s.len() as u64) > limit {
+            return Err(FlintError::new(
+                ErrorCode::OutputLimitExceeded,
+                "combined output limit exceeded",
+            ));
         }
-        sections.push((None, rows));
+        out.push_str(s);
+        Ok(())
+    };
+    for (name, meta, _) in files {
+        append(&render_ls_entry(&name, meta.as_ref(), options)?)?;
+        append("\n")?;
+        sections = 1;
     }
-    for directory in directories {
-        check_cancellation(cancel_reason)?;
-        let mut entries: Vec<(String, Option<std::fs::Metadata>)> = filesystem
-            .read_dir(cwd, Path::new(&directory))?
-            .into_iter()
-            .filter_map(|entry| {
-                entry
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .filter(|name| options.all || options.almost_all || !name.starts_with('.'))
-            .map(|name| {
-                check_cancellation(cancel_reason)?;
-                let path = Path::new(&directory).join(&name);
-                let metadata = filesystem.metadata(cwd, &path).ok();
-                Ok((name, metadata))
-            })
-            .collect::<Result<_, FlintError>>()?;
+    directories.reverse();
+    while let Some((display, dir_meta, raw_dir)) = directories.pop() {
+        checkpoint()?;
+        let dir = raw_dir.as_path();
+        let mut entries = Vec::new();
+        for child in filesystem.read_dir_with_check(cwd, dir, &checkpoint)? {
+            let Some(name) = child.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if name.starts_with('.') && !(options.all || options.almost_all) {
+                continue;
+            }
+            if options.ignore.iter().any(|p| ls_ignored(p, &name)) {
+                continue;
+            }
+            checkpoint()?;
+            let meta =
+                if options.recursive || options.long || options.time_sort || options.size_sort {
+                    if let Some(policy) = policy.as_deref_mut() {
+                        policy(&child)?;
+                        checkpoint()?;
+                    }
+                    Some(filesystem.entry_metadata(cwd, &child)?)
+                } else {
+                    None
+                };
+            entries.push((name, meta, child));
+        }
         if options.all {
-            let dot = filesystem.metadata(cwd, Path::new(&directory)).ok();
-            let parent = filesystem
-                .metadata(cwd, &Path::new(&directory).join(".."))
-                .ok();
-            entries.push((".".into(), dot.clone()));
-            entries.push(("..".into(), parent.or(dot)));
+            for name in [".", ".."] {
+                if options.ignore.iter().any(|p| ls_ignored(p, name)) {
+                    continue;
+                }
+                let meta = if name == "." {
+                    dir_meta.clone()
+                } else if options.long || options.size_sort || options.time_sort {
+                    let parent = filesystem.lexical(cwd, &dir.join(".."));
+                    if parent.starts_with(filesystem.root()) {
+                        if let Some(policy) = policy.as_deref_mut() {
+                            policy(&parent)?;
+                            checkpoint()?;
+                        }
+                        Some(filesystem.entry_metadata(cwd, &parent)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                entries.push((name.into(), meta, dir.join(name)));
+            }
         }
         order_entries(&mut entries);
-        let mut rows = Vec::new();
-        for (name, metadata) in &entries {
-            check_cancellation(cancel_reason)?;
-            rows.push(render_ls_entry(name, metadata.as_ref(), &options)?);
+        if sections > 0 {
+            append("\n")?;
         }
-        sections.push((labelled.then_some(directory.clone()), rows));
-    }
-
-    let mut out = String::new();
-    for (index, (label, entries)) in sections.iter().enumerate() {
-        if index > 0 {
-            out.push('\n');
+        if labelled {
+            append(&display)?;
+            append(":\n")?;
         }
-        if let Some(label) = label {
-            out.push_str(label);
-            out.push_str(":\n");
+        sections += 1;
+        for (name, meta, _) in &entries {
+            append(&render_ls_entry(name, meta.as_ref(), options)?)?;
+            append("\n")?;
         }
-        for entry in entries {
-            out.push_str(entry);
-            out.push('\n');
+        if options.recursive {
+            for (name, meta, child) in entries.into_iter().rev() {
+                if name != "."
+                    && name != ".."
+                    && meta
+                        .as_ref()
+                        .is_some_and(|m| m.is_dir() && !crate::filesystem::is_reparse_point(m))
+                {
+                    let sep = if display.ends_with(['/', '\\']) {
+                        ""
+                    } else {
+                        "/"
+                    };
+                    directories.push((format!("{display}{sep}{name}"), meta, child));
+                }
+            }
         }
     }
     let status = if stderr.is_empty() { 0 } else { 2 };
@@ -5653,21 +5753,21 @@ fn render_ls_entry(
     options: &LsOptions,
 ) -> Result<String, FlintError> {
     let Some(metadata) = metadata else {
-        return Ok(name.to_string());
+        return Ok(if options.long {format!("?????????? ? ? ? ? ? {name}")} else {name.to_string()});
     };
     if !options.long {
         return Ok(name.to_string());
     }
     let is_dir = metadata.is_dir();
     let executable = !is_dir && executable_by_extension(name);
-    let type_char = if is_dir { 'd' } else { '-' };
+    let type_char = if crate::filesystem::is_reparse_point(metadata) {'l'} else if is_dir {'d'} else {'-'};
     let write = if metadata.permissions().readonly() {
         '-'
     } else {
         'w'
     };
     let execute = if is_dir || executable { 'x' } else { '-' };
-    let size = if is_dir { 0 } else { metadata.len() };
+    let size = ls_size(if is_dir { 0 } else { metadata.len() }, options.human);
     let modified = metadata
         .modified()
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
@@ -5680,6 +5780,7 @@ fn render_ls_entry(
             let format = if recent { "%b %e %H:%M" } else { "%b %e  %Y" };
             render_strftime(modified, format, "ls", false)?
         }
+        Some(LsTimeStyle::LongIso) => render_strftime(modified, "%Y-%m-%d %H:%M", "ls", false)?,
         Some(LsTimeStyle::FullIso) => {
             render_strftime(modified, "%Y-%m-%d %H:%M:%S%.9f %z", "ls", false)?
         }
@@ -5688,6 +5789,28 @@ fn render_ls_entry(
     Ok(format!(
         "{type_char}r{write}{execute}?????? ? ? ? {size} {rendered} {name}"
     ))
+}
+
+/// GNU-style binary display units: round upwards, keep a tenth below ten,
+/// and promote to the next unit rather than printing 1024K.
+fn ls_size(bytes: u64, human: bool) -> String {
+    if !human || bytes < 1024 {
+        return bytes.to_string();
+    }
+    let mut unit = 1024u128;
+    for suffix in ["K", "M", "G", "T", "P", "E"] {
+        let b = u128::from(bytes);
+        let tenths = (10 * b).div_ceil(unit);
+        if tenths < 100 {
+            return format!("{}.{}{suffix}", tenths / 10, tenths % 10);
+        }
+        let whole = b.div_ceil(unit);
+        if whole < 1024 {
+            return format!("{whole}{suffix}");
+        }
+        unit *= 1024;
+    }
+    unreachable!("all u64 sizes fit in EiB")
 }
 
 /// Windows executable extensions, matched case-insensitively: the observed

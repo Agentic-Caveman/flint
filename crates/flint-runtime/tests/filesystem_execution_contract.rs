@@ -374,6 +374,49 @@ async fn du_defaults_to_postorder_and_summarizes_multiple_targets() {
 }
 
 #[tokio::test]
+async fn p210_ls_denies_metadata_and_recursive_reads_but_ignores_exclusions() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let tree = workspace.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("denied.bin"), b"secret").unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let runtime = FlintRuntime::builder()
+        .policy_engine(Arc::new(DenyDuDescendant {
+            requests: requests.clone(),
+        }))
+        .capability_resolver(Arc::new(NoCapabilities))
+        .evidence_sink(Arc::new(NoopEvidence))
+        .event_sink(Arc::new(NoopEvents))
+        .mutation_sink(Arc::new(MutationRecorder(Arc::new(Mutex::new(Vec::new())))))
+        .build()
+        .unwrap();
+
+    for command in ["ls -R tree", "env ls -RS tree", "ls -Sl tree"] {
+        let r = runtime
+            .execute(request(command, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(r.outcome, ExecutionOutcome::Denied, "{command}: {r:?}");
+        assert!(r.stdout.retained.is_empty());
+    }
+    requests.lock().unwrap().clear();
+    let r = runtime
+        .execute(request(
+            "ls -R --ignore=denied.bin tree",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.outcome, ExecutionOutcome::Completed, "{r:?}");
+    assert_eq!(r.stdout.retained, b"tree:\n");
+    assert!(!requests.lock().unwrap().iter().any(
+        |r| matches!(r,AuthorizationRequest::FileRead{path,..} if path.ends_with("denied.bin"))
+    ));
+}
+
+#[tokio::test]
 async fn du_denies_a_descendant_before_running_the_builtin() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
