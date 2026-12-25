@@ -500,7 +500,11 @@ pub(crate) fn diff_files(
     cwd: &Path,
     input: &[u8],
     cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+    output_budget: u64,
 ) -> Result<BuiltinOutput, FlintError> {
+    if plan.flags.version {
+        return Ok(output(format!("diff (Flint) {}\n", env!("CARGO_PKG_VERSION")).into_bytes(), 0, cwd));
+    }
     let [left, right] = plan.operands.as_slice() else {
         return Ok(output_with_stderr(
             b"diff: expected exactly two files\n".to_vec(),
@@ -522,6 +526,22 @@ pub(crate) fn diff_files(
     }
     let left = &values[0];
     let right = &values[1];
+    if plan.flags.extended() && !left.contains(&0) && !right.contains(&0) {
+        use crate::diff_options::{render, Op};
+        let (changed, stdout) = render(&plan.flags, left, right, left_label, right_label,
+            usize::try_from(output_budget).unwrap_or(usize::MAX),
+            || FlintError::new(ErrorCode::OutputLimitExceeded,"combined output limit exceeded"),
+            || check_cancellation(cancel_reason),
+            |a,b| {
+                if a.len().max(b.len()) > DIFF_LINE_CAP {
+                    return Err(runtime_error("diff inputs exceed the 20000-line builtin cap"));
+                }
+                Ok(line_edits(a,b,cancel_reason)?.into_iter().map(|op| match op {
+                Edit::Equal(_) => Op::Keep, Edit::Delete(_) => Op::Del, Edit::Insert(_) => Op::Add,
+                }).collect())
+            })?;
+        return Ok(output(stdout, i32::from(changed), cwd));
+    }
     let stdout = if plan.mode == DiffMode::Brief {
         if left == right {
             Vec::new()

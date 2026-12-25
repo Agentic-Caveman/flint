@@ -1982,6 +1982,7 @@ async fn execute_request(
                             &pipeline_cwd,
                             &filesystem,
                             &command_input,
+                            budget.remaining_output_bytes(request.limits.combined_observed_bytes, buffered_output),
                             ChildContext {
                                 id: &id,
                                 request: &request,
@@ -4598,6 +4599,7 @@ async fn run_directory_diff_pair(
     cwd: &Path,
     input: &[u8],
     budget: &ExecutionBudget,
+    available: u64,
 ) -> Result<BuiltinOutput, FlintError> {
     let filesystem = filesystem.clone();
     let cwd = cwd.to_owned();
@@ -4605,7 +4607,7 @@ async fn run_directory_diff_pair(
     let reason = budget.cancel_reason.clone();
     tokio::task::spawn_blocking(move || {
         check_cancellation(Some(&reason))?;
-        crate::builtins::diff_files(&plan, &filesystem, &cwd, &input, Some(&reason))
+        crate::builtins::diff_files(&plan, &filesystem, &cwd, &input, Some(&reason), available)
     }).await.map_err(|e| FlintError::new(ErrorCode::InternalError, format!("native diff task failed: {e}")))?
 }
 
@@ -4614,6 +4616,7 @@ async fn compare_directories(
     cwd: &Path,
     filesystem: &crate::filesystem::FileSystem,
     input: &[u8],
+    available: u64,
     context: ChildContext<'_>,
 ) -> Result<Option<BuiltinOutput>, ChildRefusal> {
     let [left, right] = plan.operands.as_slice() else {
@@ -4621,7 +4624,7 @@ async fn compare_directories(
     };
     let ChildContext {
         id,
-        request,
+        request: _,
         services,
         events,
         evidence,
@@ -4697,7 +4700,7 @@ async fn compare_directories(
         inspect(&peer, true)?;
         let mut files = plan.clone();
         files.operands[usize::from(!left_dir)] = peer;
-        return run_directory_diff_pair(files, filesystem, cwd, input, budget).await
+        return run_directory_diff_pair(files, filesystem, cwd, input, budget, available).await
             .map(Some)
             .map_err(classify);
     }
@@ -4775,6 +4778,7 @@ async fn compare_directories(
                         names.entry(name).or_insert((false, false)).1 = true;
                     }
                     for (name, sides) in names.into_iter().rev() {
+                        if plan.flags.excludes(&name) { continue; }
                         pending.push(match sides {
                             (true, true) => Item::Compare(
                                 child_name(&left, &name),
@@ -4804,7 +4808,7 @@ async fn compare_directories(
                 } else {
                     let mut files = plan.clone();
                     files.operands = vec![left.clone(), right.clone()];
-                    let pair = run_directory_diff_pair(files, filesystem, cwd, &[], budget).await
+                    let pair = run_directory_diff_pair(files, filesystem, cwd, &[], budget, available.saturating_sub(result.output_bytes())).await
                         .map_err(classify)?;
                     if pair.code == 1
                         && plan.mode != crate::builtins::DiffMode::Brief
@@ -4826,7 +4830,7 @@ async fn compare_directories(
             }
         }
         if result.stdout.len().saturating_add(result.stderr.len()) as u64
-            > request.limits.combined_observed_bytes
+            > available
         {
             return Err(classify(FlintError::new(
                 ErrorCode::OutputLimitExceeded,
@@ -6249,6 +6253,7 @@ async fn run_builtin_child(
             pipeline_cwd,
             filesystem,
             input,
+            budget.remaining_output_bytes(request.limits.combined_observed_bytes, buffered_output),
             ChildContext {
                 id,
                 request,

@@ -1193,6 +1193,7 @@ pub(crate) enum DiffMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiffPlan {
+    pub(crate) flags: crate::diff_options::Flags,
     pub(crate) operands: Vec<String>,
     pub(crate) labels: Vec<String>,
     pub(crate) recursive: bool,
@@ -2763,57 +2764,18 @@ fn parse_mv_plan(args: &[String]) -> Result<MvPlan, FlintError> {
 }
 
 fn parse_diff_plan(args: &[String]) -> Result<DiffPlan, FlintError> {
-    let mut plan = DiffPlan {
-        operands: Vec::new(),
-        labels: Vec::new(),
-        recursive: false,
-        options: Vec::new(),
-        mode: DiffMode::Normal,
+    use crate::diff_options::{self, BadArg, Style};
+    let mut flags = diff_options::parse(args).map_err(|err| match err {
+        BadArg::Unknown(v) => text_coreutils::diff_unknown_flag(&v),
+        BadArg::LabelMissing => text_coreutils::diff_label_missing(),
+        BadArg::TooManyLabels => text_coreutils::unsupported_plain("diff supports at most two labels".into()),
+        BadArg::Invalid(msg) => text_coreutils::unsupported_plain(msg),
+    })?;
+    let mode = match flags.style {
+        Style::Brief => DiffMode::Brief, Style::Unified | Style::Context => DiffMode::Unified,
+        Style::Normal | Style::Groups => DiffMode::Normal,
     };
-    let mut operands_only = false;
-    let mut iter = args.iter().map(String::as_str);
-    while let Some(arg) = iter.next() {
-        if operands_only || arg == "-" || !arg.starts_with('-') {
-            plan.operands.push(arg.to_owned());
-            continue;
-        }
-        if arg == "--" {
-            operands_only = true;
-            continue;
-        }
-        plan.options.push(arg.to_owned());
-        match arg {
-            "--unified" if plan.mode != DiffMode::Brief => plan.mode = DiffMode::Unified,
-            "--unified" => {}
-            "--brief" => plan.mode = DiffMode::Brief,
-            "--recursive" => plan.recursive = true,
-            "--label" | "-L" => {
-                let label = iter.next().ok_or_else(text_coreutils::diff_label_missing)?;
-                plan.options.push(label.to_owned());
-                plan.labels.push(label.to_owned());
-            }
-            arg if arg.starts_with("--label=") => plan.labels.push(arg[8..].to_owned()),
-            arg if arg.len() > 1
-                && arg[1..]
-                    .bytes()
-                    .all(|flag| matches!(flag, b'u' | b'q' | b'r')) =>
-            {
-                if arg.contains('q') {
-                    plan.mode = DiffMode::Brief;
-                } else if arg.contains('u') && plan.mode != DiffMode::Brief {
-                    plan.mode = DiffMode::Unified;
-                }
-                plan.recursive |= arg.contains('r');
-            }
-            other => return Err(text_coreutils::diff_unknown_flag(other)),
-        }
-    }
-    if plan.labels.len() > 2 {
-        return Err(text_coreutils::unsupported_plain(
-            "diff supports at most two labels".into(),
-        ));
-    }
-    Ok(plan)
+    Ok(DiffPlan {operands: std::mem::take(&mut flags.operands), labels: std::mem::take(&mut flags.labels), options: std::mem::take(&mut flags.options), recursive: flags.recursive, mode, flags})
 }
 
 fn parse_du_plan(args: &[String]) -> Result<DuPlan, FlintError> {
@@ -3846,6 +3808,7 @@ pub(crate) fn run_builtin_with_output_budget(
             cwd,
             input,
             cancel_reason,
+            output_budget,
         ),
         "cut" => {
             let plan = effects.cut_plan.as_ref().expect("cut interpretation");

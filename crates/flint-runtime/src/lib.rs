@@ -8,6 +8,7 @@ pub mod archive;
 pub mod builtins;
 pub mod capability;
 pub mod evidence;
+mod diff_options;
 pub mod executor;
 pub mod fetch;
 pub mod filesystem;
