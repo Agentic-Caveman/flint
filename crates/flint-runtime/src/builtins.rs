@@ -5535,16 +5535,18 @@ fn parse_ls_args(args: &[String]) -> Result<(LsOptions, Vec<String>), FlintError
     Ok((options, paths))
 }
 
-fn ls_ignored(pattern: &str, name: &str) -> bool {
+fn ls_ignored(pattern: &str, name: &str) -> Result<bool, FlintError> {
     if name.starts_with('.') && !pattern.starts_with('.') && !pattern.starts_with("\\.") {
-        return false;
+        return Ok(false);
     }
     let mut text = String::new();
     let mut mask = Vec::new();
     let mut it = pattern.chars();
     while let Some(ch) = it.next() {
         if ch == '\\' {
-            let Some(ch) = it.next() else { return false };
+            let Some(ch) = it.next() else {
+                return Ok(false);
+            };
             text.push(ch);
             mask.push(false);
         } else {
@@ -5552,7 +5554,16 @@ fn ls_ignored(pattern: &str, name: &str) -> bool {
             mask.push(true);
         }
     }
-    flint_core::pattern::matches(&text, &mask, name)
+    flint_core::pattern::try_matches(&text, &mask, name)
+}
+
+fn ls_ignored_by_any(patterns: &[String], name: &str) -> Result<bool, FlintError> {
+    for p in patterns {
+        if ls_ignored(p, name)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn run_ls(
@@ -5664,7 +5675,7 @@ pub(crate) fn run_ls(
             if name.starts_with('.') && !(options.all || options.almost_all) {
                 continue;
             }
-            if options.ignore.iter().any(|p| ls_ignored(p, &name)) {
+            if ls_ignored_by_any(&options.ignore, &name)? {
                 continue;
             }
             checkpoint()?;
@@ -5682,7 +5693,7 @@ pub(crate) fn run_ls(
         }
         if options.all {
             for name in [".", ".."] {
-                if options.ignore.iter().any(|p| ls_ignored(p, name)) {
+                if ls_ignored_by_any(&options.ignore, name)? {
                     continue;
                 }
                 let meta = if name == "." {
@@ -5832,6 +5843,12 @@ mod tests {
         DuTargetSnapshot, DuTraversalSnapshot, ErrorCode,
     };
     use crate::filesystem::FileSystem;
+
+    #[test]
+    fn ls_ignore_pattern_errors_never_admit_an_entry() {
+        let error = super::ls_ignored_by_any(&["?".repeat(135_000)], &"x".repeat(255)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidExpansion);
+    }
 
     #[test]
     fn p205_printf_xargs_low_level_shares_output_budget() {
