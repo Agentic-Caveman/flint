@@ -9,6 +9,7 @@ pub mod builtins;
 pub mod capability;
 mod du_usage;
 pub mod evidence;
+mod diff_align;
 mod diff_options;
 pub mod executor;
 pub mod fetch;

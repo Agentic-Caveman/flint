@@ -205,17 +205,7 @@ fn valid_format(s: &str) -> bool {
     }
     true
 }
-impl Flags {
-    pub fn excludes(&self, name: &str) -> bool {
-        self.excludes.iter().any(|p| glob(p, name))
-    }
-    pub fn extended(&self) -> bool {
-        self.strip_cr
-            || self.ignore_space
-            || self.width != 3
-            || matches!(self.style, Style::Context | Style::Groups)
-    }
-}
+
 fn glob(pat: &str, text: &str) -> bool {
     // Greedy '*' backtracking, with Unicode scalar (not byte) '?' and no quadratic table.
     let (mut p, mut t) = (pat, text);
@@ -247,6 +237,11 @@ fn glob(pat: &str, text: &str) -> bool {
         p = saved;
         t = next;
         star = Some((saved, next));
+    }
+}
+impl Flags {
+    pub fn excludes(&self, name: &str) -> bool {
+        self.excludes.iter().any(|p| glob(p, name))
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,12 +335,32 @@ fn keys<'a, E>(
     }
     Ok(out)
 }
-fn prefixed(out: &mut Vec<u8>, prefix: &[u8], row: &[u8]) {
-    out.extend_from_slice(prefix);
-    out.extend_from_slice(row);
-    if !row.ends_with(b"\n") {
-        out.extend_from_slice(b"\n\\ No newline at end of file\n")
+// Charge the real remaining caller budget before copying a rendered body.
+fn append<E>(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    limit: usize,
+    exceeded: &impl Fn() -> E,
+) -> Result<(), E> {
+    if bytes.len() > limit.saturating_sub(out.len()) {
+        return Err(exceeded());
     }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+fn prefixed<E>(
+    out: &mut Vec<u8>,
+    prefix: &[u8],
+    row: &[u8],
+    limit: usize,
+    exceeded: &impl Fn() -> E,
+) -> Result<(), E> {
+    append(out, prefix, limit, exceeded)?;
+    append(out, row, limit, exceeded)?;
+    if !row.ends_with(b"\n") {
+        append(out, b"\n\\ No newline at end of file\n", limit, exceeded)?;
+    }
+    Ok(())
 }
 fn normal_range(r: Range<usize>) -> String {
     match r.len() {
@@ -368,12 +383,25 @@ pub(crate) fn render<E>(
     right: &[u8],
     lh: &str,
     rh: &str,
-    group_budget: usize,
+    output_budget: usize,
     exceeded: impl Fn() -> E,
     check: impl Fn() -> Result<(), E>,
     align: impl FnOnce(&[&[u8]], &[&[u8]]) -> Result<Vec<Op>, E>,
 ) -> Result<(bool, Vec<u8>), E> {
     check()?;
+    if left.len() == right.len() && p.style != Style::Groups {
+        let mut same = true;
+        for (a, b) in left.chunks(16 * 1024).zip(right.chunks(16 * 1024)) {
+            check()?;
+            if a != b {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return Ok((false, Vec::new()));
+        }
+    }
     let left = strip(left, p.strip_cr, &check)?;
     let right = strip(right, p.strip_cr, &check)?;
     let l = records(&left, &check)?;
@@ -454,17 +482,22 @@ pub(crate) fn render<E>(
                 } else {
                     'c'
                 };
-                out.extend(format!("{}{c}{}\n", normal_range(i0..i), normal_range(j0..j)).bytes());
+                append(
+                    &mut out,
+                    format!("{}{c}{}\n", normal_range(i0..i), normal_range(j0..j)).as_bytes(),
+                    output_budget,
+                    &exceeded,
+                )?;
                 for line in &l[i0..i] {
                     check()?;
-                    prefixed(&mut out, b"< ", line)
+                    prefixed(&mut out, b"< ", line, output_budget, &exceeded)?;
                 }
                 if c == 'c' {
-                    out.extend_from_slice(b"---\n")
+                    append(&mut out, b"---\n", output_budget, &exceeded)?;
                 }
                 for line in &r[j0..j] {
                     check()?;
-                    prefixed(&mut out, b"> ", line)
+                    prefixed(&mut out, b"> ", line, output_budget, &exceeded)?;
                 }
             } else {
                 let kind = if keep {
@@ -482,7 +515,7 @@ pub(crate) fn render<E>(
                     while let Some(c) = it.next() {
                         check()?;
                         if c != b'%' {
-                            if out.len() == group_budget {
+                            if out.len() == output_budget {
                                 return Err(exceeded());
                             }
                             out.push(c);
@@ -490,7 +523,7 @@ pub(crate) fn render<E>(
                         }
                         match it.next() {
                             Some(b'%') => {
-                                if out.len() == group_budget {
+                                if out.len() == output_budget {
                                     return Err(exceeded());
                                 }
                                 out.push(b'%')
@@ -506,7 +539,7 @@ pub(crate) fn render<E>(
                                     let cost = line
                                         .len()
                                         .saturating_add(usize::from(!line.ends_with(b"\n")));
-                                    if cost > group_budget.saturating_sub(out.len()) {
+                                    if cost > output_budget.saturating_sub(out.len()) {
                                         return Err(exceeded());
                                     }
                                     out.extend_from_slice(line);
@@ -540,7 +573,9 @@ pub(crate) fn render<E>(
     } else {
         ("---", "+++")
     };
-    out.extend(format!("{hl} {lh}\n{hr} {rh}\n").bytes());
+    for bytes in [hl, " ", lh, "\n", hr, " ", rh, "\n"] {
+        append(&mut out, bytes.as_bytes(), output_budget, &exceeded)?;
+    }
     let mut ranges: Vec<Range<usize>> = vec![];
     for (idx, op) in ops.iter().enumerate() {
         check()?;
@@ -563,74 +598,133 @@ pub(crate) fn render<E>(
             n += 1
         }
         let (i0, j0) = (i, j);
-        let mut old = vec![];
-        let mut new = vec![];
-        let mut unified = vec![];
         let (mut removed, mut added) = (false, false);
-        while n < h.end {
+        for op in &ops[h.clone()] {
             check()?;
-            if ops[n] == Op::Keep {
-                if context {
-                    prefixed(&mut old, b"  ", l[i]);
-                    prefixed(&mut new, b"  ", r[j])
-                } else {
-                    prefixed(&mut unified, b" ", l[i])
+            match op {
+                Op::Keep => {
+                    i += 1;
+                    j += 1;
                 }
-                i += 1;
-                j += 1;
-                n += 1;
-                continue;
-            }
-            let (a, b) = (i, j);
-            while n < h.end && ops[n] != Op::Keep {
-                check()?;
-                match ops[n] {
-                    Op::Del => i += 1,
-                    Op::Add => j += 1,
-                    _ => unreachable!(),
+                Op::Del => {
+                    i += 1;
+                    removed = true;
                 }
-                n += 1
-            }
-            let both = a < i && b < j;
-            removed |= a < i;
-            added |= b < j;
-            for line in &l[a..i] {
-                check()?;
-                if context {
-                    prefixed(&mut old, if both { b"! " } else { b"- " }, line)
-                } else {
-                    prefixed(&mut unified, b"-", line)
-                }
-            }
-            for line in &r[b..j] {
-                check()?;
-                if context {
-                    prefixed(&mut new, if both { b"! " } else { b"+ " }, line)
-                } else {
-                    prefixed(&mut unified, b"+", line)
+                Op::Add => {
+                    j += 1;
+                    added = true;
                 }
             }
         }
-        if context {
-            out.extend(format!("***************\n*** {} ****\n", normal_range(i0..i)).bytes());
-            if removed {
-                out.extend(old)
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Section {
+            Unified,
+            Old,
+            New,
+        }
+        let emit_side = |out: &mut Vec<u8>, section: Section| -> Result<(), E> {
+            let (mut x, mut y, mut k) = (i0, j0, h.start);
+            // In context format emit only a section represented in the hunk;
+            // avoid materializing three temporary copies of a wide hunk.
+            while k < h.end {
+                check()?;
+                if ops[k] == Op::Keep {
+                    let (prefix, line) = match section {
+                        Section::Unified => (b" ".as_slice(), l[x]),
+                        Section::Old => (b"  ".as_slice(), l[x]), // old half
+                        Section::New => (b"  ".as_slice(), r[y]), // new half
+                    };
+                    prefixed(out, prefix, line, output_budget, &exceeded)?;
+                    x += 1;
+                    y += 1;
+                    k += 1;
+                    continue;
+                }
+                let (before_x, before_y) = (x, y);
+                while k < h.end && ops[k] != Op::Keep {
+                    check()?;
+                    if ops[k] == Op::Del {
+                        x += 1;
+                    } else {
+                        y += 1;
+                    }
+                    k += 1;
+                }
+                let both = x > before_x && y > before_y;
+                if section == Section::Unified || section == Section::Old {
+                    for &line in &l[before_x..x] {
+                        check()?;
+                        prefixed(
+                            out,
+                            if section == Section::Unified {
+                                b"-"
+                            } else if both {
+                                b"! "
+                            } else {
+                                b"- "
+                            },
+                            line,
+                            output_budget,
+                            &exceeded,
+                        )?;
+                    }
+                }
+                if section != Section::Old {
+                    for &line in &r[before_y..y] {
+                        check()?;
+                        prefixed(
+                            out,
+                            if section == Section::Unified {
+                                b"+"
+                            } else if both {
+                                b"! "
+                            } else {
+                                b"+ "
+                            },
+                            line,
+                            output_budget,
+                            &exceeded,
+                        )?;
+                    }
+                }
             }
-            out.extend(format!("--- {} ----\n", normal_range(j0..j)).bytes());
+            Ok(())
+        };
+        // Pass the buffer explicitly to avoid retaining one hunk solely for its header.
+        if context {
+            append(
+                &mut out,
+                format!("***************\n*** {} ****\n", normal_range(i0..i)).as_bytes(),
+                output_budget,
+                &exceeded,
+            )?;
+            if removed {
+                emit_side(&mut out, Section::Old)?;
+            }
+            append(
+                &mut out,
+                format!("--- {} ----\n", normal_range(j0..j)).as_bytes(),
+                output_budget,
+                &exceeded,
+            )?;
             if added {
-                out.extend(new)
+                emit_side(&mut out, Section::New)?;
             }
         } else {
-            out.extend(
+            append(
+                &mut out,
                 format!(
                     "@@ -{} +{} @@\n",
                     unified_range(i0, i),
                     unified_range(j0, j)
                 )
-                .bytes(),
-            );
-            out.extend(unified)
+                .as_bytes(),
+                output_budget,
+                &exceeded,
+            )?;
+            emit_side(&mut out, Section::Unified)?;
         }
+        n = h.end;
     }
     Ok((changed, out))
 }
@@ -656,5 +750,27 @@ mod tests {
         };
         assert_eq!(compare(9), Err("output_limit"));
         assert_eq!(compare(10), Ok((false, b"abcd\nabcd\n".to_vec())));
+    }
+    #[test]
+    fn all_text_diff_body_styles_admit_exact_bytes_before_append() {
+        for opts in [vec![], vec!["-u".into()], vec!["-C1".into()]] {
+            let flags = parse(&opts).unwrap();
+            let run = |budget| {
+                render(
+                    &flags,
+                    b"kept\nold",
+                    b"kept\nnew",
+                    "left",
+                    "right",
+                    budget,
+                    || "output_limit",
+                    || Ok(()),
+                    |_, _| Ok(vec![Op::Keep, Op::Del, Op::Add]),
+                )
+            };
+            let (_, bytes) = run(usize::MAX).unwrap();
+            assert_eq!(run(bytes.len()), Ok((true, bytes.clone())));
+            assert_eq!(run(bytes.len() - 1), Err("output_limit"));
+        }
     }
 }

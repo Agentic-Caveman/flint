@@ -384,8 +384,8 @@ async fn c40_diff_probe_matrix() {
         ),
         case(
             "c40_diff_line_cap",
-            "diff a.txt big.txt",
-            runtime(ErrorCode::ExecutionFailed, &["diff inputs exceed the 20000-line builtin cap"]),
+            "diff big.txt bigger.txt",
+            ok(1, "20001a20002\n> appended\n", ""),
         )
         .files(&[("a.txt", three)]),
         // Context-width ladder: two changes separated by 0 unchanged line(s).
@@ -437,7 +437,8 @@ async fn c40_diff_probe_matrix() {
     .map(|entry| {
         if entry.id == "c40_diff_line_cap" {
             let big: String = (0..20001).map(|i| format!("line{i}\n")).collect();
-            entry.preset(&[("big.txt", &big)])
+            let bigger = format!("{big}appended\n");
+            entry.preset(&[("big.txt", &big), ("bigger.txt", &bigger)])
         } else {
             entry
         }

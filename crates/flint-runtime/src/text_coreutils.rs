@@ -485,15 +485,6 @@ pub(super) fn diff_label_missing() -> FlintError {
     runtime_error("diff: --label requires a value")
 }
 
-/// CD's builtin line cap for `diff` inputs.
-const DIFF_LINE_CAP: usize = 20_000;
-/// Unified-diff context width.
-///
-/// Every observed CD case has at most three lines per side, so the reference
-/// bank cannot distinguish a context width â€” 3 is the GNU default and is used
-/// here. This is the one diff parameter the executed evidence does not pin.
-const DIFF_CONTEXT: usize = 3;
-
 pub(crate) fn diff_files(
     plan: &DiffPlan,
     filesystem: &FileSystem,
@@ -526,306 +517,30 @@ pub(crate) fn diff_files(
     }
     let left = &values[0];
     let right = &values[1];
-    if plan.flags.extended() && !left.contains(&0) && !right.contains(&0) {
-        use crate::diff_options::{render, Op};
-        let (changed, stdout) = render(&plan.flags, left, right, left_label, right_label,
-            usize::try_from(output_budget).unwrap_or(usize::MAX),
-            || FlintError::new(ErrorCode::OutputLimitExceeded,"combined output limit exceeded"),
-            || check_cancellation(cancel_reason),
-            |a,b| {
-                if a.len().max(b.len()) > DIFF_LINE_CAP {
-                    return Err(runtime_error("diff inputs exceed the 20000-line builtin cap"));
-                }
-                Ok(line_edits(a,b,cancel_reason)?.into_iter().map(|op| match op {
-                Edit::Equal(_) => Op::Keep, Edit::Delete(_) => Op::Del, Edit::Insert(_) => Op::Add,
-                }).collect())
-            })?;
-        return Ok(output(stdout, i32::from(changed), cwd));
-    }
-    let stdout = if plan.mode == DiffMode::Brief {
-        if left == right {
+    if left.contains(&0) || right.contains(&0) {
+        let changed = left != right;
+        let stdout = if !changed {
             Vec::new()
-        } else {
+        } else if plan.mode == DiffMode::Brief {
             format!("Files {left_label} and {right_label} differ\n").into_bytes()
-        }
-    } else if left.contains(&0) || right.contains(&0) {
-        if left == right {
-            Vec::new()
         } else {
             format!("Binary files {left_label} and {right_label} differ\n").into_bytes()
-        }
-    } else {
-        render_diff(left, right, left_label, right_label, plan.mode, cancel_reason)?
-    };
-    Ok(output(stdout, i32::from(left != right), cwd))
-}
-
-fn diff_lines<'a>(bytes: &'a [u8], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<Vec<&'a [u8]>, FlintError> {
-    let mut lines = Vec::new();
-    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-        check_cancellation(cancel_reason)?;
-        lines.push(line);
-    }
-    if lines.len() > DIFF_LINE_CAP {
-        return Err(runtime_error(
-            "diff inputs exceed the 20000-line builtin cap",
-        ));
-    }
-    Ok(lines)
-}
-
-enum Edit {
-    Equal(usize),
-    Delete(usize),
-    Insert(usize),
-}
-
-/// Longest-common-subsequence edit script over line slices.
-///
-/// Common prefix and suffix are trimmed first, which keeps the dynamic-program
-/// table small for the realistic case. Beyond `CELL_BUDGET` the remaining
-/// middle is emitted as one delete-all/insert-all block: correct output, but
-/// not minimal. That degradation is deliberate and bounded rather than an
-/// unbounded table or a silently wrong script.
-fn lcs_edits(a: &[&[u8]], b: &[&[u8]], offset: usize, cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<Vec<Edit>, FlintError> {
-    const CELL_BUDGET: usize = 4_000_000;
-    let (n, m) = (a.len(), b.len());
-    if n == 0 || m == 0 || n.saturating_mul(m) > CELL_BUDGET {
-        let mut out = Vec::new();
-        out.extend((0..n).map(|i| Edit::Delete(offset + i)));
-        out.extend((0..m).map(|j| Edit::Insert(offset + j)));
-        return Ok(out);
-    }
-    let mut table = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        check_cancellation(cancel_reason)?;
-        for j in (0..m).rev() {
-            table[i][j] = if a[i] == b[j] {
-                table[i + 1][j + 1] + 1
-            } else {
-                table[i][j + 1].max(table[i + 1][j])
-            };
-        }
-    }
-    let mut out = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        check_cancellation(cancel_reason)?;
-        if a[i] == b[j] {
-            out.push(Edit::Equal(offset + i));
-            i += 1;
-            j += 1;
-        } else if table[i + 1][j] >= table[i][j + 1] {
-            out.push(Edit::Delete(offset + i));
-            i += 1;
-        } else {
-            out.push(Edit::Insert(offset + j));
-            j += 1;
-        }
-    }
-    out.extend((i..n).map(|k| Edit::Delete(offset + k)));
-    out.extend((j..m).map(|k| Edit::Insert(offset + k)));
-    Ok(out)
-}
-
-fn line_edits(a: &[&[u8]], b: &[&[u8]], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<Vec<Edit>, FlintError> {
-    check_cancellation(cancel_reason)?;
-    let mut prefix = 0;
-    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
-        check_cancellation(cancel_reason)?;
-        prefix += 1;
-    }
-    let mut suffix = 0;
-    while suffix < a.len() - prefix
-        && suffix < b.len() - prefix
-        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
-    {
-        check_cancellation(cancel_reason)?;
-        suffix += 1;
-    }
-    let mut edits: Vec<Edit> = (0..prefix).map(Edit::Equal).collect();
-    edits.extend(lcs_edits(
-        &a[prefix..a.len() - suffix],
-        &b[prefix..b.len() - suffix],
-        prefix,
-        cancel_reason,
-    )?);
-    edits.extend((0..suffix).map(|k| Edit::Equal(a.len() - suffix + k)));
-    Ok(edits)
-}
-
-fn render_diff(
-    left: &[u8],
-    right: &[u8],
-    left_label: &str,
-    right_label: &str,
-    mode: DiffMode,
-    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
-) -> Result<Vec<u8>, FlintError> {
-    let left = diff_lines(left, cancel_reason)?;
-    let right = diff_lines(right, cancel_reason)?;
-    let edits = line_edits(&left, &right, cancel_reason)?;
-    if edits.iter().all(|edit| matches!(edit, Edit::Equal(..))) {
-        return Ok(Vec::new());
-    }
-    if mode == DiffMode::Normal {
-        return normal_diff(&left, &right, &edits, cancel_reason);
-    }
-    // Group change runs, merging runs separated by no more than 2*CONTEXT
-    // equal lines so their expanded context windows stay disjoint.
-    let total = edits.len();
-    let mut groups: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < total {
-        check_cancellation(cancel_reason)?;
-        if matches!(edits[i], Edit::Equal(..)) {
-            i += 1;
-            continue;
-        }
-        let mut end = i;
-        loop {
-            while end < total && !matches!(edits[end], Edit::Equal(..)) {
-                check_cancellation(cancel_reason)?;
-                end += 1;
-            }
-            let mut look = end;
-            while look < total && matches!(edits[look], Edit::Equal(..)) {
-                check_cancellation(cancel_reason)?;
-                look += 1;
-            }
-            if look < total && look - end <= 2 * DIFF_CONTEXT {
-                end = look;
-                continue;
-            }
-            break;
-        }
-        groups.push((i, end));
-        i = end;
-    }
-    let mut out = format!("--- {left_label}\n+++ {right_label}\n").into_bytes();
-    for (start, end) in groups {
-        check_cancellation(cancel_reason)?;
-        let from = start.saturating_sub(DIFF_CONTEXT);
-        let to = (end + DIFF_CONTEXT).min(total);
-        let mut left_before = 0usize;
-        let mut right_before = 0usize;
-        let mut left_count = 0usize;
-        let mut right_count = 0usize;
-        for edit in &edits[..from] {
-            check_cancellation(cancel_reason)?;
-            match edit {
-                // An equal line advances BOTH sides' line numbers. Counting it
-                // for the left side only corrupts every hunk after the first.
-                Edit::Equal(..) => {
-                    left_before += 1;
-                    right_before += 1;
-                }
-                Edit::Delete(_) => left_before += 1,
-                Edit::Insert(_) => right_before += 1,
-            }
-        }
-        for edit in &edits[from..to] {
-            check_cancellation(cancel_reason)?;
-            match edit {
-                Edit::Equal(..) => {
-                    left_count += 1;
-                    right_count += 1;
-                }
-                Edit::Delete(_) => left_count += 1,
-                Edit::Insert(_) => right_count += 1,
-            }
-        }
-        let header = |before: usize, count: usize| {
-            if count == 0 {
-                format!("{before},0")
-            } else if count == 1 {
-                format!("{}", before + 1)
-            } else {
-                format!("{},{}", before + 1, count)
-            }
         };
-        out.extend_from_slice(
-            format!(
-                "@@ -{} +{} @@\n",
-                header(left_before, left_count),
-                header(right_before, right_count)
-            )
-            .as_bytes(),
-        );
-        for edit in &edits[from..to] {
-            check_cancellation(cancel_reason)?;
-            match edit {
-                Edit::Equal(l) => emit_diff_line(&mut out, b" ", left[*l]),
-                Edit::Delete(l) => emit_diff_line(&mut out, b"-", left[*l]),
-                Edit::Insert(r) => emit_diff_line(&mut out, b"+", right[*r]),
-            }
-        }
+        return Ok(output(stdout, i32::from(changed), cwd));
     }
-    Ok(out)
-}
-
-fn emit_diff_line(out: &mut Vec<u8>, prefix: &[u8], line: &[u8]) {
-    out.extend_from_slice(prefix);
-    out.extend_from_slice(line);
-    if !line.ends_with(b"\n") {
-        out.extend_from_slice(b"\n\\ No newline at end of file\n");
-    }
-}
-
-fn normal_diff(left: &[&[u8]], right: &[&[u8]], edits: &[Edit], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<Vec<u8>, FlintError> {
-    let range = |start: usize, end: usize| match end - start {
-        0 => start.to_string(),
-        1 => (start + 1).to_string(),
-        _ => format!("{},{}", start + 1, end),
-    };
-    let mut output = Vec::new();
-    let (mut l, mut r, mut index) = (0, 0, 0);
-    while index < edits.len() {
-        check_cancellation(cancel_reason)?;
-        if matches!(edits[index], Edit::Equal(..)) {
-            l += 1;
-            r += 1;
-            index += 1;
-            continue;
-        }
-        let (left_start, right_start) = (l, r);
-        while let Some(edit) = edits.get(index) {
-            check_cancellation(cancel_reason)?;
-            match edit {
-                Edit::Equal(..) => break,
-                Edit::Delete(_) => l += 1,
-                Edit::Insert(_) => r += 1,
-            }
-            index += 1;
-        }
-        let opcode = if left_start == l {
-            'a'
-        } else if right_start == r {
-            'd'
-        } else {
-            'c'
-        };
-        output.extend_from_slice(
-            format!(
-                "{}{opcode}{}\n",
-                range(left_start, l),
-                range(right_start, r)
-            )
-            .as_bytes(),
-        );
-        for line in &left[left_start..l] {
-            check_cancellation(cancel_reason)?;
-            emit_diff_line(&mut output, b"< ", line);
-        }
-        if opcode == 'c' {
-            output.extend_from_slice(b"---\n");
-        }
-        for line in &right[right_start..r] {
-            check_cancellation(cancel_reason)?;
-            emit_diff_line(&mut output, b"> ", line);
-        }
-    }
-    Ok(output)
+    let check = || check_cancellation(cancel_reason);
+    let (changed, stdout) = crate::diff_options::render(
+        &plan.flags, left, right, left_label, right_label,
+        usize::try_from(output_budget).unwrap_or(usize::MAX),
+        || FlintError::new(ErrorCode::OutputLimitExceeded, "combined output limit exceeded"),
+        check,
+        |a,b| {
+            let mut edits = Vec::new();
+            crate::diff_align::align_diff(a,b,&mut edits,&check)?;
+            Ok(edits)
+        },
+    )?;
+    Ok(output(stdout, i32::from(changed), cwd))
 }
 
 // ---------------------------------------------------------------------------
