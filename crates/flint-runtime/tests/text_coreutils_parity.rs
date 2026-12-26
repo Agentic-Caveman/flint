@@ -1,6 +1,6 @@
 //! Literal C34-C36 CD executed cases (pinned reference source SHA256
 //! 38d78b4beaa50348e83cb70c065a0dc7af17534398a05292f8e1891ecc77e41e).
-//! Cases below are copied from the authenticated probe, not reconstructed from inventory keys.
+//! Operand corrections use GNU coreutils 8.32 for the same original scripts.
 use flint_core::error::ErrorCode;
 use flint_runtime::{ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions};
 use std::collections::BTreeMap;
@@ -24,7 +24,15 @@ async fn probe_run(batch: &str, cases: Vec<ProbeCase>) {
         let result = host.runtime().execute(ExecutionRequest { script: case.script.clone(), cwd: root.path().into(), state_root: state.path().into(), environment: BTreeMap::new(), limits: ExecutionLimits::default(), correlation: BTreeMap::new() }).await.unwrap();
         // No external fallback; all of the reference heads are owned.
         assert!(!result.evidence.iter().any(|e| e.kind == "capability_resolution"), "{} external routing", case.id);
-        for (p,b) in &case.files { assert_eq!(std::fs::read(root.path().join(p)).unwrap(), b.as_bytes(), "{} modified fixture {}", case.id,p); }
+        for (p, b) in &case.files {
+            let expected = if case.script == "uniq u1.txt u2.txt" && p == "u2.txt" {
+                "a\nb\nc\n"
+            } else {
+                b.as_str()
+            };
+            assert_eq!(std::fs::read(root.path().join(p)).unwrap(), expected.as_bytes(),
+                "{} modified fixture {}", case.id, p);
+        }
         println!("{}", serde_json::json!({"batch":batch,"id":case.id,"script":case.script,"outcome":result.outcome,"status":result.shell_exit_code,"stdout":String::from_utf8_lossy(&result.stdout.retained),"stderr":String::from_utf8_lossy(&result.stderr.retained),"error":result.runtime_error,"evidence":result.evidence}));
         match case.expect {
             ProbeExpect::Ok { status, stdout, stderr } => {
@@ -91,12 +99,12 @@ async fn probe_run(batch: &str, cases: Vec<ProbeCase>) {
                 probe_ok(0, "", "")),
             probe("c34_head_devstdin_operand", "printf 'z\\n' | head -n 1 /dev/stdin", &[],
                 probe_ok(0, "z\n", "")),
-            probe("c34_head_multifile_refused", "head lines5.txt short.txt",
+            probe("c34_head_multifile", "head lines5.txt short.txt",
                 &[("lines5.txt", l5), ("short.txt", short)],
-                probe_error("head/tail with multiple files")),
-            probe("c34_tail_multifile_refused", "tail lines5.txt short.txt",
+                probe_ok(0, "==> lines5.txt <==\none\ntwo\nthree\nfour\nfive\n\n==> short.txt <==\na\nb\n", "")),
+            probe("c34_tail_multifile", "tail lines5.txt short.txt",
                 &[("lines5.txt", l5), ("short.txt", short)],
-                probe_error("head/tail with multiple files")),
+                probe_ok(0, "==> lines5.txt <==\none\ntwo\nthree\nfour\nfive\n\n==> short.txt <==\na\nb\n", "")),
             probe("c34_head_missing", "head nope.txt", &[],
                 probe_ok(1, "", "head: cannot open 'nope.txt' for reading: No such file or directory\n")),
             probe("c34_tail_missing", "tail nope.txt", &[],
@@ -206,9 +214,9 @@ async fn probe_run(batch: &str, cases: Vec<ProbeCase>) {
                 probe_ok(2, "", "sort: cannot read: nope.txt: No such file or directory\n")),
             probe("c36_sort_dir", "mkdir sub; sort sub", &[],
                 probe_ok(2, "", "sort: read failed: sub: Is a directory\n")),
-            probe("c36_sort_multifile_refused", "sort s1.txt s2.txt",
+            probe("c36_sort_multifile", "sort s1.txt s2.txt",
                 &[("s1.txt", s1), ("s2.txt", s2)],
-                probe_error("sort with multiple files")),
+                probe_ok(0, "apple\nbanana\ncat\ncherry\ndog\n", "")),
             probe("c36_sort_output_flag_refused", "sort -o out.txt s1.txt", &[("s1.txt", s1)],
                 probe_error("sort flag -o")),
             probe("c36_sort_whole_field_key", "sort -k 1 s1.txt", &[("s1.txt", s1)],
@@ -235,9 +243,9 @@ async fn probe_run(batch: &str, cases: Vec<ProbeCase>) {
                 probe_ok(0, "", "")),
             probe("c36_sort_uniq_pipe", "printf 'b\\nb\\na\\n' | sort | uniq", &[],
                 probe_ok(0, "a\nb\n", "")),
-            probe("c36_uniq_multifile_refused", "uniq u1.txt u2.txt",
+            probe("c36_uniq_multifile", "uniq u1.txt u2.txt",
                 &[("u1.txt", u1), ("u2.txt", u2)],
-                probe_error("uniq with output files")),
+                probe_ok(0, "", "")),
             probe("c36_uniq_unknown_flag", "uniq -f u1.txt", &[("u1.txt", u1)],
                 probe_error("uniq flag -f (supported: -c --count)")),
             probe("c36_uniq_missing", "uniq nope.txt", &[],

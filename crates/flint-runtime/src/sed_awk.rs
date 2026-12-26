@@ -451,6 +451,17 @@ fn range_matches(
 }
 
 pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<Vec<u8>, FlintError> {
+    run_sed_files(plan, &[input], cancel_reason)
+}
+
+/// Execute one continuous sed stream made from separate file operands. Keep
+/// each file's final unterminated record separate while line addresses and
+/// range state continue across file boundaries.
+pub(crate) fn run_sed_files<'a>(
+    plan: &'a SedPlan,
+    inputs: &[&[u8]],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+) -> Result<Vec<u8>, FlintError> {
     let mut regexes = SedRegexes::new();
     let mut replacements = Vec::with_capacity(plan.clauses.len());
     for clause in &plan.clauses {
@@ -484,7 +495,9 @@ pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8], cancel_reason: Option
         replacements.push(replacement);
     }
 
-    let records = input.split_inclusive(|byte| *byte == b'\n');
+    let records = inputs
+        .iter()
+        .flat_map(|input| input.split_inclusive(|byte| *byte == b'\n'));
     let mut total = 0;
     for _ in records.clone() {
         crate::api::check_cancellation(cancel_reason)?;
@@ -689,6 +702,7 @@ pub(crate) enum AwkExpr {
     LastField,
     Length,
     Nr,
+    Fnr,
     Nf,
     Filename,
     Num(f64),
@@ -714,6 +728,7 @@ pub(crate) struct AwkRecord<'a> {
     pub line: &'a str,
     pub fields: Vec<String>,
     pub nr: usize,
+    pub fnr: usize,
     pub filename: &'a str,
 }
 
@@ -1192,7 +1207,8 @@ impl AwkParser {
     fn parse_primary(&mut self) -> Result<AwkExpr, FlintError> {
         let token = self.next().ok_or_else(|| awk_unsupported(&self.program))?;
         match token.as_str() {
-            "NR" | "FNR" => Ok(AwkExpr::Nr),
+            "NR" => Ok(AwkExpr::Nr),
+            "FNR" => Ok(AwkExpr::Fnr),
             "length" => Ok(AwkExpr::Length),
             "BEGIN" | "END" | "print" => Err(awk_unsupported(&self.program)),
             "NF" => Ok(AwkExpr::Nf),
@@ -1267,6 +1283,7 @@ fn eval_expr(
             AwkValue::Num(record.map_or(0, |record| record.line.chars().count()) as f64)
         }
         AwkExpr::Nr => AwkValue::Num(record.map(|r| r.nr).unwrap_or(0) as f64),
+        AwkExpr::Fnr => AwkValue::Num(record.map(|r| r.fnr).unwrap_or(0) as f64),
         AwkExpr::Nf => AwkValue::Num(record.map(|r| r.fields.len()).unwrap_or(0) as f64),
         AwkExpr::Filename => {
             AwkValue::Str(record.map(|r| r.filename.to_string()).unwrap_or_default())
@@ -1382,70 +1399,74 @@ pub(crate) fn split_awk_fields(line: &str, separator: Option<char>) -> Vec<Strin
     }
 }
 
-/// Execute the parsed rules over the input lines. `filename` is the operand
-/// as written, or `-` when the input came from stdin (the executed
-/// FILENAME-is-'-'-for-stdin contract).
+/// Execute the parsed rules over ordered files. Program state and NR span the
+/// complete invocation; FNR restarts for each input, and BEGIN/END each run
+/// once. `-` is used as the filename for stdin.
 pub(crate) fn run_awk(
     rules: &[AwkRule],
-    input: &str,
-    filename: &str,
+    inputs: &[(String, String)],
     separator: Option<char>,
     cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+    execute_end: bool,
 ) -> Result<String, FlintError> {
     let mut output = String::new();
     let mut vars = std::collections::BTreeMap::new();
-    let mut lines = Vec::new();
-    for line in input.split('\n') {
-        crate::api::check_cancellation(cancel_reason)?;
-        lines.push(line);
-    }
-    if lines.last().is_some_and(|last| last.is_empty()) {
-        lines.pop();
-    }
     // BEGIN blocks run before any record.
     for rule in rules {
         if let AwkRule::Begin(stmts) = rule {
             run_stmts(stmts, None, &mut vars, &mut output);
         }
     }
-    let total = lines.len();
-    for (index, line) in lines.iter().enumerate() {
-        crate::api::check_cancellation(cancel_reason)?;
-        let nr = index + 1;
-        let fields = split_awk_fields(line, separator);
-        let record = AwkRecord {
-            line,
-            fields,
-            nr,
-            filename,
-        };
-        for rule in rules {
-            if let AwkRule::PerRecord { pattern, action } = rule {
-                let matches = match pattern {
-                    Some(expr) => eval_expr(expr, Some(&record), &mut vars).truthy(),
-                    None => true,
-                };
-                if matches {
-                    match action {
-                        Some(stmts) => run_stmts(stmts, Some(&record), &mut vars, &mut output),
-                        None => output.push_str(&format!("{}\n", record.line)),
+    let mut total = 0usize;
+    let mut last_line = "";
+    let mut last_filename = inputs.last().map_or("-", |(filename, _)| filename.as_str());
+    let mut last_fnr = 0usize;
+    for (filename, input) in inputs {
+        last_filename = filename;
+        last_fnr = 0;
+        for (index, line) in input.split_terminator('\n').enumerate() {
+            crate::api::check_cancellation(cancel_reason)?;
+            total += 1;
+            last_fnr = index + 1;
+            last_line = line;
+            let fields = split_awk_fields(line, separator);
+            let record = AwkRecord {
+                line,
+                fields,
+                nr: total,
+                fnr: last_fnr,
+                filename,
+            };
+            for rule in rules {
+                if let AwkRule::PerRecord { pattern, action } = rule {
+                    let matches = match pattern {
+                        Some(expr) => eval_expr(expr, Some(&record), &mut vars).truthy(),
+                        None => true,
+                    };
+                    if matches {
+                        match action {
+                            Some(stmts) => run_stmts(stmts, Some(&record), &mut vars, &mut output),
+                            None => output.push_str(&format!("{}\n", record.line)),
+                        }
                     }
                 }
             }
         }
     }
     // END blocks run after all records; $0/NR/fields hold the LAST record.
-    let last = lines.last().copied().unwrap_or("");
-    let last_fields = split_awk_fields(last, separator);
+    let last_fields = split_awk_fields(last_line, separator);
     let end_record = AwkRecord {
-        line: last,
+        line: last_line,
         fields: last_fields,
         nr: total,
-        filename,
+        fnr: last_fnr,
+        filename: last_filename,
     };
-    for rule in rules {
-        if let AwkRule::End(stmts) = rule {
-            run_stmts(stmts, Some(&end_record), &mut vars, &mut output);
+    if execute_end {
+        for rule in rules {
+            if let AwkRule::End(stmts) = rule {
+                run_stmts(stmts, Some(&end_record), &mut vars, &mut output);
+            }
         }
     }
     Ok(output)
@@ -1510,7 +1531,7 @@ fn run_stmts(
 pub(crate) struct SedInvocation {
     pub plan: SedPlan,
     pub has_program: bool,
-    pub file: Option<String>,
+    pub files: Vec<String>,
 }
 
 /// A parsed `awk` command line: rules plus operand presence.
@@ -1518,8 +1539,16 @@ pub(crate) struct SedInvocation {
 pub(crate) struct AwkInvocation {
     pub rules: Vec<AwkRule>,
     pub has_program: bool,
-    pub file: Option<String>,
+    pub files: Vec<String>,
     pub separator: Option<char>,
+}
+
+impl AwkInvocation {
+    /// A BEGIN-only program does not open any input files. Keep effect
+    /// declaration and execution on the same interpretation.
+    pub(crate) fn reads_input(&self) -> bool {
+        self.rules.iter().any(|rule| !matches!(rule, AwkRule::Begin(_)))
+    }
 }
 
 /// The executed flag guard: -n/--quiet/--silent and -i/--in-place (with
@@ -1530,9 +1559,14 @@ pub(crate) fn parse_sed_args(args: &[String]) -> Result<SedInvocation, FlintErro
     let mut in_place = false;
     let mut backup_suffix = String::new();
     let mut program: Option<String> = None;
-    let mut file: Option<String> = None;
+    let mut files = Vec::new();
+    let mut options = true;
     for arg in args {
-        if arg == "-n" || arg == "--quiet" || arg == "--silent" {
+        if options && arg == "--" {
+            options = false;
+        } else if !options || arg == "-" {
+            if program.is_none() { program = Some(arg.clone()); } else { files.push(arg.clone()); }
+        } else if arg == "-n" || arg == "--quiet" || arg == "--silent" {
             quiet = true;
         } else if arg == "-i" || arg == "--in-place" {
             in_place = true;
@@ -1552,12 +1586,8 @@ pub(crate) fn parse_sed_args(args: &[String]) -> Result<SedInvocation, FlintErro
             )));
         } else if program.is_none() {
             program = Some(arg.clone());
-        } else if file.is_none() {
-            file = Some(arg.clone());
         } else {
-            return Err(unsupported(
-                "Flint does not support sed with multiple files; rewrite using the supported batch-shell subset".to_string(),
-            ));
+            files.push(arg.clone());
         }
     }
     let mut plan = SedPlan {
@@ -1574,21 +1604,26 @@ pub(crate) fn parse_sed_args(args: &[String]) -> Result<SedInvocation, FlintErro
     Ok(SedInvocation {
         plan,
         has_program,
-        file,
+        files,
     })
 }
 
 /// awk has NO flag guard: `-F` (attached or paired) sets the field
 /// separator, every other leading-dash token is silently skipped, and the
-/// remaining operands are PROGRAM then at most one FILE.
+/// remaining operands are PROGRAM followed by input files.
 pub(crate) fn parse_awk_args(args: &[String]) -> Result<AwkInvocation, FlintError> {
     let mut separator: Option<char> = None;
     let mut program: Option<String> = None;
-    let mut file: Option<String> = None;
+    let mut files = Vec::new();
+    let mut options = true;
     let mut index = 0usize;
     while index < args.len() {
         let arg = &args[index];
-        if arg == "-F" {
+        if options && arg == "--" {
+            options = false;
+        } else if !options {
+            if program.is_none() { program = Some(arg.clone()); } else { files.push(arg.clone()); }
+        } else if arg == "-F" {
             // Paired spelling: the next token is the separator value.
             index += 1;
             if index < args.len() {
@@ -1600,12 +1635,8 @@ pub(crate) fn parse_awk_args(args: &[String]) -> Result<AwkInvocation, FlintErro
             // Silently skipped (the executed --quack and -v rows).
         } else if program.is_none() {
             program = Some(arg.clone());
-        } else if file.is_none() {
-            file = Some(arg.clone());
         } else {
-            return Err(unsupported(
-                "Flint does not support awk with multiple files; rewrite using the supported batch-shell subset".to_string(),
-            ));
+            files.push(arg.clone());
         }
         index += 1;
     }
@@ -1617,7 +1648,7 @@ pub(crate) fn parse_awk_args(args: &[String]) -> Result<AwkInvocation, FlintErro
     Ok(AwkInvocation {
         rules,
         has_program,
-        file,
+        files,
         separator,
     })
 }

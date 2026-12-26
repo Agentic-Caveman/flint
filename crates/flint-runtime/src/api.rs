@@ -1877,6 +1877,119 @@ async fn execute_request(
                             filesystem.permit_effect(kind, &path);
                         }
                     }
+                    // `uniq INPUT OUTPUT` can name two hard links to one
+                    // file. GNU truncates that shared file object. Flint's
+                    // broker publishes writes by path, so when the two
+                    // authorized spellings resolve to one object, separately
+                    // authorize the input spelling before clearing both
+                    // supplied names. This avoids mutating an unmentioned
+                    // outside hard-link alias through an in-workspace output.
+                    if name == "uniq" {
+                        if let Some(plan) = effects.uniq_plan.as_ref() {
+                            if let [input_path, output_path] = plan.paths.as_slice() {
+                                let pseudo = |path: &str| {
+                                    matches!(path, "-" | "/dev/stdin" | "/dev/null")
+                                };
+                                if !pseudo(input_path)
+                                    && !pseudo(output_path)
+                                    && input_path != output_path
+                                {
+                                    let aliases = match filesystem.same_read_write_file(
+                                        &pipeline_cwd,
+                                        Path::new(input_path),
+                                        Path::new(output_path),
+                                    ) {
+                                        Ok(aliases) => aliases,
+                                        Err(error)
+                                            if matches!(
+                                                error.io_failure,
+                                                Some(
+                                                    flint_core::IoFailure::NotFound
+                                                        | flint_core::IoFailure::NotADirectory
+                                                )
+                                            ) => false,
+                                        Err(error) => {
+                                            return Ok(failed_result_with_evidence(
+                                                id,
+                                                interruption_outcome(
+                                                    &error,
+                                                    ExecutionOutcome::Failed,
+                                                ),
+                                                error,
+                                                &request.limits,
+                                                evidence,
+                                            )
+                                            .into());
+                                        }
+                                    };
+                                    if aliases {
+                                        let authorization = AuthorizationRequest::FileWrite {
+                                            execution_id: id.clone(),
+                                            path: filesystem.lexical(
+                                                &pipeline_cwd,
+                                                Path::new(input_path),
+                                            ),
+                                        };
+                                        let permitted = permitted_effect(&authorization);
+                                        let decision = services
+                                            .policy
+                                            .evaluate(authorization)
+                                            .await
+                                            .map_err(host_error)?;
+                                        record_evidence(
+                                            &services,
+                                            &events,
+                                            &mut evidence,
+                                            budget,
+                                            &operation,
+                                            EvidenceEvent {
+                                                execution_id: id.clone(),
+                                                sequence: 0,
+                                                kind: "authorization_decision".into(),
+                                                fields: BTreeMap::from([
+                                                    (
+                                                        "command".into(),
+                                                        serde_json::Value::String(name.clone()),
+                                                    ),
+                                                    (
+                                                        "decision".into(),
+                                                        serde_json::Value::String(
+                                                            policy_decision_name(&decision).into(),
+                                                        ),
+                                                    ),
+                                                ]),
+                                            },
+                                        )
+                                        .await?;
+                                        if let PolicyDecision::Deny {
+                                            code,
+                                            reason,
+                                            steer,
+                                        } = decision
+                                        {
+                                            let mut error =
+                                                FlintError::new(code, reason).construct("builtin");
+                                            if let Some(steer) = steer {
+                                                error = error.with_steer(steer);
+                                            }
+                                            return Ok(failed_result_with_evidence(
+                                                id,
+                                                ExecutionOutcome::Denied,
+                                                error,
+                                                &request.limits,
+                                                evidence,
+                                            )
+                                            .into());
+                                        }
+                                        if let Some((kind, path)) = permitted {
+                                            filesystem.permit_effect(kind, &path);
+                                        }
+                                        effects.writes.push(input_path.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Err(refusal) = prepare_transfer_paths(
                         &name,
                         &mut effects,

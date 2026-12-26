@@ -638,6 +638,26 @@ impl FileSystem {
         Ok(target)
     }
 
+    /// Compare an authorized input and authorized output by filesystem
+    /// identity. This catches hard-link aliases as well as spelling and
+    /// symlink aliases without granting either effect implicitly.
+    pub(crate) fn same_read_write_file(
+        &self,
+        cwd: &Path,
+        input: &Path,
+        output: &Path,
+    ) -> Result<bool, FlintError> {
+        let input = self.resolve_existing(cwd, input, EffectKind::Read)?;
+        let output = self.resolve_for_create(cwd, output, EffectKind::Write)?;
+        let input_identity = output_file_identity(&input).map_err(io_error)?;
+        let output_identity = match output_file_identity(&output) {
+            Ok(identity) => identity,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(io_error(error)),
+        };
+        Ok(input_identity == output_identity)
+    }
+
     /// Source through the same authorized read view as file builtins. Bind
     /// each invocation's bytes to its own checked open object, not a later
     /// path lookup or the identity or contents of an earlier inclusion.
@@ -709,6 +729,15 @@ impl FileSystem {
             }
             bytes.extend_from_slice(&chunk[..n]);
         }
+    }
+
+    /// Open the same authorized, redirect-aware source as ordinary reads.
+    pub(crate) fn open_operand(&self, cwd: &Path, path: &Path) -> Result<Option<fs::File>, FlintError> {
+        let Some(target) = self.read_source(cwd, path)? else { return Ok(None); };
+        if fs::metadata(&target).map_err(io_error)?.is_dir() {
+            return Err(io_error(io::Error::from(io::ErrorKind::IsADirectory)));
+        }
+        fs::File::open(&target).map(Some).map_err(|e| io_error_for_path(&target, e))
     }
 
     fn read_source(&self, cwd: &Path, path: &Path) -> Result<Option<PathBuf>, FlintError> {

@@ -3,7 +3,7 @@
 //!
 //! Two CD contracts are asserted here that are easy to lose:
 //!   * `diff`/`cut`/`tr` unknown-flag and bad-class refusals carry
-//!     `construct = None`, while `cut with multiple files` and `tee`'s flag
+//!     `construct = None`, while `tee`'s flag
 //!     rejection carry a construct through the shared rejector.
 //!   * `tee` writes are real filesystem effects, asserted by reading the
 //!     targets back after execution.
@@ -518,11 +518,11 @@ async fn c41_cut_probe_matrix() {
             plain("cut supports -d -f -c -s; got -x"),
         )
         .files(&[("d.txt", "x,y\n")]),
-        // This one DOES carry a construct, unlike the flag refusal above.
+        // The historical refusal is superseded by GNU coreutils 8.32 multi-file behavior.
         case(
-            "c41_cut_multifile_refused",
+            "c41_cut_multifile",
             "cut -f1 d.txt d2.txt",
-            refusal("cut with multiple files"),
+            ok(0, "x,y\np,q\n", ""),
         )
         .files(&[("d.txt", "x,y\n"), ("d2.txt", "p,q\n")]),
         case(

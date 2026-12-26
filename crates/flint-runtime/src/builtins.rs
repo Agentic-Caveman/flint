@@ -555,9 +555,6 @@ pub(crate) struct HeadTailPlan {
     pub(crate) count: SliceCount,
     pub(crate) bytes_mode: bool,
     pub(crate) paths: Vec<String>,
-    /// Set for a refused argv. Deferred to execution so every operand is still
-    /// declared as a read and authorized first (D-17).
-    pub(crate) refusal: Option<String>,
 }
 
 /// The filesystem reads a list of C44 text inputs implies.
@@ -1072,8 +1069,6 @@ pub(crate) struct WcPlan {
 pub(crate) struct SortPlan {
     pub(crate) order: sort_keys::Options,
     pub(crate) paths: Vec<String>,
-    /// See HeadTailPlan::refusal.
-    pub(crate) refusal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1425,20 +1420,13 @@ pub(crate) fn interpret_builtin_effects_with_shell(
             effects.cat_plan = Some(plan);
         }
         "head" | "tail" => {
-            let mut plan = text_coreutils::parse_head_tail(name, args)?;
-            // Every real operand is declared as a read BEFORE the
-            // multi-operand refusal, so authorization runs first and a
-            // denied operand outranks the refusal (D-17). The refusal
-            // itself is deferred to execution, which reads no bytes.
+            let plan = text_coreutils::parse_head_tail(name, args)?;
             effects.reads.extend(
                 plan.paths
                     .iter()
                     .filter(|p| text_coreutils::real_path(p))
                     .cloned(),
             );
-            if plan.paths.len() > 1 {
-                plan.refusal = Some("head/tail with multiple files".to_string());
-            }
             effects.head_tail_plan = Some(plan);
         }
         "nl" => {
@@ -1621,36 +1609,24 @@ pub(crate) fn interpret_builtin_effects_with_shell(
             effects.du_plan = Some(plan);
         }
         "sort" => {
-            let mut plan = text_coreutils::parse_sort(args)?;
-            // Every real operand is declared as a read BEFORE the
-            // multi-operand refusal, so authorization runs first and a
-            // denied operand outranks the refusal (D-17). The refusal
-            // itself is deferred to execution, which reads no bytes.
+            let plan = text_coreutils::parse_sort(args)?;
             effects.reads.extend(
                 plan.paths
                     .iter()
                     .filter(|p| text_coreutils::real_path(p))
                     .cloned(),
             );
-            if plan.paths.len() > 1 {
-                plan.refusal = Some("sort with multiple files".to_string());
-            }
             effects.sort_plan = Some(plan);
         }
         "uniq" => {
-            let mut plan = text_coreutils::parse_uniq(args)?;
-            // Every real operand is declared as a read BEFORE the
-            // multi-operand refusal, so authorization runs first and a
-            // denied operand outranks the refusal (D-17). The refusal
-            // itself is deferred to execution, which reads no bytes.
-            effects.reads.extend(
-                plan.paths
-                    .iter()
-                    .filter(|p| text_coreutils::real_path(p))
-                    .cloned(),
-            );
-            if plan.paths.len() > 1 {
-                plan.refusal = Some("uniq with output files".to_string());
+            let plan = text_coreutils::parse_uniq(args)?;
+            if plan.paths.len() <= 2 {
+                if let Some(input) = plan.paths.first().filter(|p| text_coreutils::real_path(p)) {
+                    effects.reads.push(input.clone());
+                }
+                if let Some(output) = plan.paths.get(1).filter(|p| text_coreutils::real_path(p)) {
+                    effects.writes.push(output.clone());
+                }
             }
             effects.uniq_plan = Some(plan);
         }
@@ -1849,11 +1825,15 @@ pub(crate) fn interpret_builtin_effects_with_shell(
         // execution.
         "sed" => {
             let invocation = sed_awk::parse_sed_args(args)?;
-            if let Some(file) = &invocation.file {
-                effects.reads.push(file.clone());
-            }
+            effects.reads.extend(
+                invocation
+                    .files
+                    .iter()
+                    .filter(|file| text_coreutils::real_path(file))
+                    .cloned(),
+            );
             if invocation.plan.in_place {
-                if let Some(file) = &invocation.file {
+                for file in &invocation.files {
                     effects.writes.push(file.clone());
                     if !invocation.plan.backup_suffix.is_empty() {
                         effects
@@ -1868,8 +1848,14 @@ pub(crate) fn interpret_builtin_effects_with_shell(
         // receipt confirmed a redirection program refuses and writes nothing.
         "awk" => {
             let invocation = sed_awk::parse_awk_args(args)?;
-            if let Some(file) = &invocation.file {
-                effects.reads.push(file.clone());
+            if invocation.reads_input() {
+                effects.reads.extend(
+                    invocation
+                        .files
+                        .iter()
+                        .filter(|file| text_coreutils::real_path(file))
+                        .cloned(),
+                );
             }
             effects.awk_plan = Some(invocation);
         }
@@ -3706,6 +3692,8 @@ pub(crate) fn run_builtin_with_output_budget(
             filesystem,
             cwd,
             input,
+            effects.stdin_is_file,
+            output_budget,
             cancel_reason,
         ),
         "nl" => {
@@ -3781,7 +3769,7 @@ pub(crate) fn run_builtin_with_output_budget(
         ),
         "cut" => {
             let plan = effects.cut_plan.as_ref().expect("cut interpretation");
-            text_coreutils::cut(plan, filesystem, cwd, input, cancel_reason)
+            text_coreutils::cut(plan, filesystem, cwd, input, cancel_reason, output_budget)
         }
         "tr" => {
             let plan = effects.tr_plan.as_ref().expect("tr interpretation");
@@ -3823,6 +3811,7 @@ pub(crate) fn run_builtin_with_output_budget(
             cwd,
             input,
             cancel_reason,
+            output_budget,
         ),
         "uniq" => text_coreutils::uniq(
             effects.uniq_plan.as_ref().expect("uniq interpretation"),
@@ -3830,6 +3819,7 @@ pub(crate) fn run_builtin_with_output_budget(
             cwd,
             input,
             cancel_reason,
+            output_budget,
         ),
         "grep" | "findstr" => {
             let plan = effects.grep_plan.as_ref().expect("grep interpretation");
@@ -4812,75 +4802,141 @@ pub(crate) fn run_builtin_with_output_budget(
                     cwd,
                 ));
             }
-            if invocation.plan.in_place && invocation.file.is_none() {
+            if invocation.plan.in_place && invocation.files.is_empty() {
                 return Ok(output_with_stderr(
                     b"sed: -i requires a file operand\n".to_vec(),
                     1,
                     cwd,
                 ));
             }
-            let input_bytes = match text_coreutils::read_input(
-                filesystem,
-                cwd,
-                invocation.file.as_deref(),
-                input,
-            )? {
-                Ok(bytes) => bytes,
-                Err(OperandFailure::IsDirectory) if invocation.plan.in_place => {
-                    let file = invocation.file.as_deref().expect("in-place file");
-                    return Ok(output_with_stderr(
-                        format!("sed: couldn't edit {file}: not a regular file\n").into_bytes(),
-                        4,
-                        cwd,
-                    ));
-                }
-                Err(failure) => {
-                    let file = invocation.file.as_deref().unwrap_or("-");
-                    let (action, status) = if matches!(
-                        failure,
-                        OperandFailure::Missing
-                            | OperandFailure::NotADirectory
-                            | OperandFailure::PermissionDenied
-                    ) {
-                        ("can't read", 2)
-                    } else {
-                        ("read error on", 4)
-                    };
-                    return Ok(output_with_stderr(
-                        format!("sed: {action} {file}: {}\n", failure.reason()).into_bytes(),
-                        status,
-                        cwd,
-                    ));
-                }
-            };
-            let result = sed_awk::run_sed(&invocation.plan, &input_bytes, cancel_reason)?;
             if invocation.plan.in_place {
-                let file = invocation.file.as_ref().expect("checked above");
                 let mut mutations = Vec::new();
-                if !invocation.plan.backup_suffix.is_empty() {
-                    let backup = format!("{file}{}", invocation.plan.backup_suffix);
-                    mutations.push(filesystem.write(
+                let mut stderr = Vec::new();
+                let mut code = 0;
+                let mut stdin_used = false;
+                for file in &invocation.files {
+                    check_cancellation(cancel_reason)?;
+                    let file_is_stdin = matches!(file.as_str(), "-" | "/dev/stdin");
+                    let file_input = if file_is_stdin && std::mem::replace(&mut stdin_used, true) {
+                        &[][..]
+                    } else if file_is_stdin {
+                        input
+                    } else {
+                        &[][..]
+                    };
+                    let input_bytes = match text_coreutils::read_input_interruptible(
+                        filesystem,
                         cwd,
-                        Path::new(&backup),
-                        &input_bytes,
-                        false,
-                    )?);
-                }
-                match filesystem.write(cwd, Path::new(file), &result, false) {
-                    Ok(path) => mutations.push(path),
-                    Err(mut error) => {
-                        if !mutations.is_empty() {
-                            error.partial_mutations.extend(mutations);
-                            error.cleanup_complete = Some(false);
+                        Some(file),
+                        file_input,
+                        cancel_reason,
+                    )? {
+                        Ok(bytes) => bytes,
+                        Err(OperandFailure::IsDirectory) => {
+                            code = code.max(4);
+                            stderr.extend_from_slice(
+                                format!("sed: couldn't edit {file}: not a regular file\n").as_bytes(),
+                            );
+                            break;
                         }
-                        return Err(error);
+                        Err(failure) => {
+                            let (action, status) = if matches!(
+                                failure,
+                                OperandFailure::Missing
+                                    | OperandFailure::NotADirectory
+                                    | OperandFailure::PermissionDenied
+                            ) {
+                                ("can't read", 2)
+                            } else {
+                                ("read error on", 4)
+                            };
+                            code = code.max(status);
+                            stderr.extend_from_slice(
+                                format!("sed: {action} {file}: {}\n", failure.reason()).as_bytes(),
+                            );
+                            continue;
+                        }
+                    };
+                    let result = sed_awk::run_sed(&invocation.plan, &input_bytes, cancel_reason)?;
+                    if !invocation.plan.backup_suffix.is_empty() {
+                        let backup = format!("{file}{}", invocation.plan.backup_suffix);
+                        match filesystem.write(cwd, Path::new(&backup), &input_bytes, false) {
+                            Ok(path) => mutations.push(path),
+                            Err(mut error) => {
+                                error.partial_mutations.extend(mutations);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    match filesystem.write(cwd, Path::new(file), &result, false) {
+                        Ok(path) => mutations.push(path),
+                        Err(mut error) => {
+                            error.partial_mutations.extend(mutations);
+                            return Err(error);
+                        }
                     }
                 }
-                let mut completed = output(Vec::new(), 0, cwd);
+                let mut completed = output(Vec::new(), code, cwd);
+                completed.stderr = stderr;
                 completed.mutations = mutations;
                 Ok(completed)
             } else {
-                Ok(output(result, 0, cwd))
+                let files: Vec<Option<&str>> = if invocation.files.is_empty() {
+                    vec![None]
+                } else {
+                    invocation.files.iter().map(|file| Some(file.as_str())).collect()
+                };
+                let mut streams = Vec::new();
+                let mut stderr = Vec::new();
+                let mut code = 0;
+                let mut stdin_used = false;
+                for file in files {
+                    check_cancellation(cancel_reason)?;
+                    let file_is_stdin = file.is_none_or(|file| matches!(file, "-" | "/dev/stdin"));
+                    let file_input = if file_is_stdin && std::mem::replace(&mut stdin_used, true) {
+                        &[][..]
+                    } else if file_is_stdin {
+                        input
+                    } else {
+                        &[][..]
+                    };
+                    let bytes = match text_coreutils::read_input_interruptible(
+                        filesystem,
+                        cwd,
+                        file,
+                        file_input,
+                        cancel_reason,
+                    )? {
+                        Ok(bytes) => bytes,
+                        Err(failure) => {
+                            let name = file.unwrap_or("-");
+                            let (action, status) = if matches!(
+                                failure,
+                                OperandFailure::Missing
+                                    | OperandFailure::NotADirectory
+                                    | OperandFailure::PermissionDenied
+                            ) {
+                                ("can't read", 2)
+                            } else {
+                                ("read error on", 4)
+                            };
+                            code = code.max(status);
+                            stderr.extend_from_slice(
+                                format!("sed: {action} {name}: {}\n", failure.reason()).as_bytes(),
+                            );
+                            if status == 4 {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    streams.push(bytes);
+                }
+                let stream_refs: Vec<&[u8]> = streams.iter().map(Vec::as_slice).collect();
+                let result = sed_awk::run_sed_files(&invocation.plan, &stream_refs, cancel_reason)?;
+                let mut completed = output(result, code, cwd);
+                completed.stderr = stderr;
+                Ok(completed)
             }
         }
         "awk" => {
@@ -4896,24 +4952,69 @@ pub(crate) fn run_builtin_with_output_budget(
                     cwd,
                 ));
             }
-            let (input_bytes, filename): (Vec<u8>, String) = match &invocation.file {
-                Some(file) => match filesystem.read(cwd, Path::new(file)) {
-                    Ok(bytes) => (bytes, file.clone()),
-                    Err(error) if error.io_failure.is_some() => {
-                        return Ok(output_with_stderr(
-                            format!("awk: fatal: cannot open file `{file}' for reading: No such file or directory\n").into_bytes(),
-                            2,
-                            cwd,
-                        ));
-                    }
-                    Err(error) => return Err(error),
-                },
-                None => (input.to_vec(), "-".to_string()),
+            let files: Vec<Option<&str>> = if !invocation.reads_input() {
+                Vec::new()
+            } else if invocation.files.is_empty() {
+                vec![None]
+            } else {
+                invocation.files.iter().map(|file| Some(file.as_str())).collect()
             };
-            let input = String::from_utf8_lossy(&input_bytes).into_owned();
-            let result =
-                sed_awk::run_awk(&invocation.rules, &input, &filename, invocation.separator, cancel_reason)?;
-            Ok(output(result.into_bytes(), 0, cwd))
+            let mut inputs = Vec::new();
+            let mut stderr = Vec::new();
+            let mut code = 0;
+            let mut fatal_open = false;
+            let mut stdin_used = false;
+            for file in files {
+                check_cancellation(cancel_reason)?;
+                let file_is_stdin = file.is_none_or(|file| matches!(file, "-" | "/dev/stdin"));
+                let file_input = if file_is_stdin && std::mem::replace(&mut stdin_used, true) {
+                    &[][..]
+                } else if file_is_stdin {
+                    input
+                } else {
+                    &[][..]
+                };
+                let bytes = match text_coreutils::read_input_interruptible(
+                    filesystem,
+                    cwd,
+                    file,
+                    file_input,
+                    cancel_reason,
+                )? {
+                    Ok(bytes) => bytes,
+                    Err(OperandFailure::IsDirectory) => {
+                        if let Some(file) = file {
+                            stderr.extend_from_slice(
+                                format!("awk: warning: command line argument `{file}' is a directory: skipped\n").as_bytes(),
+                            );
+                            inputs.push((file.to_string(), String::new()));
+                            continue;
+                        }
+                        unreachable!("stdin is always readable");
+                    }
+                    Err(failure) => {
+                        let file = file.unwrap_or("-");
+                        code = 2;
+                        fatal_open = true;
+                        stderr.extend_from_slice(
+                            format!("awk: fatal: cannot open file `{file}' for reading: {}\n", failure.reason()).as_bytes(),
+                        );
+                        break;
+                    }
+                };
+                let filename = file.unwrap_or("-").to_string();
+                inputs.push((filename, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+            let result = sed_awk::run_awk(
+                &invocation.rules,
+                &inputs,
+                invocation.separator,
+                cancel_reason,
+                !fatal_open,
+            )?;
+            let mut completed = output(result.into_bytes(), code, cwd);
+            completed.stderr = stderr;
+            Ok(completed)
         }
         "which" | "type" => Ok(lookup_command(name, args, cwd, |_| None)),
         "sleep" => run_sleep_interruptible(args, None, cwd, cancel_reason),
@@ -5858,19 +5959,15 @@ mod tests {
         let ls = interpret_builtin_effects("ls", &["--".into(), "-secret".into()]).unwrap();
         assert_eq!(ls.reads, vec!["-secret"]);
         assert_eq!(ls.ls_plan.unwrap().targets, vec!["-secret"]);
-        // C34: multiple operands are refused, but only after BOTH operands
-        // are declared as reads, so an authorization denial still outranks
-        // the refusal. The refusal is deferred to execution (D-17).
+        // C34: every independent operand is declared as a read before native
+        // execution, so an authorization denial cannot be broadened or skipped.
         let effects =
             interpret_builtin_effects("head", &["denied.txt".into(), "allowed.txt".into()])
                 .unwrap();
         assert_eq!(effects.reads, vec!["denied.txt", "allowed.txt"]);
         assert_eq!(
-            effects
-                .head_tail_plan
-                .as_ref()
-                .and_then(|plan| plan.refusal.as_deref()),
-            Some("head/tail with multiple files")
+            effects.head_tail_plan.as_ref().unwrap().paths,
+            vec!["denied.txt", "allowed.txt"]
         );
         assert_eq!(
             interpret_builtin_effects("wc", &["denied.txt".into(), "allowed.txt".into()])

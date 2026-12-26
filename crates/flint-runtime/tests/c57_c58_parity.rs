@@ -373,7 +373,7 @@ async fn c57_sed_rows_match_the_executed_reference() {
         "c57-26",
         "sed 's/one/ONE/' a.txt lines.txt",
         &[("a.txt", A), ("lines.txt", LINES)],
-        Expect::Refusal { message: "Flint does not support sed with multiple files; rewrite using the supported batch-shell subset" },
+        Expect::Ok {status: 0, stdout: "ONE\ntwo\nthree\nL1\nL2\nL3\nL4\nL5\n", stderr: ""},
     )
     .await;
     check(
@@ -562,10 +562,10 @@ async fn c57_sed_relative_in_place_preserves_backup_and_bad_addresses_never_writ
         Expect::Refusal {message: "Flint does not support this sed expression; rewrite using the supported batch-shell subset"}).await;
     assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), initial);
     assert!(!dir.path().join("f.bak").exists());
-    let (dir, _) = check("multi-file-still-refused", "sed -i '2,+1d' f g", &[("f", initial), ("g", initial)],
-        Expect::Refusal {message: "Flint does not support sed with multiple files; rewrite using the supported batch-shell subset"}).await;
+    let (dir, _) = check("multi-file-independent-addresses", "sed -i '2,+1d' f g", &[("f", initial), ("g", initial)],
+        Expect::Ok {status: 0, stdout: "", stderr: ""}).await;
     for name in ["f", "g"] {
-        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), initial);
+        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"1\n");
     }
 }
 
@@ -854,16 +854,15 @@ async fn c58_awk_rows_match_the_executed_reference() {
         },
     )
     .await;
-    // c58-23 OBSERVED: a directory operand is a FATAL open error (status 2),
-    // not the GNU-style skip-with-warning the matrix expected.
+    // GNU Awk 5.4 skips a directory operand with a warning.
     check(
         "c58-23",
         "awk '{print}' sub",
         &[("sub/", b"")],
         Expect::Ok {
-            status: 2,
+            status: 0,
             stdout: "",
-            stderr: "awk: fatal: cannot open file `sub' for reading: No such file or directory\n",
+            stderr: "awk: warning: command line argument `sub' is a directory: skipped\n",
         },
     )
     .await;
@@ -919,7 +918,7 @@ async fn c58_awk_rows_match_the_executed_reference() {
         "c58-29",
         "awk '{print}' records.txt nums.txt",
         &[("records.txt", RECORDS), ("nums.txt", NUMS)],
-        Expect::Refusal { message: "Flint does not support awk with multiple files; rewrite using the supported batch-shell subset" },
+        Expect::Ok {status: 0, stdout: "alpha 12\nbeta 7\ngamma 25\n1\n2\n3\n4\n5\n", stderr: ""},
     )
     .await;
     // c58-30 OBSERVED: `-v n=1` is silently skipped, so `n=1` becomes the
@@ -928,7 +927,7 @@ async fn c58_awk_rows_match_the_executed_reference() {
         "c58-30",
         "awk -v n=1 '{print}' records.txt",
         &[("records.txt", RECORDS)],
-        Expect::Refusal { message: "Flint does not support awk with multiple files; rewrite using the supported batch-shell subset" },
+        Expect::Refusal { message: "Flint does not support awk program 'n=1'; supported: numeric line ranges; per-record patterns and print actions; or stateful rule lists with BEGIN/END, scalar assignment, arithmetic, comparisons, concatenation, and printing; rewrite using the supported batch-shell subset" },
     )
     .await;
     // c58-31 OBSERVED: unknown dash tokens are silently skipped.

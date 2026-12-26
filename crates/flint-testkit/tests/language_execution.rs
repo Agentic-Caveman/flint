@@ -104,11 +104,8 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
     // C34-C36: Code Dweller types an unknown option on the owned text
     // utilities as `unsupported_construct`, not `unsupported_option`, and pins
     // the construct string ("head flag --frobnicate (supported: ...)",
-    // c34_head_unknown_flag). `tail` shares head's guard and construct string
-    // verbatim per c34_tail_multifile_refused; `sort` and `uniq` are pinned the
-    // same way by c36_sort_output_flag_refused, c36_sort_key_flag_refused and
-    // c36_uniq_multifile_refused. `wc` is inferred from the shared flag
-    // parser rather than directly observed, and is flagged for CD to confirm.
+    // c34_head_unknown_flag). Tail shares the same count parser. The
+    // C36 sort and uniq flag cases pin their respective refusal messages.
     // These are still rejected before execution with no side effects; only the
     // error class differs from the sweep below. C38: `ls` joins them on
     // executed evidence -- CD observed ref-c38-06 (ls -R) as

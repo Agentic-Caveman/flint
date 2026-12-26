@@ -659,7 +659,7 @@ const SAFE_RAW_PROVIDER_HEADS = new Set([
 
 const FLINT_BUILTIN_HEADS = new Set([
   "printf", "echo", "pwd", "cd", "cat", "ls", "mkdir", "rm", "cp", "mv", "touch", "head", "tail", "wc",
-  "diff", "du", "sort", "uniq", "grep", "find", "xargs", "test", "sha256sum", "fetch", "tar", "zip",
+  "diff", "du", "sort", "uniq", "cut", "sed", "awk", "grep", "find", "xargs", "test", "sha256sum", "fetch", "tar", "zip",
   "unzip", "true", "false",
 ]);
 
