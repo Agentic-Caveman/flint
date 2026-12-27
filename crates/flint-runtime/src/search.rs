@@ -1,10 +1,16 @@
+use crate::api::check_cancellation;
 use crate::filesystem::FileSystem;
 use flint_core::{ErrorCode, FlintError};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::AtomicU8;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EntryType { File, Directory }
+pub enum EntryType {
+    File,
+    Directory,
+}
 
 struct FindOptions<'a> {
     name: Option<&'a str>,
@@ -12,23 +18,64 @@ struct FindOptions<'a> {
     max_depth: Option<usize>,
 }
 
-pub fn find(filesystem: &FileSystem, cwd: &Path, root: &Path, name: Option<&str>, entry_type: Option<EntryType>, max_depth: Option<usize>) -> Result<Vec<PathBuf>, FlintError> {
+pub fn find(
+    filesystem: &FileSystem,
+    cwd: &Path,
+    root: &Path,
+    name: Option<&str>,
+    entry_type: Option<EntryType>,
+    max_depth: Option<usize>,
+) -> Result<Vec<PathBuf>, FlintError> {
     let root = filesystem.resolve_entry(cwd, root, crate::filesystem::EffectKind::Read)?;
     let mut results = Vec::new();
-    let options = FindOptions { name, entry_type, max_depth };
+    let options = FindOptions {
+        name,
+        entry_type,
+        max_depth,
+    };
     visit(filesystem, cwd, &root, 0, &options, &mut results)?;
-    results.sort_by(|a, b| a.to_string_lossy().as_bytes().cmp(b.to_string_lossy().as_bytes()));
+    results.sort_by(|a, b| {
+        a.to_string_lossy()
+            .as_bytes()
+            .cmp(b.to_string_lossy().as_bytes())
+    });
     Ok(results)
 }
 
-fn visit(filesystem: &FileSystem, cwd: &Path, path: &Path, depth: usize, options: &FindOptions<'_>, results: &mut Vec<PathBuf>) -> Result<(), FlintError> {
+fn visit(
+    filesystem: &FileSystem,
+    cwd: &Path,
+    path: &Path,
+    depth: usize,
+    options: &FindOptions<'_>,
+    results: &mut Vec<PathBuf>,
+) -> Result<(), FlintError> {
     let metadata = filesystem.entry_metadata(cwd, path)?;
     let is_reparse = crate::filesystem::is_reparse_point(&metadata);
-    let type_matches = match options.entry_type { Some(EntryType::File) => metadata.is_file(), Some(EntryType::Directory) => metadata.is_dir(), None => true };
-    let name_matches = options.name.map(|pattern| path.file_name().and_then(|value| value.to_str()).map(|value| wildcard(pattern, value)).unwrap_or(false)).unwrap_or(true);
-    if type_matches && name_matches { results.push(path.to_path_buf()); }
-    if metadata.is_dir() && !is_reparse && options.max_depth.map(|limit| depth < limit).unwrap_or(true) {
-        for child in filesystem.read_dir(cwd, path)? { visit(filesystem, cwd, &child, depth + 1, options, results)?; }
+    let type_matches = match options.entry_type {
+        Some(EntryType::File) => metadata.is_file(),
+        Some(EntryType::Directory) => metadata.is_dir(),
+        None => true,
+    };
+    let name_matches = options
+        .name
+        .map(|pattern| {
+            path.file_name()
+                .and_then(|value| value.to_str())
+                .map(|value| wildcard(pattern, value))
+                .unwrap_or(false)
+        })
+        .unwrap_or(true);
+    if type_matches && name_matches {
+        results.push(path.to_path_buf());
+    }
+    if metadata.is_dir()
+        && !is_reparse
+        && options.max_depth.map(|limit| depth < limit).unwrap_or(true)
+    {
+        for child in filesystem.read_dir(cwd, path)? {
+            visit(filesystem, cwd, &child, depth + 1, options, results)?;
+        }
     }
     Ok(())
 }
@@ -44,6 +91,7 @@ pub(crate) fn grep_files(
     root: &Path,
     exclude_dirs: &[String],
     follow_links: bool,
+    cancel_reason: Option<&AtomicU8>,
 ) -> Result<Vec<(PathBuf, PathBuf)>, FlintError> {
     use crate::filesystem::{is_reparse_point, EffectKind};
 
@@ -51,6 +99,7 @@ pub(crate) fn grep_files(
     let mut active = Vec::new();
     let mut pending = vec![(root.to_path_buf(), PathBuf::new(), false)];
     while let Some((path, relative, leaving)) = pending.pop() {
+        check_cancellation(cancel_reason)?;
         if leaving {
             active.pop();
             continue;
@@ -63,7 +112,11 @@ pub(crate) fn grep_files(
         let (identity, metadata) = if reparse {
             let identity = match filesystem.resolve_existing(cwd, &path, EffectKind::Read) {
                 Ok(identity) if identity.starts_with(filesystem.root()) => identity,
-                Ok(_) | Err(FlintError { code: ErrorCode::IoDenied, .. }) => continue,
+                Ok(_)
+                | Err(FlintError {
+                    code: ErrorCode::IoDenied,
+                    ..
+                }) => continue,
                 Err(error) if error.io_failure == Some(flint_core::IoFailure::NotFound) => continue,
                 Err(error) => return Err(error),
             };
@@ -76,9 +129,14 @@ pub(crate) fn grep_files(
             files.push((identity, relative));
             continue;
         }
-        let name = relative.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        if !metadata.is_dir() || active.contains(&identity)
-            || (!relative.as_os_str().is_empty() && exclude_dirs.iter().any(|pattern| wildcard(pattern, name)))
+        let name = relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if !metadata.is_dir()
+            || active.contains(&identity)
+            || (!relative.as_os_str().is_empty()
+                && exclude_dirs.iter().any(|pattern| wildcard(pattern, name)))
         {
             continue;
         }
@@ -123,15 +181,16 @@ pub(crate) struct GrepSelection<'a> {
 impl<'a> GrepReadWindow<'a> {
     pub fn new(cancel_reason: Option<&'a AtomicU8>) -> Self {
         let page = if cfg!(windows) { 65536 } else { 4096 };
-        Self { page, capacity: 32768usize.div_ceil(page) * page, alignment: page, cancel_reason }
+        Self {
+            page,
+            capacity: 32768usize.div_ceil(page) * page,
+            alignment: page,
+            cancel_reason,
+        }
     }
 
     fn check_cancellation(&self) -> Result<(), FlintError> {
-        match self.cancel_reason.map(|reason| reason.load(Ordering::Acquire)) {
-            Some(1) => Err(FlintError::new(ErrorCode::Cancelled, "execution cancelled")),
-            Some(2) => Err(FlintError::new(ErrorCode::TimedOut, "execution timed out")),
-            _ => Ok(()),
-        }
+        check_cancellation(self.cancel_reason)
     }
 
     fn read_size(&mut self, saved: usize, remaining: Option<usize>, stdin: bool) -> usize {
@@ -150,7 +209,11 @@ impl<'a> GrepReadWindow<'a> {
             self.capacity = capacity;
             // Alignment slack measured for the first 128 KiB MSYS growth.
             self.alignment = if cfg!(windows) && capacity == 2 * self.page {
-                if stdin { 44928 } else { 44912 }
+                if stdin {
+                    44928
+                } else {
+                    44912
+                }
             } else {
                 self.page
             };
@@ -170,7 +233,10 @@ impl<'a> GrepReadWindow<'a> {
         matches: impl Fn(&[u8]) -> bool,
     ) -> Result<GrepSelection<'b>, FlintError> {
         if plan.text_mode && bytes.len() > MAX_GREP_SOURCE {
-            return Err(FlintError::new(ErrorCode::ExecutionFailed, "grep input exceeds 128 MiB"));
+            return Err(FlintError::new(
+                ErrorCode::ExecutionFailed,
+                "grep input exceeds 128 MiB",
+            ));
         }
         for line in bytes.split_inclusive(|byte| *byte == b'\n') {
             self.check_cancellation()?;
@@ -212,7 +278,10 @@ impl<'a> GrepReadWindow<'a> {
             let scan_end = if end == bytes.len() {
                 end
             } else {
-                bytes[consumed..end].iter().rposition(separator).map_or(consumed, |at| consumed + at + 1)
+                bytes[consumed..end]
+                    .iter()
+                    .rposition(separator)
+                    .map_or(consumed, |at| consumed + at + 1)
             };
             let context_checkpoint = result.lines.len();
             for record in bytes[consumed..scan_end].split_inclusive(separator) {
@@ -260,7 +329,14 @@ impl<'a> GrepReadWindow<'a> {
 }
 
 pub fn parse_type(value: &str) -> Result<EntryType, FlintError> {
-    match value { "f" => Ok(EntryType::File), "d" => Ok(EntryType::Directory), _ => Err(FlintError::new(ErrorCode::UnsupportedOption, format!("unsupported find type: {value}"))) }
+    match value {
+        "f" => Ok(EntryType::File),
+        "d" => Ok(EntryType::Directory),
+        _ => Err(FlintError::new(
+            ErrorCode::UnsupportedOption,
+            format!("unsupported find type: {value}"),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -269,17 +345,22 @@ mod tests {
 
     fn grep_plan() -> crate::builtins::GrepPlan {
         crate::builtins::interpret_builtin_effects("grep", &["hit".into()])
-            .unwrap().grep_plan.unwrap()
+            .unwrap()
+            .grep_plan
+            .unwrap()
     }
 
     #[test]
     fn grep_checks_cancellation_between_records() {
         let flag = AtomicU8::new(0);
         let mut reader = GrepReadWindow::new(Some(&flag));
-        let error = reader.select(b"hit\nother\nhit\n", false, true, &grep_plan(), |_| {
-            flag.store(1, Ordering::Release);
-            true
-        }).err().expect("selection must stop at the next record");
+        let error = reader
+            .select(b"hit\nother\nhit\n", false, true, &grep_plan(), |_| {
+                flag.store(1, Ordering::Release);
+                true
+            })
+            .err()
+            .expect("selection must stop at the next record");
         assert_eq!(error.code, ErrorCode::Cancelled);
     }
 
@@ -288,8 +369,10 @@ mod tests {
         let mut bytes = vec![b'x'; MAX_GREP_LINE + 1];
         bytes[..4].copy_from_slice(b"hit\0");
         let mut reader = GrepReadWindow::new(None);
-        let error = reader.select(&bytes, false, true, &grep_plan(), |line| line == b"hit")
-            .err().expect("the physical line exceeds the limit");
+        let error = reader
+            .select(&bytes, false, true, &grep_plan(), |line| line == b"hit")
+            .err()
+            .expect("the physical line exceeds the limit");
         assert_eq!(error.code, ErrorCode::ExecutionFailed);
         assert!(error.message.contains("16 MiB"));
     }

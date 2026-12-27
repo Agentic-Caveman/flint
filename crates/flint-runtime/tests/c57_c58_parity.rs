@@ -373,7 +373,11 @@ async fn c57_sed_rows_match_the_executed_reference() {
         "c57-26",
         "sed 's/one/ONE/' a.txt lines.txt",
         &[("a.txt", A), ("lines.txt", LINES)],
-        Expect::Refusal { message: "Flint does not support sed with multiple files; rewrite using the supported batch-shell subset" },
+        Expect::Ok {
+            status: 0,
+            stdout: "ONE\ntwo\nthree\nL1\nL2\nL3\nL4\nL5\n",
+            stderr: "",
+        },
     )
     .await;
     check(
@@ -519,25 +523,102 @@ async fn c57_sed_v75_in_place_numeric_range_delete_refuses_before_writing() {
 }
 
 #[tokio::test]
-async fn c57_sed_keeps_relative_range_addresses_unsupported() {
-    check(
-        "c57-v75-relative-sed-print-stays-unsupported",
-        "sed -n '2,+3p' f",
-        &[("f", b"1\n2\n3\n4\n5\n6\n")],
-        Expect::Refusal {
-            message: "Flint does not support sed address; rewrite using the supported batch-shell subset",
+async fn c57_sed_relative_second_address_matches_gnu() {
+    for (id, script, stdout) in [
+        ("numeric", "sed -n '2,+3p' f", "2\n3\n4\n5\n"),
+        ("numeric-delete", "sed '2,+3d' f", "1\n6\n"),
+        ("per-clause", "sed -n '2,+2p;3,+0p' f", "2\n3\n3\n4\n"),
+        ("numeric-start-skipped", "sed -n '2d;2,+2p' f", "3\n4\n5\n"),
+        ("end-skipped", "sed -n '3d;/2/,+1p' f", "2\n4\n"),
+        ("absolute-missed-end", "sed -n '3,+0d;/1/,3p' f", "1\n2\n"),
+        ("absolute-missed-start", "sed -n '2,+0d;2,/4/p' f", "3\n4\n"),
+        (
+            "absolute-missed-start-last",
+            "sed -n '2,+0d;2,$p' f",
+            "3\n4\n5\n6\n",
+        ),
+        ("legacy-absolute-only", "sed -n '2d;2,/4/p' f", ""),
+        (
+            "repeat-no-overlap",
+            "sed -n '/[2346]/,+1p' f",
+            "2\n3\n4\n5\n6\n",
+        ),
+        ("last", "sed -n '$,+2p' f", "6\n"),
+        ("empty", "sed -n '2,+0p' empty", ""),
+        ("missing-start", "sed -n '12,+4p' f", ""),
+        ("space", "sed -n '3, + 002 p' f", "3\n4\n5\n"),
+        ("bare-count", "sed -n '3,+p' f", "3\n"),
+        (
+            "unsigned-wrap",
+            "sed -n '3,+18446744073709551615p' f",
+            "3\n4\n",
+        ),
+        (
+            "substitute",
+            "sed '/2/,+2s/[0-9]/X/' f",
+            "1\nX\nX\nX\n5\n6\n",
+        ),
+        ("stream-across-files", "cat f f | sed -n '6,+1p'", "6\n1\n"),
+        ("stdin", "cat f | sed -n '3,+0p'", "3\n"),
+    ] {
+        check(
+            id,
+            script,
+            &[("f", b"1\n2\n3\n4\n5\n6\n"), ("empty", b"")],
+            Expect::Ok {
+                status: 0,
+                stdout,
+                stderr: "",
+            },
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn c57_sed_relative_in_place_preserves_backup_and_bad_addresses_never_write() {
+    for script in [
+        "sed -n '2,+1p2p' f",
+        "sed -n '2p2,+1p' f",
+        "sed -n '2,+1p 3,+0p' f",
+        "sed -n '2,+1p;2p3p' f",
+    ] {
+        check("missing-separator", script, &[("f", b"1\n2\n3")], Expect::Refusal {
+            message: "Flint does not support sed missing command separator; rewrite using the supported batch-shell subset",
+        }).await;
+    }
+    let initial = b"1\n2\n3";
+    let (dir, _) = check(
+        "single-file-backup",
+        "sed -i.bak '2,+0d' f",
+        &[("f", initial)],
+        Expect::Ok {
+            status: 0,
+            stdout: "",
+            stderr: "",
         },
     )
     .await;
-    check(
-        "c57-v75-relative-sed-delete-stays-unsupported",
-        "sed '2,+3d' f",
-        &[("f", b"1\n2\n3\n4\n5\n6\n")],
-        Expect::Refusal {
-            message: "Flint does not support sed address; rewrite using the supported batch-shell subset",
+    assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), b"1\n3");
+    assert_eq!(std::fs::read(dir.path().join("f.bak")).unwrap(), initial);
+    let (dir, _) = check("invalid-in-place", "sed -i.bak '2,++2d' f", &[("f", initial)],
+        Expect::Refusal {message: "Flint does not support this sed expression; rewrite using the supported batch-shell subset"}).await;
+    assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), initial);
+    assert!(!dir.path().join("f.bak").exists());
+    let (dir, _) = check(
+        "multi-file-independent-addresses",
+        "sed -i '2,+1d' f g",
+        &[("f", initial), ("g", initial)],
+        Expect::Ok {
+            status: 0,
+            stdout: "",
+            stderr: "",
         },
     )
     .await;
+    for name in ["f", "g"] {
+        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"1\n");
+    }
 }
 
 #[tokio::test]
@@ -825,16 +906,15 @@ async fn c58_awk_rows_match_the_executed_reference() {
         },
     )
     .await;
-    // c58-23 OBSERVED: a directory operand is a FATAL open error (status 2),
-    // not the GNU-style skip-with-warning the matrix expected.
+    // GNU Awk 5.4 skips a directory operand with a warning.
     check(
         "c58-23",
         "awk '{print}' sub",
         &[("sub/", b"")],
         Expect::Ok {
-            status: 2,
+            status: 0,
             stdout: "",
-            stderr: "awk: fatal: cannot open file `sub' for reading: No such file or directory\n",
+            stderr: "awk: warning: command line argument `sub' is a directory: skipped\n",
         },
     )
     .await;
@@ -890,7 +970,11 @@ async fn c58_awk_rows_match_the_executed_reference() {
         "c58-29",
         "awk '{print}' records.txt nums.txt",
         &[("records.txt", RECORDS), ("nums.txt", NUMS)],
-        Expect::Refusal { message: "Flint does not support awk with multiple files; rewrite using the supported batch-shell subset" },
+        Expect::Ok {
+            status: 0,
+            stdout: "alpha 12\nbeta 7\ngamma 25\n1\n2\n3\n4\n5\n",
+            stderr: "",
+        },
     )
     .await;
     // c58-30 OBSERVED: `-v n=1` is silently skipped, so `n=1` becomes the
@@ -899,7 +983,7 @@ async fn c58_awk_rows_match_the_executed_reference() {
         "c58-30",
         "awk -v n=1 '{print}' records.txt",
         &[("records.txt", RECORDS)],
-        Expect::Refusal { message: "Flint does not support awk with multiple files; rewrite using the supported batch-shell subset" },
+        Expect::Refusal { message: "Flint does not support awk program 'n=1'; supported: numeric line ranges; per-record patterns and print actions; or stateful rule lists with BEGIN/END, scalar assignment, arithmetic, comparisons, concatenation, and printing; rewrite using the supported batch-shell subset" },
     )
     .await;
     // c58-31 OBSERVED: unknown dash tokens are silently skipped.

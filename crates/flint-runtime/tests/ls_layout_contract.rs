@@ -105,11 +105,17 @@ async fn missing_operands_are_status_two_results_and_do_not_abort_the_list() {
     let result = run(&format!("{SETUP}; ls nope.txt; echo exit=$?")).await;
     assert_eq!(result.outcome, ExecutionOutcome::Completed);
     assert_eq!(stdout(&result), "exit=2\n");
-    assert_eq!(stderr(&result), "ls: cannot access 'nope.txt': No such file or directory\n");
+    assert_eq!(
+        stderr(&result),
+        "ls: cannot access 'nope.txt': No such file or directory\n"
+    );
 
     let result = run(&format!("{SETUP}; ls b.txt nope.txt; echo exit=$?")).await;
     assert_eq!(stdout(&result), "b.txt\nexit=2\n");
-    assert_eq!(stderr(&result), "ls: cannot access 'nope.txt': No such file or directory\n");
+    assert_eq!(
+        stderr(&result),
+        "ls: cannot access 'nope.txt': No such file or directory\n"
+    );
 }
 
 #[tokio::test]
@@ -117,9 +123,24 @@ async fn unsupported_ls_modes_remain_honest_refusals() {
     // C38: ls -l is now supported (the executed CD reference observes long
     // rows, status 0), so it left the refusal list; the unsupported modes
     // remain honest refusals.
-    for script in ["ls -R", "ls --ignore=target", "ls -S"] {
+    for script in ["ls -Z", "ls --unknown=target", "ls --ignore"] {
         let result = run(script).await;
         assert_eq!(result.outcome, ExecutionOutcome::Failed, "script: {script}");
         assert!(result.runtime_error.is_some(), "script: {script}");
     }
+}
+
+#[tokio::test]
+async fn p210_ls_recursive_filters_order_and_flag_terminator() {
+    let result = run("mkdir -p tree/sub tree/omit; printf xx > tree/a; printf xxxxx > tree/z; printf q > tree/sub/q; touch tree/.dot tree/omit/hide; ls -RS --ignore=omit tree").await;
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(stdout(&result), "tree:\nz\na\nsub\n\ntree/sub:\nq\n");
+    let result = run("mkdir -- -R; touch -- -R/x; ls -- -R").await;
+    assert_eq!(stdout(&result), "x\n", "{result:?}");
+}
+#[tokio::test]
+async fn p210_ls_ignore_dot_and_wrapped_recursive_keep_file_visibility() {
+    let result = run("mkdir -p d/sub; touch d/.a d/a d/sub/f; env ls -aR --ignore='*' d").await;
+    assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+    assert_eq!(stdout(&result), "d:\n.\n..\n.a\n");
 }

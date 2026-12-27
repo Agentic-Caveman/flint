@@ -42,34 +42,135 @@ async fn builtin_options_and_pipeline_semantics_are_executable() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("a.txt"), "3\n1\n1\n2\n").unwrap();
-    std::fs::write(workspace.path().join("words.txt"), "Flint runtime\nflint agent\n").unwrap();
+    std::fs::write(
+        workspace.path().join("words.txt"),
+        "Flint runtime\nflint agent\n",
+    )
+    .unwrap();
     std::fs::write(workspace.path().join(".hidden"), "hidden").unwrap();
     std::fs::create_dir(workspace.path().join("dir")).unwrap();
     std::fs::write(workspace.path().join("dir/nested.txt"), "Flint nested\n").unwrap();
     let host = open(workspace.path(), state.path()).await;
 
     assert_eq!(
-        run(&host, "printf '%s %d %c %%\\n' Flint 7 rock", workspace.path(), state.path()).await,
+        run(
+            &host,
+            "printf '%s %d %c %%\\n' Flint 7 rock",
+            workspace.path(),
+            state.path()
+        )
+        .await,
         b"Flint 7 r %\n"
     );
-    assert_eq!(run(&host, "echo -n Flint", workspace.path(), state.path()).await, b"Flint");
-    assert_eq!(run(&host, "cat a.txt | head -n 2 | tail -c 2", workspace.path(), state.path()).await, b"1\n");
-    assert_eq!(run(&host, "cat a.txt | sort -n -r -u", workspace.path(), state.path()).await, b"3\n2\n1\n");
-    assert_eq!(run(&host, "cat a.txt | uniq -c", workspace.path(), state.path()).await, b"      1 3\n      2 1\n      1 2\n");
-    assert_eq!(run(&host, "cat words.txt | grep -n -i -F Flint", workspace.path(), state.path()).await, b"1:Flint runtime\n2:flint agent\n");
-        // C54: CD's observed recursive set (T01/T02, batch-2 receipt) shows
+    assert_eq!(
+        run(&host, "echo -n Flint", workspace.path(), state.path()).await,
+        b"Flint"
+    );
+    assert_eq!(
+        run(
+            &host,
+            "cat a.txt | head -n 2 | tail -c 2",
+            workspace.path(),
+            state.path()
+        )
+        .await,
+        b"1\n"
+    );
+    assert_eq!(
+        run(
+            &host,
+            "cat a.txt | sort -n -r -u",
+            workspace.path(),
+            state.path()
+        )
+        .await,
+        b"3\n2\n1\n"
+    );
+    assert_eq!(
+        run(&host, "cat a.txt | uniq -c", workspace.path(), state.path()).await,
+        b"      1 3\n      2 1\n      1 2\n"
+    );
+    assert_eq!(
+        run(
+            &host,
+            "cat words.txt | grep -n -i -F Flint",
+            workspace.path(),
+            state.path()
+        )
+        .await,
+        b"1:Flint runtime\n2:flint agent\n"
+    );
+    // C54: CD's observed recursive set (T01/T02, batch-2 receipt) shows
     // per-file `operand/relative` prefixes in sorted walk order, replacing
     // the flattened prefix-less stream this case used to pin.
-    assert_eq!(run(&host, "grep -r -E 'Flint|agent' dir", workspace.path(), state.path()).await, b"dir/nested.txt:Flint nested\n");
-    assert_eq!(run(&host, "grep -v runtime words.txt", workspace.path(), state.path()).await, b"flint agent\n");
-    assert_eq!(run(&host, "printf 'b\\0a\\0' | xargs -0 -n 1 echo", workspace.path(), state.path()).await, b"b\na\n");
-    assert_eq!(run(&host, "find . -name '*.txt' -type f -maxdepth 1", workspace.path(), state.path()).await, b"./a.txt\n./words.txt\n");
-    assert_eq!(run(&host, "test 7 -ge 7 && test Flint != flint && true", workspace.path(), state.path()).await, b"");
-    assert!(String::from_utf8(run(&host, "sha256sum a.txt", workspace.path(), state.path()).await).unwrap().ends_with("  a.txt\n"));
+    assert_eq!(
+        run(
+            &host,
+            "grep -r -E 'Flint|agent' dir",
+            workspace.path(),
+            state.path()
+        )
+        .await,
+        b"dir/nested.txt:Flint nested\n"
+    );
+    assert_eq!(
+        run(
+            &host,
+            "grep -v runtime words.txt",
+            workspace.path(),
+            state.path()
+        )
+        .await,
+        b"flint agent\n"
+    );
+    assert_eq!(
+        run(
+            &host,
+            "printf 'b\\0a\\0' | xargs -0 -n 1 echo",
+            workspace.path(),
+            state.path()
+        )
+        .await,
+        b"b\na\n"
+    );
+    assert_eq!(
+        run(
+            &host,
+            "find . -name '*.txt' -type f -maxdepth 1",
+            workspace.path(),
+            state.path()
+        )
+        .await,
+        b"./a.txt\n./words.txt\n"
+    );
+    assert_eq!(
+        run(
+            &host,
+            "test 7 -ge 7 && test Flint != flint && true",
+            workspace.path(),
+            state.path()
+        )
+        .await,
+        b""
+    );
+    assert!(
+        String::from_utf8(run(&host, "sha256sum a.txt", workspace.path(), state.path()).await)
+            .unwrap()
+            .ends_with("  a.txt\n")
+    );
     // C35: Code Dweller pads each field to the byte count's digit width.
     // words.txt is 26 bytes, so the width is 2. CD pins this directly with
     // " 2  3 14 w1.txt" (14 bytes) and "  1   1 wbig.txt" (3 digits).
-    assert_eq!(run(&host, "wc -l -w -c words.txt", workspace.path(), state.path()).await, b" 2  4 26 words.txt\n");
+    assert_eq!(
+        run(
+            &host,
+            "wc -l -w -c words.txt",
+            workspace.path(),
+            state.path()
+        )
+        .await,
+        b" 2  4 26 words.txt\n"
+    );
 }
 
 // C31: `cp -r` executes recursively (only cp accepts -r) and the typed
@@ -81,14 +182,33 @@ async fn filesystem_options_cwd_isolation_redirection_and_null_are_executable() 
     let state = tempfile::tempdir().unwrap();
     let host = open(workspace.path(), state.path()).await;
 
-    run(&host, "mkdir -p one/two; touch one/two/file; cp -r one copy; mv copy moved", workspace.path(), state.path()).await;
+    run(
+        &host,
+        "mkdir -p one/two; touch one/two/file; cp -r one copy; mv copy moved",
+        workspace.path(),
+        state.path(),
+    )
+    .await;
     assert!(workspace.path().join("moved/two/file").is_file());
     run(&host, "echo Flint > value.txt; echo runtime >> value.txt; cat /dev/null; rm -rf moved; rm -f absent", workspace.path(), state.path()).await;
-    assert_eq!(std::fs::read(workspace.path().join("value.txt")).unwrap(), b"Flint\nruntime\n");
+    assert_eq!(
+        std::fs::read(workspace.path().join("value.txt")).unwrap(),
+        b"Flint\nruntime\n"
+    );
     assert!(!workspace.path().join("moved").exists());
 
-    let output = run(&host, "mkdir child; cd child | pwd; pwd", workspace.path(), state.path()).await;
-    let root = format!("{}\n{}\n", workspace.path().display(), workspace.path().display());
+    let output = run(
+        &host,
+        "mkdir child; cd child | pwd; pwd",
+        workspace.path(),
+        state.path(),
+    )
+    .await;
+    let root = format!(
+        "{}\n{}\n",
+        workspace.path().display(),
+        workspace.path().display()
+    );
     assert_eq!(output, root.as_bytes());
 
     let listing = run(&host, "ls -a1", workspace.path(), state.path()).await;
@@ -104,11 +224,8 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
     // C34-C36: Code Dweller types an unknown option on the owned text
     // utilities as `unsupported_construct`, not `unsupported_option`, and pins
     // the construct string ("head flag --frobnicate (supported: ...)",
-    // c34_head_unknown_flag). `tail` shares head's guard and construct string
-    // verbatim per c34_tail_multifile_refused; `sort` and `uniq` are pinned the
-    // same way by c36_sort_output_flag_refused, c36_sort_key_flag_refused and
-    // c36_uniq_multifile_refused. `wc` is inferred from the shared flag
-    // parser rather than directly observed, and is flagged for CD to confirm.
+    // c34_head_unknown_flag). Tail shares the same count parser. The
+    // C36 sort and uniq flag cases pin their respective refusal messages.
     // These are still rejected before execution with no side effects; only the
     // error class differs from the sweep below. C38: `ls` joins them on
     // executed evidence -- CD observed ref-c38-06 (ls -R) as
@@ -225,7 +342,11 @@ async fn every_unlisted_option_is_typed_before_command_execution() {
     // pin for `--exclude`, which is dead code behind the flag guard.
     let result = host
         .runtime()
-        .execute(request("grep --bad pattern", workspace.path(), state.path()))
+        .execute(request(
+            "grep --bad pattern",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     assert_eq!(result.outcome, ExecutionOutcome::Failed, "grep --bad");

@@ -436,7 +436,8 @@ function nativeIssue(head, detail, category = "incomplete native builtin", evide
   return { category, detail, head, evidence, nativeGap: true, failureTypes: category === "known false-success / semantic mismatch" ? ["false success"] : ["missing/incomplete builtin"] };
 }
 
-function nativeGaps(head, args) {
+export function nativeGaps(head, args) {
+  const beforeTerminator = args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
   const issues = [];
   const options = optionTokens(args);
   const paths = args.filter((arg) => !arg.startsWith("-"));
@@ -462,8 +463,9 @@ function nativeGaps(head, args) {
       break;
     case "head":
     case "tail":
-      if (options.some((option) => !["-n", "-c"].includes(option))) add(`${head} observed an option outside -n/-c`);
-      if (paths.length > 1) add(`${head} currently reads only one file; multiple-file output is not implemented`);
+      if (optionTokens(beforeTerminator).some((arg) => !/^(?:-[nc](?:[+-]?\d+)?|-\d+|--(?:lines|bytes)(?:=[+-]?\d+)?)$/.test(arg))) {
+        add(`${head} observed an unsupported count option`);
+      }
       break;
     case "wc":
       if (options.some((option) => !["-l", "-w", "-c"].includes(option))) add("wc observed an option outside -l/-w/-c");
@@ -477,11 +479,34 @@ function nativeGaps(head, args) {
       if (!(args.length === 2 && args[0] === "-sh")) add("du implements only -sh PATH");
       break;
     case "sort":
-      if (options.some((option) => !["-r", "-n", "-u"].includes(option))) add("sort observed an option outside -r/-n/-u");
-      if (paths.length > 1) add("sort currently reads only one file operand");
+      if (optionTokens(beforeTerminator).some((arg) =>
+        !/^(?:-[runhV]+|-[runhV]*[kt].*|--(?:reverse|unique|numeric-sort|human-numeric-sort|version-sort)|--(?:key|field-separator)(?:=.*)?)$/.test(arg))) {
+        add("sort observed an unsupported option");
+      }
       break;
     case "uniq":
-      if (args.some((arg) => arg !== "-c")) add("uniq implements stdin with optional -c only");
+      if (optionTokens(beforeTerminator).some((arg) => !["-c", "--count"].includes(arg))) {
+        add("uniq observed an option outside -c/--count");
+      }
+      break;
+    case "cut":
+      for (let index = 0; index < args.length; index++) {
+        const arg = args[index];
+        if (arg === "--") break;
+        if (["-d", "-f", "-c", "--delimiter", "--fields", "--characters"].includes(arg)) {
+          if (++index >= args.length) add("cut observed an option without its value");
+        } else if (arg.startsWith("-") && arg !== "-" && !/^(?:-[dfc].+|-s|--only-delimited)$/.test(arg)) {
+          add("cut observed an unsupported option");
+        }
+      }
+      break;
+    case "sed":
+      if (optionTokens(beforeTerminator).some((arg) => !/^(?:-n|-i.*|--quiet|--silent|--in-place(?:=.*)?)$/.test(arg))) {
+        add("sed observed an unsupported option");
+      }
+      break;
+    case "awk":
+      // Program grammar is checked by the runtime. File count alone is no gap.
       break;
     case "grep": {
       const supported = new Set(["-n", "-i", "-v", "-E", "-F", "-r"]);

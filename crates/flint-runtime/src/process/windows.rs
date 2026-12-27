@@ -141,6 +141,81 @@ fn file_information(
     Ok(info)
 }
 
+/// Query an already-open object, as for file_information above. Attribute
+/// reads require no new path lookup and cannot expand the caller's access.
+pub(crate) fn file_allocation_and_links(file: &std::fs::File) -> std::io::Result<(u64, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
+    };
+    let mut info = FILE_STANDARD_INFO::default();
+    // Ownership invariant: file is borrowed and live; info is a writable FILE_STANDARD_INFO of exactly the supplied size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((storage_bytes(info.AllocationSize)?, info.NumberOfLinks))
+}
+
+/// Physical storage of a compressed or sparse entry. For an ordinary file,
+/// use the standard allocation above: uncompressed stream length is not allocation.
+pub(crate) fn file_compressed_storage(file: &std::fs::File) -> std::io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileCompressionInfo, GetFileInformationByHandleEx, FILE_COMPRESSION_INFO,
+    };
+    let mut info = FILE_COMPRESSION_INFO::default();
+    // Ownership invariant: file is borrowed and live; info is a writable FILE_COMPRESSION_INFO of exactly the supplied size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileCompressionInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_COMPRESSION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    storage_bytes(info.CompressedFileSize)
+}
+
+fn storage_bytes(n: i64) -> std::io::Result<u64> {
+    u64::try_from(n).map_err(|_| std::io::Error::other("invalid filesystem allocation"))
+}
+
+/// Full file ID for filesystems that can report a 128-bit object identity.
+pub(crate) fn volume_file_id(file: &std::fs::File) -> std::io::Result<(u64, u128)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+    let mut info = FILE_ID_INFO::default();
+    // Ownership invariant: file is borrowed and live; info is a writable FILE_ID_INFO of exactly the supplied size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((
+        info.VolumeSerialNumber,
+        u128::from_le_bytes(info.FileId.Identifier),
+    ))
+}
+
 pub(crate) fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
     let info = file_information(file)?;
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);

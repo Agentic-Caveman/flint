@@ -208,6 +208,7 @@ pub(super) struct Interpreter<'a> {
     prior: i32,
     occurrence: u64,
     expansion_index: usize,
+    inherited_buffered_output: u64,
     output: BuiltinOutput,
 }
 
@@ -227,6 +228,7 @@ impl<'a> Interpreter<'a> {
         shell: &'a mut Language,
         scope: &'a mut Scope,
         prior: i32,
+        inherited_buffered_output: u64,
     ) -> Self {
         let output = wrapper_output(0, &scope.cwd);
         Self {
@@ -245,6 +247,7 @@ impl<'a> Interpreter<'a> {
             prior,
             occurrence: 0,
             expansion_index: 0,
+            inherited_buffered_output,
             output,
         }
     }
@@ -372,6 +375,8 @@ impl<'a> Interpreter<'a> {
             self.budget.clone(),
             prefix,
             self.operation.id.clone(),
+            self.inherited_buffered_output
+                .saturating_add(self.output.output_bytes()),
             self.prior,
             self.scope.exports.clone(),
             self.scope.logical.clone(),
@@ -456,6 +461,10 @@ impl<'a> Interpreter<'a> {
             operation: self.operation,
             word_index: self.expansion_index,
             body_index: 0,
+            // RuntimeSubstitution adds self.output.stderr when each body starts.
+            buffered_output: self
+                .inherited_buffered_output
+                .saturating_add(self.output.stdout.len() as u64),
             cwd: &self.scope.cwd,
             logical_cwd: &self.scope.logical,
             exports: &self.scope.exports,
@@ -592,6 +601,9 @@ impl<'a> Interpreter<'a> {
                                 filesystem: self.filesystem,
                                 input: &[],
                                 deadline: None,
+                                buffered_output: self
+                                    .inherited_buffered_output
+                                    .saturating_add(self.output.output_bytes()),
                                 context,
                             })
                             .await
@@ -1134,6 +1146,7 @@ fn run_block(
     budget: Arc<ExecutionBudget>,
     prefix: String,
     parent: String,
+    inherited_buffered_output: u64,
     prior: i32,
     exports: BTreeSet<String>,
     logical: PathBuf,
@@ -1152,6 +1165,7 @@ fn run_block(
             prefix,
             Some(parent),
             false,
+            inherited_buffered_output,
             prior,
             Some(exports),
             Some(logical),

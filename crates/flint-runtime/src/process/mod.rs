@@ -6,8 +6,9 @@ pub(crate) use unix::disk_space_kib;
 pub(crate) use unix::try_lock_file;
 #[cfg(windows)]
 pub(crate) use windows::{
-    canonical_file_path, delete_on_close, disk_space_kib, file_identity, file_link_count,
-    publish_file, retain_on_close, windows_ordinal_equal,
+    canonical_file_path, delete_on_close, disk_space_kib, file_allocation_and_links,
+    file_compressed_storage, file_identity, file_link_count, publish_file, retain_on_close,
+    volume_file_id, windows_ordinal_equal,
 };
 
 use std::collections::BTreeMap;

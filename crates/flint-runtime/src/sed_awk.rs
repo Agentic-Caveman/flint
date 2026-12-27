@@ -28,6 +28,7 @@ pub(crate) enum SedAtom {
 pub(crate) enum SedAddress {
     Atom(SedAtom),
     Range(SedAtom, SedAtom),
+    RelativeRange(SedAtom, u64),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,6 +121,19 @@ fn parse_sed_address(text: &str, pos: &mut usize) -> Result<Option<SedAddress>, 
         skip_sed_horizontal_space(bytes, pos);
         if *pos >= bytes.len() {
             return Err(sed_error("range address"));
+        }
+        if bytes[*pos] == b'+' {
+            *pos += 1;
+            skip_sed_horizontal_space(bytes, pos);
+            // GNU sed reads an unsigned decimal count modulo 2^64. A bare
+            // '+' as the second address is its zero-count spelling.
+            let mut count = 0u64;
+            while let Some(digit @ b'0'..=b'9') = bytes.get(*pos).copied() {
+                count = count.wrapping_mul(10).wrapping_add(u64::from(digit - b'0'));
+                *pos += 1;
+            }
+            skip_sed_horizontal_space(bytes, pos);
+            return Ok(Some(SedAddress::RelativeRange(first, count)));
         }
         let second = parse_sed_atom(text, pos)?;
         skip_sed_horizontal_space(bytes, pos);
@@ -219,6 +233,7 @@ fn parse_sed_command(text: &str, pos: &mut usize) -> Result<SedCommand, FlintErr
 pub(crate) fn parse_sed_clauses(program: &str) -> Result<Vec<SedClause>, FlintError> {
     let mut clauses = Vec::new();
     let mut pos = 0usize;
+    let mut missing_separator = false;
     let bytes = program.as_bytes();
     while pos < bytes.len() {
         if matches!(bytes[pos], b';' | b' ' | b'\t') {
@@ -229,6 +244,17 @@ pub(crate) fn parse_sed_clauses(program: &str) -> Result<Vec<SedClause>, FlintEr
         skip_sed_horizontal_space(bytes, &mut pos);
         let command = parse_sed_command(program, &mut pos)?;
         clauses.push(SedClause { address, command });
+        skip_sed_horizontal_space(bytes, &mut pos);
+        missing_separator |= pos < bytes.len() && bytes[pos] != b';';
+    }
+    // Preserve the legacy grammar for older plans, but don't accept adjoining
+    // commands such as '2,+1p3p' as new GNU relative-address syntax.
+    if missing_separator
+        && clauses
+            .iter()
+            .any(|c| matches!(c.address, Some(SedAddress::RelativeRange(_, _))))
+    {
+        return Err(sed_error("missing command separator"));
     }
     Ok(clauses)
 }
@@ -242,7 +268,8 @@ pub(crate) fn validate_sed_clauses(clauses: &[SedClause], quiet: bool) -> Result
         Some(SedAddress::Range(start, end)) => {
             !matches!(start, SedAtom::Line(_)) || !matches!(end, SedAtom::Line(_))
         }
-        None => false,
+        // A relative range does not relax the existing absolute numeric-delete guard.
+        Some(SedAddress::RelativeRange(_, _)) | None => false,
     });
     if !has_addressed_form
         && clauses.iter().any(|clause| {
@@ -345,11 +372,52 @@ fn atom_matches(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum SedRangeState {
+    #[default]
+    Ready,
+    AbsoluteActive,
+    Through(u64),
+    Finished,
+}
+
+impl SedRangeState {
+    fn selects_relative(
+        &mut self,
+        start: &SedAtom,
+        count: u64,
+        number: usize,
+        start_matches: impl FnOnce() -> bool,
+    ) -> bool {
+        if let Self::Through(end) = *self {
+            if number as u64 >= end {
+                *self = Self::Finished;
+            }
+            return true;
+        }
+        let starts = match start {
+            // If an earlier 'd' skipped the start, GNU begins at the next
+            // record that reaches this clause. A numeric range starts once.
+            SedAtom::Line(n) => matches!(self, Self::Ready) && number >= *n,
+            _ => start_matches(),
+        };
+        if starts {
+            *self = if count == 0 {
+                Self::Finished
+            } else {
+                Self::Through((number as u64).wrapping_add(count))
+            };
+        }
+        starts
+    }
+}
+
 fn range_matches(
     regexes: &SedRegexes<'_>,
     start: &SedAtom,
     end: &SedAtom,
-    active: &mut bool,
+    state: &mut SedRangeState,
+    relative_program: bool,
     line_number: usize,
     total_lines: usize,
     line: &[u8],
@@ -357,22 +425,55 @@ fn range_matches(
     if let (SedAtom::Line(start), SedAtom::Line(end)) = (start, end) {
         return (*start..=(*end).max(*start)).contains(&line_number);
     }
-    if *active {
-        *active = !atom_matches(regexes, end, line_number, total_lines, line);
+    if matches!(state, SedRangeState::AbsoluteActive) {
+        // When a prior deletion skipped an absolute numeric end, GNU closes
+        // the range WITHOUT emitting the later record (unlike a relative end).
+        if let (true, SedAtom::Line(last)) = (relative_program, end) {
+            if line_number >= *last {
+                *state = SedRangeState::Finished;
+            }
+            return line_number <= *last;
+        }
+        if atom_matches(regexes, end, line_number, total_lines, line) {
+            *state = SedRangeState::Finished;
+        }
         return true;
     }
-    if atom_matches(regexes, start, line_number, total_lines, line) {
-        *active = match end {
+    let starts = match (relative_program, start) {
+        (true, SedAtom::Line(n)) => matches!(state, SedRangeState::Ready) && line_number >= *n,
+        _ => atom_matches(regexes, start, line_number, total_lines, line),
+    };
+    if starts {
+        let active = match end {
             SedAtom::Line(end_line) => line_number < *end_line,
             SedAtom::Regex(_) => true,
             _ => !atom_matches(regexes, end, line_number, total_lines, line),
         };
-        return true;
+        *state = if active {
+            SedRangeState::AbsoluteActive
+        } else {
+            SedRangeState::Finished
+        };
     }
-    false
+    starts
 }
 
-pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8]) -> Result<Vec<u8>, FlintError> {
+pub(crate) fn run_sed<'a>(
+    plan: &'a SedPlan,
+    input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+) -> Result<Vec<u8>, FlintError> {
+    run_sed_files(plan, &[input], cancel_reason)
+}
+
+/// Execute one continuous sed stream made from separate file operands. Keep
+/// each file's final unterminated record separate while line addresses and
+/// range state continue across file boundaries.
+pub(crate) fn run_sed_files<'a>(
+    plan: &'a SedPlan,
+    inputs: &[&[u8]],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+) -> Result<Vec<u8>, FlintError> {
     let mut regexes = SedRegexes::new();
     let mut replacements = Vec::with_capacity(plan.clauses.len());
     for clause in &plan.clauses {
@@ -384,7 +485,9 @@ pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8]) -> Result<Vec<u8>, Fl
         };
         match &clause.address {
             None => {}
-            Some(SedAddress::Atom(atom)) => compile_atom(atom)?,
+            Some(SedAddress::Atom(atom) | SedAddress::RelativeRange(atom, _)) => {
+                compile_atom(atom)?
+            }
             Some(SedAddress::Range(start, end)) => {
                 compile_atom(start)?;
                 compile_atom(end)?;
@@ -406,12 +509,25 @@ pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8]) -> Result<Vec<u8>, Fl
         replacements.push(replacement);
     }
 
-    let records = input.split_inclusive(|byte| *byte == b'\n');
-    let total = records.clone().count();
+    let records = inputs
+        .iter()
+        .flat_map(|input| input.split_inclusive(|byte| *byte == b'\n'));
+    let mut total = 0;
+    for _ in records.clone() {
+        crate::api::check_cancellation(cancel_reason)?;
+        total += 1;
+    }
     let mut out = Vec::new();
-    let mut range_states = vec![false; plan.clauses.len()];
+    // Only newly accepted +N programs adopt GNU's skipped-address behavior
+    // in adjacent absolute clauses. Preserve the previously qualified subset.
+    let relative_program = plan
+        .clauses
+        .iter()
+        .any(|c| matches!(c.address, Some(SedAddress::RelativeRange(_, _))));
+    let mut range_states = vec![SedRangeState::default(); plan.clauses.len()];
     let mut previous_unterminated = false;
     for (index, record) in records.enumerate() {
+        crate::api::check_cancellation(cancel_reason)?;
         let terminated = record.ends_with(b"\n");
         let mut text = record.strip_suffix(b"\n").unwrap_or(record).to_vec();
         let mut emit = |text: &[u8]| {
@@ -436,10 +552,16 @@ pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8]) -> Result<Vec<u8>, Fl
                     start,
                     end,
                     &mut range_states[ci],
+                    relative_program,
                     index + 1,
                     total,
                     &text,
                 ),
+                Some(SedAddress::RelativeRange(start, count)) => {
+                    range_states[ci].selects_relative(start, *count, index + 1, || {
+                        atom_matches(&regexes, start, index + 1, total, &text)
+                    })
+                }
             };
             if !selected {
                 continue;
@@ -597,6 +719,7 @@ pub(crate) enum AwkExpr {
     LastField,
     Length,
     Nr,
+    Fnr,
     Nf,
     Filename,
     Num(f64),
@@ -622,6 +745,7 @@ pub(crate) struct AwkRecord<'a> {
     pub line: &'a str,
     pub fields: Vec<String>,
     pub nr: usize,
+    pub fnr: usize,
     pub filename: &'a str,
 }
 
@@ -1100,7 +1224,8 @@ impl AwkParser {
     fn parse_primary(&mut self) -> Result<AwkExpr, FlintError> {
         let token = self.next().ok_or_else(|| awk_unsupported(&self.program))?;
         match token.as_str() {
-            "NR" | "FNR" => Ok(AwkExpr::Nr),
+            "NR" => Ok(AwkExpr::Nr),
+            "FNR" => Ok(AwkExpr::Fnr),
             "length" => Ok(AwkExpr::Length),
             "BEGIN" | "END" | "print" => Err(awk_unsupported(&self.program)),
             "NF" => Ok(AwkExpr::Nf),
@@ -1175,6 +1300,7 @@ fn eval_expr(
             AwkValue::Num(record.map_or(0, |record| record.line.chars().count()) as f64)
         }
         AwkExpr::Nr => AwkValue::Num(record.map(|r| r.nr).unwrap_or(0) as f64),
+        AwkExpr::Fnr => AwkValue::Num(record.map(|r| r.fnr).unwrap_or(0) as f64),
         AwkExpr::Nf => AwkValue::Num(record.map(|r| r.fields.len()).unwrap_or(0) as f64),
         AwkExpr::Filename => {
             AwkValue::Str(record.map(|r| r.filename.to_string()).unwrap_or_default())
@@ -1290,67 +1416,77 @@ pub(crate) fn split_awk_fields(line: &str, separator: Option<char>) -> Vec<Strin
     }
 }
 
-/// Execute the parsed rules over the input lines. `filename` is the operand
-/// as written, or `-` when the input came from stdin (the executed
-/// FILENAME-is-'-'-for-stdin contract).
+/// Execute the parsed rules over ordered files. Program state and NR span the
+/// complete invocation; FNR restarts for each input, and BEGIN/END each run
+/// once. `-` is used as the filename for stdin.
 pub(crate) fn run_awk(
     rules: &[AwkRule],
-    input: &str,
-    filename: &str,
+    inputs: &[(String, String)],
     separator: Option<char>,
-) -> String {
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+    execute_end: bool,
+) -> Result<String, FlintError> {
     let mut output = String::new();
     let mut vars = std::collections::BTreeMap::new();
-    let mut lines: Vec<&str> = input.split('\n').collect();
-    if lines.last().is_some_and(|last| last.is_empty()) {
-        lines.pop();
-    }
     // BEGIN blocks run before any record.
     for rule in rules {
         if let AwkRule::Begin(stmts) = rule {
             run_stmts(stmts, None, &mut vars, &mut output);
         }
     }
-    let total = lines.len();
-    for (index, line) in lines.iter().enumerate() {
-        let nr = index + 1;
-        let fields = split_awk_fields(line, separator);
-        let record = AwkRecord {
-            line,
-            fields,
-            nr,
-            filename,
-        };
-        for rule in rules {
-            if let AwkRule::PerRecord { pattern, action } = rule {
-                let matches = match pattern {
-                    Some(expr) => eval_expr(expr, Some(&record), &mut vars).truthy(),
-                    None => true,
-                };
-                if matches {
-                    match action {
-                        Some(stmts) => run_stmts(stmts, Some(&record), &mut vars, &mut output),
-                        None => output.push_str(&format!("{}\n", record.line)),
+    let mut total = 0usize;
+    let mut last_line = "";
+    let mut last_filename = inputs.last().map_or("-", |(filename, _)| filename.as_str());
+    let mut last_fnr = 0usize;
+    for (filename, input) in inputs {
+        last_filename = filename;
+        last_fnr = 0;
+        for (index, line) in input.split_terminator('\n').enumerate() {
+            crate::api::check_cancellation(cancel_reason)?;
+            total += 1;
+            last_fnr = index + 1;
+            last_line = line;
+            let fields = split_awk_fields(line, separator);
+            let record = AwkRecord {
+                line,
+                fields,
+                nr: total,
+                fnr: last_fnr,
+                filename,
+            };
+            for rule in rules {
+                if let AwkRule::PerRecord { pattern, action } = rule {
+                    let matches = match pattern {
+                        Some(expr) => eval_expr(expr, Some(&record), &mut vars).truthy(),
+                        None => true,
+                    };
+                    if matches {
+                        match action {
+                            Some(stmts) => run_stmts(stmts, Some(&record), &mut vars, &mut output),
+                            None => output.push_str(&format!("{}\n", record.line)),
+                        }
                     }
                 }
             }
         }
     }
     // END blocks run after all records; $0/NR/fields hold the LAST record.
-    let last = lines.last().copied().unwrap_or("");
-    let last_fields = split_awk_fields(last, separator);
+    let last_fields = split_awk_fields(last_line, separator);
     let end_record = AwkRecord {
-        line: last,
+        line: last_line,
         fields: last_fields,
         nr: total,
-        filename,
+        fnr: last_fnr,
+        filename: last_filename,
     };
-    for rule in rules {
-        if let AwkRule::End(stmts) = rule {
-            run_stmts(stmts, Some(&end_record), &mut vars, &mut output);
+    if execute_end {
+        for rule in rules {
+            if let AwkRule::End(stmts) = rule {
+                run_stmts(stmts, Some(&end_record), &mut vars, &mut output);
+            }
         }
     }
-    output
+    Ok(output)
 }
 
 fn run_stmts(
@@ -1412,7 +1548,7 @@ fn run_stmts(
 pub(crate) struct SedInvocation {
     pub plan: SedPlan,
     pub has_program: bool,
-    pub file: Option<String>,
+    pub files: Vec<String>,
 }
 
 /// A parsed `awk` command line: rules plus operand presence.
@@ -1420,8 +1556,18 @@ pub(crate) struct SedInvocation {
 pub(crate) struct AwkInvocation {
     pub rules: Vec<AwkRule>,
     pub has_program: bool,
-    pub file: Option<String>,
+    pub files: Vec<String>,
     pub separator: Option<char>,
+}
+
+impl AwkInvocation {
+    /// A BEGIN-only program does not open any input files. Keep effect
+    /// declaration and execution on the same interpretation.
+    pub(crate) fn reads_input(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| !matches!(rule, AwkRule::Begin(_)))
+    }
 }
 
 /// The executed flag guard: -n/--quiet/--silent and -i/--in-place (with
@@ -1432,9 +1578,18 @@ pub(crate) fn parse_sed_args(args: &[String]) -> Result<SedInvocation, FlintErro
     let mut in_place = false;
     let mut backup_suffix = String::new();
     let mut program: Option<String> = None;
-    let mut file: Option<String> = None;
+    let mut files = Vec::new();
+    let mut options = true;
     for arg in args {
-        if arg == "-n" || arg == "--quiet" || arg == "--silent" {
+        if options && arg == "--" {
+            options = false;
+        } else if !options || arg == "-" {
+            if program.is_none() {
+                program = Some(arg.clone());
+            } else {
+                files.push(arg.clone());
+            }
+        } else if arg == "-n" || arg == "--quiet" || arg == "--silent" {
             quiet = true;
         } else if arg == "-i" || arg == "--in-place" {
             in_place = true;
@@ -1454,12 +1609,8 @@ pub(crate) fn parse_sed_args(args: &[String]) -> Result<SedInvocation, FlintErro
             )));
         } else if program.is_none() {
             program = Some(arg.clone());
-        } else if file.is_none() {
-            file = Some(arg.clone());
         } else {
-            return Err(unsupported(
-                "Flint does not support sed with multiple files; rewrite using the supported batch-shell subset".to_string(),
-            ));
+            files.push(arg.clone());
         }
     }
     let mut plan = SedPlan {
@@ -1476,21 +1627,30 @@ pub(crate) fn parse_sed_args(args: &[String]) -> Result<SedInvocation, FlintErro
     Ok(SedInvocation {
         plan,
         has_program,
-        file,
+        files,
     })
 }
 
 /// awk has NO flag guard: `-F` (attached or paired) sets the field
 /// separator, every other leading-dash token is silently skipped, and the
-/// remaining operands are PROGRAM then at most one FILE.
+/// remaining operands are PROGRAM followed by input files.
 pub(crate) fn parse_awk_args(args: &[String]) -> Result<AwkInvocation, FlintError> {
     let mut separator: Option<char> = None;
     let mut program: Option<String> = None;
-    let mut file: Option<String> = None;
+    let mut files = Vec::new();
+    let mut options = true;
     let mut index = 0usize;
     while index < args.len() {
         let arg = &args[index];
-        if arg == "-F" {
+        if options && arg == "--" {
+            options = false;
+        } else if !options {
+            if program.is_none() {
+                program = Some(arg.clone());
+            } else {
+                files.push(arg.clone());
+            }
+        } else if arg == "-F" {
             // Paired spelling: the next token is the separator value.
             index += 1;
             if index < args.len() {
@@ -1502,12 +1662,8 @@ pub(crate) fn parse_awk_args(args: &[String]) -> Result<AwkInvocation, FlintErro
             // Silently skipped (the executed --quack and -v rows).
         } else if program.is_none() {
             program = Some(arg.clone());
-        } else if file.is_none() {
-            file = Some(arg.clone());
         } else {
-            return Err(unsupported(
-                "Flint does not support awk with multiple files; rewrite using the supported batch-shell subset".to_string(),
-            ));
+            files.push(arg.clone());
         }
         index += 1;
     }
@@ -1519,7 +1675,7 @@ pub(crate) fn parse_awk_args(args: &[String]) -> Result<AwkInvocation, FlintErro
     Ok(AwkInvocation {
         rules,
         has_program,
-        file,
+        files,
         separator,
     })
 }

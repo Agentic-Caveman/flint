@@ -1,3 +1,4 @@
+use crate::api::check_cancellation;
 use crate::filesystem::FileSystem;
 use flint_core::{ErrorCode, FlintError, IoFailure};
 use md5::Md5;
@@ -5,6 +6,12 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+#[path = "cat_format.rs"]
+mod cat_format;
+#[path = "printf_format.rs"]
+mod printf_format;
+#[path = "sort_keys.rs"]
+mod sort_keys;
 #[path = "text_coreutils.rs"]
 mod text_coreutils;
 pub(crate) use text_coreutils::diff_files;
@@ -101,6 +108,12 @@ pub struct BuiltinOutput {
     pub code: i32,
     pub cwd: PathBuf,
     pub mutations: Vec<PathBuf>,
+}
+
+impl BuiltinOutput {
+    pub(crate) fn output_bytes(&self) -> u64 {
+        (self.stdout.len() as u64).saturating_add(self.stderr.len() as u64)
+    }
 }
 
 /// GNU xargs keeps running the remaining batches after a child fails and reports a
@@ -526,6 +539,7 @@ pub(crate) enum CatInput {
 /// nothing. Keeping the two distinct is why this is a plan and not a bool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CatPlan {
+    format: cat_format::Options,
     pub(crate) inputs: Vec<CatInput>,
 }
 
@@ -541,9 +555,6 @@ pub(crate) struct HeadTailPlan {
     pub(crate) count: SliceCount,
     pub(crate) bytes_mode: bool,
     pub(crate) paths: Vec<String>,
-    /// Set for a refused argv. Deferred to execution so every operand is still
-    /// declared as a read and authorized first (D-17).
-    pub(crate) refusal: Option<String>,
 }
 
 /// The filesystem reads a list of C44 text inputs implies.
@@ -672,18 +683,23 @@ impl TextLines {
         filesystem: &FileSystem,
         cwd: &Path,
         input: &TextInput,
+        cancel_reason: Option<&std::sync::atomic::AtomicU8>,
     ) -> Result<Result<Self, OperandFailure>, FlintError> {
         match input {
             TextInput::Stdin => Ok(Ok(Self::Stdin)),
-            TextInput::File(path) => text_coreutils::read_input(filesystem, cwd, Some(path), &[])
-                .map(|result| {
-                    result.map(|bytes| {
-                        let records: Vec<_> = text_coreutils::byte_records(&bytes)
-                            .map(<[u8]>::to_vec)
-                            .collect();
-                        Self::File(records.into_iter())
-                    })
-                }),
+            TextInput::File(path) => {
+                match text_coreutils::read_input(filesystem, cwd, Some(path), &[])? {
+                    Err(failure) => Ok(Err(failure)),
+                    Ok(bytes) => {
+                        let mut records = Vec::new();
+                        for line in text_coreutils::byte_records(&bytes) {
+                            check_cancellation(cancel_reason)?;
+                            records.push(line.to_vec());
+                        }
+                        Ok(Ok(Self::File(records.into_iter())))
+                    }
+                }
+            }
         }
     }
 
@@ -743,11 +759,13 @@ fn run_comm(
     filesystem: &FileSystem,
     cwd: &Path,
     stdin: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     let mut shared = text_coreutils::byte_records(stdin);
     let mut inputs = Vec::with_capacity(2);
     for spec in &plan.inputs {
-        let lines = match TextLines::read(filesystem, cwd, spec)? {
+        check_cancellation(cancel_reason)?;
+        let lines = match TextLines::read(filesystem, cwd, spec, cancel_reason)? {
             Ok(lines) => lines,
             Err(failure) => return Ok(operand_failure("comm", spec.name(), failure, cwd)),
         };
@@ -765,6 +783,7 @@ fn run_comm(
     let mut seen_unpairable = false;
 
     while inputs[0].current.is_some() || inputs[1].current.is_some() {
+        check_cancellation(cancel_reason)?;
         // An exhausted input is treated as holding an infinitely large line, so
         // the surviving input's remaining lines all become unpairable.
         let order = match (&inputs[0].current, &inputs[1].current) {
@@ -856,12 +875,14 @@ fn run_paste(
     filesystem: &FileSystem,
     cwd: &Path,
     stdin: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     let mut result = output(Vec::new(), 0, cwd);
     let mut shared = text_coreutils::byte_records(stdin);
     let mut columns = Vec::with_capacity(plan.inputs.len());
     for spec in &plan.inputs {
-        match TextLines::read(filesystem, cwd, spec)? {
+        check_cancellation(cancel_reason)?;
+        match TextLines::read(filesystem, cwd, spec, cancel_reason)? {
             Ok(lines) => columns.push(lines),
             Err(failure @ OperandFailure::IsDirectory) => {
                 let failure = operand_failure("paste", spec.name(), failure, cwd);
@@ -877,6 +898,7 @@ fn run_paste(
         for column in &mut columns {
             let mut position = 0;
             while let Some(line) = column.next(&mut shared) {
+                check_cancellation(cancel_reason)?;
                 if position > 0 {
                     result
                         .stdout
@@ -890,6 +912,7 @@ fn run_paste(
     } else {
         let mut row = Vec::new();
         loop {
+            check_cancellation(cancel_reason)?;
             let mut any = false;
             for (index, column) in columns.iter_mut().enumerate() {
                 if index > 0 {
@@ -919,26 +942,22 @@ fn run_rev(
     filesystem: &FileSystem,
     cwd: &Path,
     stdin: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     let mut out = String::new();
     for spec in &plan.inputs {
+        check_cancellation(cancel_reason)?;
         let bytes = read_text_input(filesystem, cwd, spec, stdin)?;
         let text = String::from_utf8_lossy(&bytes);
         // An unterminated final line stays unterminated, so the terminator is
         // re-applied per line rather than by splitting on it.
-        let unterminated = !text.is_empty() && !text.ends_with('\n');
-        // `split` leaves a trailing empty piece after a final '\n'; that is the
-        // terminator, not a line, so it is dropped.
-        let mut lines: Vec<&str> = text.split('\n').collect();
-        if !unterminated {
-            lines.pop();
-        }
-        let last = lines.len().saturating_sub(1);
-        for (position, line) in lines.into_iter().enumerate() {
-            out.extend(line.chars().rev());
-            // The final line of an unterminated input must stay unterminated.
-            if !unterminated || position != last {
+        for record in text.split_inclusive('\n') {
+            check_cancellation(cancel_reason)?;
+            if let Some(line) = record.strip_suffix('\n') {
+                out.extend(line.chars().rev());
                 out.push('\n');
+            } else {
+                out.extend(record.chars().rev());
             }
         }
     }
@@ -1050,12 +1069,8 @@ pub(crate) struct WcPlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SortPlan {
-    pub(crate) reverse: bool,
-    pub(crate) numeric: bool,
-    pub(crate) unique: bool,
+    pub(crate) order: sort_keys::Options,
     pub(crate) paths: Vec<String>,
-    /// See HeadTailPlan::refusal.
-    pub(crate) refusal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1094,6 +1109,15 @@ pub(crate) struct GrepPlan {
 pub(crate) struct LsPlan {
     pub(crate) options: LsOptions,
     pub(crate) targets: Vec<String>,
+}
+impl LsPlan {
+    pub(crate) fn needs_descendants(&self) -> bool {
+        !self.options.directory
+            && (self.options.recursive
+                || self.options.long
+                || self.options.time_sort
+                || self.options.size_sort)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1175,6 +1199,7 @@ pub(crate) enum DiffMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiffPlan {
+    pub(crate) flags: crate::diff_options::Flags,
     pub(crate) operands: Vec<String>,
     pub(crate) labels: Vec<String>,
     pub(crate) recursive: bool,
@@ -1182,31 +1207,21 @@ pub(crate) struct DiffPlan {
     pub(crate) mode: DiffMode,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DuPlan {
-    pub(crate) targets: Vec<String>,
-    pub(crate) summarize: bool,
-    pub(crate) human_readable: bool,
-}
+pub(crate) use crate::du_usage::DuPlan;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DuTraversalSnapshot {
     pub(crate) targets: Vec<DuTargetSnapshot>,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DuTargetSnapshot {
     pub(crate) display: String,
-    pub(crate) bytes: u64,
-    pub(crate) is_directory: bool,
     pub(crate) entries_postorder: Vec<DuEntrySnapshot>,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DuEntrySnapshot {
     pub(crate) display: String,
     pub(crate) bytes: u64,
-    pub(crate) is_directory: bool,
 }
 
 /// One checksum operand, in the order the user wrote it.
@@ -1223,10 +1238,27 @@ pub(crate) enum HashAlgorithm {
 impl HashAlgorithm {
     /// Hex digest of `bytes`, lowercase and unpadded — the spelling both GNU
     /// tools print.
-    fn digest(self, bytes: &[u8]) -> String {
+    fn digest(
+        self,
+        bytes: &[u8],
+        cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+    ) -> Result<String, FlintError> {
+        // Incremental updates preserve the exact digest; a chunk is a safe
+        // interruption point, not a maximum input size.
+        fn compute<D: Digest>(
+            bytes: &[u8],
+            reason: Option<&std::sync::atomic::AtomicU8>,
+        ) -> Result<String, FlintError> {
+            let mut hash = D::new();
+            for chunk in bytes.chunks(64 * 1024) {
+                check_cancellation(reason)?;
+                hash.update(chunk);
+            }
+            Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+        }
         match self {
-            Self::Md5 => format!("{:x}", Md5::digest(bytes)),
-            Self::Sha256 => format!("{:x}", Sha256::digest(bytes)),
+            Self::Md5 => compute::<Md5>(bytes, cancel_reason),
+            Self::Sha256 => compute::<Sha256>(bytes, cancel_reason),
         }
     }
 }
@@ -1400,20 +1432,13 @@ pub(crate) fn interpret_builtin_effects_with_shell(
             effects.cat_plan = Some(plan);
         }
         "head" | "tail" => {
-            let mut plan = text_coreutils::parse_head_tail(name, args)?;
-            // Every real operand is declared as a read BEFORE the
-            // multi-operand refusal, so authorization runs first and a
-            // denied operand outranks the refusal (D-17). The refusal
-            // itself is deferred to execution, which reads no bytes.
+            let plan = text_coreutils::parse_head_tail(name, args)?;
             effects.reads.extend(
                 plan.paths
                     .iter()
                     .filter(|p| text_coreutils::real_path(p))
                     .cloned(),
             );
-            if plan.paths.len() > 1 {
-                plan.refusal = Some("head/tail with multiple files".to_string());
-            }
             effects.head_tail_plan = Some(plan);
         }
         "nl" => {
@@ -1596,36 +1621,24 @@ pub(crate) fn interpret_builtin_effects_with_shell(
             effects.du_plan = Some(plan);
         }
         "sort" => {
-            let mut plan = text_coreutils::parse_sort(args)?;
-            // Every real operand is declared as a read BEFORE the
-            // multi-operand refusal, so authorization runs first and a
-            // denied operand outranks the refusal (D-17). The refusal
-            // itself is deferred to execution, which reads no bytes.
+            let plan = text_coreutils::parse_sort(args)?;
             effects.reads.extend(
                 plan.paths
                     .iter()
                     .filter(|p| text_coreutils::real_path(p))
                     .cloned(),
             );
-            if plan.paths.len() > 1 {
-                plan.refusal = Some("sort with multiple files".to_string());
-            }
             effects.sort_plan = Some(plan);
         }
         "uniq" => {
-            let mut plan = text_coreutils::parse_uniq(args)?;
-            // Every real operand is declared as a read BEFORE the
-            // multi-operand refusal, so authorization runs first and a
-            // denied operand outranks the refusal (D-17). The refusal
-            // itself is deferred to execution, which reads no bytes.
-            effects.reads.extend(
-                plan.paths
-                    .iter()
-                    .filter(|p| text_coreutils::real_path(p))
-                    .cloned(),
-            );
-            if plan.paths.len() > 1 {
-                plan.refusal = Some("uniq with output files".to_string());
+            let plan = text_coreutils::parse_uniq(args)?;
+            if plan.paths.len() <= 2 {
+                if let Some(input) = plan.paths.first().filter(|p| text_coreutils::real_path(p)) {
+                    effects.reads.push(input.clone());
+                }
+                if let Some(output) = plan.paths.get(1).filter(|p| text_coreutils::real_path(p)) {
+                    effects.writes.push(output.clone());
+                }
             }
             effects.uniq_plan = Some(plan);
         }
@@ -1824,11 +1837,15 @@ pub(crate) fn interpret_builtin_effects_with_shell(
         // execution.
         "sed" => {
             let invocation = sed_awk::parse_sed_args(args)?;
-            if let Some(file) = &invocation.file {
-                effects.reads.push(file.clone());
-            }
+            effects.reads.extend(
+                invocation
+                    .files
+                    .iter()
+                    .filter(|file| text_coreutils::real_path(file))
+                    .cloned(),
+            );
             if invocation.plan.in_place {
-                if let Some(file) = &invocation.file {
+                for file in &invocation.files {
                     effects.writes.push(file.clone());
                     if !invocation.plan.backup_suffix.is_empty() {
                         effects
@@ -1843,8 +1860,14 @@ pub(crate) fn interpret_builtin_effects_with_shell(
         // receipt confirmed a redirection program refuses and writes nothing.
         "awk" => {
             let invocation = sed_awk::parse_awk_args(args)?;
-            if let Some(file) = &invocation.file {
-                effects.reads.push(file.clone());
+            if invocation.reads_input() {
+                effects.reads.extend(
+                    invocation
+                        .files
+                        .iter()
+                        .filter(|file| text_coreutils::real_path(file))
+                        .cloned(),
+                );
             }
             effects.awk_plan = Some(invocation);
         }
@@ -2018,11 +2041,12 @@ pub(crate) fn parse_timeout_plan(args: &[String]) -> Result<TimeoutPlan, FlintEr
 /// - `-` or `/dev/stdin` — stdin again, at this operand's position;
 /// - `/dev/null` — an always-empty input.
 ///
-/// Everything else is an ordinary file operand. `cat` reads no flags, so a
-/// `-`-prefixed word is either the stdin operand or a refusal: it is never
+/// Everything else is an ordinary file operand. A recognized formatting
+/// option is not a path; an unknown option is refused, never
 /// silently dropped. `--` ends option parsing, exactly as it does for `ls` and
 /// `du` here, so `cat -- -weird` names a file called `-weird`.
 fn parse_cat_plan(args: &[String]) -> Result<CatPlan, FlintError> {
+    let mut format = cat_format::Options::default();
     let mut inputs = Vec::new();
     let mut options = true;
     for arg in args {
@@ -2031,6 +2055,9 @@ fn parse_cat_plan(args: &[String]) -> Result<CatPlan, FlintError> {
             continue;
         }
         if options && arg.starts_with('-') && arg != "-" {
+            if format.accept(arg) {
+                continue;
+            }
             return Err(unsupported_option(arg));
         }
         inputs.push(match arg.as_str() {
@@ -2039,7 +2066,7 @@ fn parse_cat_plan(args: &[String]) -> Result<CatPlan, FlintError> {
             path => CatInput::File(path.to_string()),
         });
     }
-    Ok(CatPlan { inputs })
+    Ok(CatPlan { inputs, format })
 }
 
 /// The cd operand exactly as embedded reads it (D-14): the FIRST argument --
@@ -2733,88 +2760,32 @@ fn parse_mv_plan(args: &[String]) -> Result<MvPlan, FlintError> {
 }
 
 fn parse_diff_plan(args: &[String]) -> Result<DiffPlan, FlintError> {
-    let mut plan = DiffPlan {
-        operands: Vec::new(),
-        labels: Vec::new(),
-        recursive: false,
-        options: Vec::new(),
-        mode: DiffMode::Normal,
+    use crate::diff_options::{self, BadArg, Style};
+    let mut flags = diff_options::parse(args).map_err(|err| match err {
+        BadArg::Unknown(v) => text_coreutils::diff_unknown_flag(&v),
+        BadArg::LabelMissing => text_coreutils::diff_label_missing(),
+        BadArg::TooManyLabels => {
+            text_coreutils::unsupported_plain("diff supports at most two labels".into())
+        }
+        BadArg::Invalid(msg) => text_coreutils::unsupported_plain(msg),
+    })?;
+    let mode = match flags.style {
+        Style::Brief => DiffMode::Brief,
+        Style::Unified | Style::Context => DiffMode::Unified,
+        Style::Normal | Style::Groups => DiffMode::Normal,
     };
-    let mut operands_only = false;
-    let mut iter = args.iter().map(String::as_str);
-    while let Some(arg) = iter.next() {
-        if operands_only || arg == "-" || !arg.starts_with('-') {
-            plan.operands.push(arg.to_owned());
-            continue;
-        }
-        if arg == "--" {
-            operands_only = true;
-            continue;
-        }
-        plan.options.push(arg.to_owned());
-        match arg {
-            "--unified" if plan.mode != DiffMode::Brief => plan.mode = DiffMode::Unified,
-            "--unified" => {}
-            "--brief" => plan.mode = DiffMode::Brief,
-            "--recursive" => plan.recursive = true,
-            "--label" | "-L" => {
-                let label = iter.next().ok_or_else(text_coreutils::diff_label_missing)?;
-                plan.options.push(label.to_owned());
-                plan.labels.push(label.to_owned());
-            }
-            arg if arg.starts_with("--label=") => plan.labels.push(arg[8..].to_owned()),
-            arg if arg.len() > 1
-                && arg[1..]
-                    .bytes()
-                    .all(|flag| matches!(flag, b'u' | b'q' | b'r')) =>
-            {
-                if arg.contains('q') {
-                    plan.mode = DiffMode::Brief;
-                } else if arg.contains('u') && plan.mode != DiffMode::Brief {
-                    plan.mode = DiffMode::Unified;
-                }
-                plan.recursive |= arg.contains('r');
-            }
-            other => return Err(text_coreutils::diff_unknown_flag(other)),
-        }
-    }
-    if plan.labels.len() > 2 {
-        return Err(text_coreutils::unsupported_plain(
-            "diff supports at most two labels".into(),
-        ));
-    }
-    Ok(plan)
+    Ok(DiffPlan {
+        operands: std::mem::take(&mut flags.operands),
+        labels: std::mem::take(&mut flags.labels),
+        options: std::mem::take(&mut flags.options),
+        recursive: flags.recursive,
+        mode,
+        flags,
+    })
 }
 
 fn parse_du_plan(args: &[String]) -> Result<DuPlan, FlintError> {
-    let mut targets = Vec::new();
-    let mut summarize = false;
-    let mut human_readable = false;
-    let mut operands_only = false;
-    for arg in args {
-        if operands_only {
-            targets.push(arg.clone());
-            continue;
-        }
-        match arg.as_str() {
-            "--" => operands_only = true,
-            "-s" | "--summarize" => summarize = true,
-            "-sh" => {
-                summarize = true;
-                human_readable = true;
-            }
-            option if option.starts_with('-') => return Err(unsupported_option(arg)),
-            _ => targets.push(arg.clone()),
-        }
-    }
-    if targets.is_empty() {
-        targets.push(".".into());
-    }
-    Ok(DuPlan {
-        targets,
-        summarize,
-        human_readable,
-    })
+    crate::du_usage::parse(args).map_err(|e| FlintError::new(ErrorCode::UnsupportedConstruct, e))
 }
 
 fn parse_test_plan(name: &str, args: &[String]) -> Result<TestPlan, FlintError> {
@@ -3095,8 +3066,16 @@ fn classify_operand(filesystem: &FileSystem, cwd: &Path, path: &str) -> Result<(
 ///
 /// Digests are computed over RAW BYTES, never over a decoded `String`, so a
 /// file holding NUL or invalid UTF-8 still hashes to its true digest.
-fn hash_line(algorithm: HashAlgorithm, bytes: &[u8], label: &str) -> String {
-    format!("{}  {label}\n", algorithm.digest(bytes))
+fn hash_line(
+    algorithm: HashAlgorithm,
+    bytes: &[u8],
+    label: &str,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+) -> Result<String, FlintError> {
+    Ok(format!(
+        "{}  {label}\n",
+        algorithm.digest(bytes, cancel_reason)?
+    ))
 }
 
 /// The failed-operand result: diagnostic on stderr, nonzero status, script
@@ -3232,88 +3211,6 @@ fn printf_integer(value: &str) -> (i64, Option<&'static str>) {
         None
     };
     (number, error)
-}
-
-fn printf_bytes(format: &str, values: &[String]) -> Result<(Vec<u8>, Vec<u8>, i32), FlintError> {
-    let mut out = Vec::new();
-    let mut stderr = Vec::new();
-    let mut status = 0;
-    let mut value_index = 0;
-    loop {
-        let pass_start = value_index;
-        let mut chars = format.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c != '%' {
-                if c == '\\' {
-                    match chars.next() {
-                        Some('a') => out.push(0x07),
-                        Some('b') => out.push(0x08),
-                        Some('e' | 'E') => out.push(0x1b),
-                        Some('f') => out.push(0x0c),
-                        Some('n') => out.push(b'\n'),
-                        Some('t') => out.push(b'\t'),
-                        Some('r') => out.push(b'\r'),
-                        Some('v') => out.push(0x0b),
-                        Some('\\') => out.push(b'\\'),
-                        Some('0') => {
-                            let mut byte = 0u8;
-                            for _ in 0..2 {
-                                let Some(next @ '0'..='7') = chars.peek().copied() else {
-                                    break;
-                                };
-                                chars.next();
-                                byte = byte * 8 + next.to_digit(8).unwrap() as u8;
-                            }
-                            out.push(byte);
-                        }
-                        Some(other) => {
-                            out.push(b'\\');
-                            out.extend(other.to_string().as_bytes());
-                        }
-                        None => out.push(b'\\'),
-                    }
-                } else {
-                    out.extend(c.to_string().as_bytes());
-                }
-                continue;
-            }
-            match chars.next() {
-                Some('%') => out.push(b'%'),
-                Some(kind @ ('s' | 'd' | 'c')) => {
-                    let value = values.get(value_index).map(String::as_str);
-                    match kind {
-                        's' => out.extend(value.unwrap_or_default().as_bytes()),
-                        'd' => match value {
-                            Some(value) => {
-                                let (number, error) = printf_integer(value);
-                                out.extend(number.to_string().as_bytes());
-                                if let Some(error) = error {
-                                    status = 1;
-                                    stderr.extend(format!("printf: {value}: {error}\n").as_bytes());
-                                }
-                            }
-                            None => out.push(b'0'),
-                        },
-                        'c' => {
-                            out.push(
-                                value
-                                    .and_then(|value| value.as_bytes().first().copied())
-                                    .unwrap_or(0),
-                            );
-                        }
-                        _ => unreachable!(),
-                    }
-                    value_index += 1;
-                }
-                Some(other) => return Err(unsupported_option(&format!("%{other}"))),
-                None => out.push(b'%'),
-            }
-        }
-        if value_index >= values.len() || value_index == pass_start {
-            break;
-        }
-    }
-    Ok((out, stderr, status))
 }
 
 fn printf_format_args(args: &[String]) -> &[String] {
@@ -3588,6 +3485,28 @@ pub(crate) fn run_builtin_interruptible(
     effects: &BuiltinEffects,
     cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
+    run_builtin_with_output_budget(
+        name,
+        args,
+        input,
+        cwd,
+        filesystem,
+        effects,
+        cancel_reason,
+        crate::api::ExecutionLimits::default().combined_observed_bytes,
+    )
+}
+
+pub(crate) fn run_builtin_with_output_budget(
+    name: &str,
+    args: &[String],
+    input: &[u8],
+    cwd: &Path,
+    filesystem: &FileSystem,
+    effects: &BuiltinEffects,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+    output_budget: u64,
+) -> Result<BuiltinOutput, FlintError> {
     match name {
         ":" | "true" | "false" => Ok(output(Vec::new(), if name == "false" { 1 } else { 0 }, cwd)),
         "echo" => {
@@ -3602,7 +3521,21 @@ pub(crate) fn run_builtin_interruptible(
         "printf" => {
             let args = printf_format_args(args);
             let format = args.first().map(String::as_str).unwrap_or_default();
-            let (stdout, stderr, status) = printf_bytes(format, &args[args.len().min(1)..])?;
+            let (stdout, stderr, status) = printf_format::render(
+                format,
+                &args[args.len().min(1)..],
+                usize::try_from(output_budget).unwrap_or(usize::MAX),
+                printf_integer,
+                || check_cancellation(cancel_reason),
+            )
+            .map_err(|failure| match failure {
+                printf_format::Failure::Unsupported(ch) => unsupported_option(&format!("%{ch}")),
+                printf_format::Failure::OutputLimit => FlintError::new(
+                    ErrorCode::OutputLimitExceeded,
+                    "combined output limit exceeded",
+                ),
+                printf_format::Failure::Interrupted(error) => error,
+            })?;
             let mut result = output(stdout, status, cwd);
             result.stderr = stderr;
             Ok(result)
@@ -3748,16 +3681,25 @@ pub(crate) fn run_builtin_interruptible(
             // makes the command fail, and that is a shell result, not an abort.
             let plan = effects.cat_plan.as_ref().expect("cat interpretation");
             let mut out = Vec::new();
+            let mut formatter = cat_format::Formatter::new(plan.format);
+            let mut append = |input: &[u8]| -> Result<(), FlintError> {
+                for chunk in input.chunks(64 * 1024) {
+                    check_cancellation(cancel_reason)?;
+                    formatter.append(chunk, &mut out);
+                }
+                Ok(())
+            };
             let mut stderr = Vec::new();
             let mut code = 0;
             if plan.inputs.is_empty() {
-                out.extend_from_slice(input);
+                append(input)?;
             }
             let mut unread_stdin = input;
             for source in &plan.inputs {
+                check_cancellation(cancel_reason)?;
                 let path = match source {
                     CatInput::Stdin => {
-                        out.extend_from_slice(std::mem::take(&mut unread_stdin));
+                        append(std::mem::take(&mut unread_stdin))?;
                         continue;
                     }
                     CatInput::Empty => continue,
@@ -3769,8 +3711,19 @@ pub(crate) fn run_builtin_interruptible(
                     code = reported.code;
                     continue;
                 }
-                match read_path(filesystem, path, cwd) {
-                    Ok(bytes) => out.extend(bytes),
+                match filesystem.read_interruptible(cwd, Path::new(path), None, cancel_reason) {
+                    Ok(bytes) => append(&bytes)?,
+                    Err(error)
+                        if matches!(
+                            error.code,
+                            ErrorCode::Cancelled
+                                | ErrorCode::TimedOut
+                                | ErrorCode::IoDenied
+                                | ErrorCode::PolicyDenied
+                        ) =>
+                    {
+                        return Err(error)
+                    }
                     Err(error) => {
                         let reported = operand_failure(
                             "cat",
@@ -3796,6 +3749,9 @@ pub(crate) fn run_builtin_interruptible(
             filesystem,
             cwd,
             input,
+            effects.stdin_is_file,
+            output_budget,
+            cancel_reason,
         ),
         "nl" => {
             let plan = effects.nl_plan.as_ref().expect("nl interpretation");
@@ -3806,7 +3762,7 @@ pub(crate) fn run_builtin_interruptible(
             let mut shared = text_coreutils::byte_records(input);
             let mut number = 0usize;
             for spec in &plan.inputs {
-                let mut lines = match TextLines::read(filesystem, cwd, spec)? {
+                let mut lines = match TextLines::read(filesystem, cwd, spec, cancel_reason)? {
                     Ok(lines) => lines,
                     Err(failure) => {
                         let failure = operand_failure("nl", spec.name(), failure, cwd);
@@ -3816,6 +3772,7 @@ pub(crate) fn run_builtin_interruptible(
                     }
                 };
                 while let Some(line) = lines.next(&mut shared) {
+                    check_cancellation(cancel_reason)?;
                     if line.is_empty() && !plan.number_all {
                         result.stdout.extend_from_slice(b"       \n");
                     } else {
@@ -3835,21 +3792,21 @@ pub(crate) fn run_builtin_interruptible(
             if let Some(message) = &plan.refusal {
                 return Ok(refusal(message.clone(), cwd));
             }
-            run_comm(plan, filesystem, cwd, input)
+            run_comm(plan, filesystem, cwd, input, cancel_reason)
         }
         "paste" => {
             let plan = effects.paste_plan.as_ref().expect("paste interpretation");
             if let Some(message) = &plan.refusal {
                 return Ok(refusal(message.clone(), cwd));
             }
-            run_paste(plan, filesystem, cwd, input)
+            run_paste(plan, filesystem, cwd, input, cancel_reason)
         }
         "rev" => {
             let plan = effects.rev_plan.as_ref().expect("rev interpretation");
             if let Some(message) = &plan.refusal {
                 return Ok(refusal(message.clone(), cwd));
             }
-            run_rev(plan, filesystem, cwd, input)
+            run_rev(plan, filesystem, cwd, input, cancel_reason)
         }
         "wc" => text_coreutils::wc(
             effects.wc_plan.as_ref().expect("wc interpretation"),
@@ -3857,20 +3814,23 @@ pub(crate) fn run_builtin_interruptible(
             cwd,
             input,
             effects.stdin_is_file,
+            cancel_reason,
         ),
         "diff" => text_coreutils::diff_files(
             effects.diff_plan.as_ref().expect("diff interpretation"),
             filesystem,
             cwd,
             input,
+            cancel_reason,
+            output_budget,
         ),
         "cut" => {
             let plan = effects.cut_plan.as_ref().expect("cut interpretation");
-            text_coreutils::cut(plan, filesystem, cwd, input)
+            text_coreutils::cut(plan, filesystem, cwd, input, cancel_reason, output_budget)
         }
         "tr" => {
             let plan = effects.tr_plan.as_ref().expect("tr interpretation");
-            text_coreutils::tr(plan, filesystem, cwd, input)
+            text_coreutils::tr(plan, filesystem, cwd, input, cancel_reason)
         }
         "tee" => {
             let plan = effects.tee_plan.as_ref().expect("tee interpretation");
@@ -3891,30 +3851,20 @@ pub(crate) fn run_builtin_interruptible(
             }
             let mut out = String::new();
             for (target, snapshot) in plan.targets.iter().zip(&snapshot.targets) {
-                let display = target.trim_end_matches(['/', '\\']);
-                if snapshot.display != display {
+                check_cancellation(cancel_reason)?;
+                if snapshot.display != *target {
                     return Err(FlintError::new(
                         ErrorCode::InternalError,
                         "du traversal target changed after authorization",
                     ));
                 }
-                if plan.summarize || !snapshot.is_directory {
-                    let size = if plan.human_readable {
-                        human_size(snapshot.bytes)
-                    } else {
-                        snapshot.bytes.div_ceil(1024).to_string()
-                    };
-                    out.push_str(&format!("{size}\t{display}\n"));
-                } else {
-                    for entry in &snapshot.entries_postorder {
-                        if entry.is_directory {
-                            out.push_str(&format!(
-                                "{}\t{}\n",
-                                entry.bytes.div_ceil(1024),
-                                entry.display
-                            ));
-                        }
-                    }
+                for entry in &snapshot.entries_postorder {
+                    check_cancellation(cancel_reason)?;
+                    out.push_str(&format!(
+                        "{}\t{}\n",
+                        plan.format_size(entry.bytes),
+                        entry.display
+                    ));
                 }
             }
             Ok(output(out.into_bytes(), 0, cwd))
@@ -3924,12 +3874,16 @@ pub(crate) fn run_builtin_interruptible(
             filesystem,
             cwd,
             input,
+            cancel_reason,
+            output_budget,
         ),
         "uniq" => text_coreutils::uniq(
             effects.uniq_plan.as_ref().expect("uniq interpretation"),
             filesystem,
             cwd,
             input,
+            cancel_reason,
+            output_budget,
         ),
         "grep" | "findstr" => {
             let plan = effects.grep_plan.as_ref().expect("grep interpretation");
@@ -4001,11 +3955,13 @@ pub(crate) fn run_builtin_interruptible(
             let mut show_names = plan.implicit_directory || plan.paths.len() > 1;
             let counted = plan.count && !plan.files_with_matches;
             let read_source = |path: &Path| {
-                if plan.text_mode {
-                    filesystem.read_limited(cwd, path, crate::search::MAX_GREP_SOURCE)
-                } else {
-                    filesystem.read(cwd, path)
-                }
+                check_cancellation(cancel_reason)?;
+                filesystem.read_interruptible(
+                    cwd,
+                    path,
+                    plan.text_mode.then_some(crate::search::MAX_GREP_SOURCE),
+                    cancel_reason,
+                )
             };
             if plan.paths.is_empty() {
                 sources.push(GrepSource {
@@ -4017,6 +3973,7 @@ pub(crate) fn run_builtin_interruptible(
             } else {
                 let mut unread_stdin = input;
                 for path in &plan.paths {
+                    check_cancellation(cancel_reason)?;
                     if !text_coreutils::real_path(path) {
                         let (label, bytes) = if path == "/dev/null" {
                             (path.as_str(), Vec::new())
@@ -4107,6 +4064,7 @@ pub(crate) fn run_builtin_interruptible(
                             &p,
                             &plan.exclude_dir,
                             plan.follow_links,
+                            cancel_reason,
                         )? {
                             let relative = relative.to_string_lossy().replace('\\', "/");
                             // T05: `--include` filters by basename glob.
@@ -4182,6 +4140,7 @@ pub(crate) fn run_builtin_interruptible(
             let mut prev_group: Option<(usize, usize)> = None;
             let mut read_window = crate::search::GrepReadWindow::new(cancel_reason);
             for (source_index, source) in sources.iter().enumerate() {
+                check_cancellation(cancel_reason)?;
                 let crate::search::GrepSelection {
                     lines,
                     selected,
@@ -4257,6 +4216,7 @@ pub(crate) fn run_builtin_interruptible(
                 if !plan.context_requested {
                     if !plan.only_matching || !plan.invert {
                         for &index in &selected {
+                            check_cancellation(cancel_reason)?;
                             emit(&mut out, index, b':', lines[index]);
                         }
                     }
@@ -4267,6 +4227,7 @@ pub(crate) fn run_builtin_interruptible(
                     // selected lines are `N:` and context lines are `N-`.
                     let mut groups: Vec<(usize, usize)> = Vec::new();
                     for &index in &selected {
+                        check_cancellation(cancel_reason)?;
                         let start = index.saturating_sub(plan.before);
                         let end = index
                             .saturating_add(plan.after)
@@ -4277,6 +4238,7 @@ pub(crate) fn run_builtin_interruptible(
                         }
                     }
                     for &(start, end) in groups.iter() {
+                        check_cancellation(cancel_reason)?;
                         // C55 f1-f5: the `--` separator logic is global across
                         // the whole output stream — disjoint groups separate
                         // (f1), touching windows merge (f2), and the
@@ -4292,6 +4254,7 @@ pub(crate) fn run_builtin_interruptible(
                         }
                         prev_group = Some((source_index, end));
                         for (index, line) in lines.iter().enumerate().take(end + 1).skip(start) {
+                            check_cancellation(cancel_reason)?;
                             let separator = if selected.binary_search(&index).is_ok() {
                                 b':'
                             } else {
@@ -4362,6 +4325,7 @@ pub(crate) fn run_builtin_interruptible(
             };
             let mut unread_stdin = input;
             for source in sources {
+                check_cancellation(cancel_reason)?;
                 let path = match source {
                     None | Some(HashInput::Stdin(_)) => {
                         out.extend_from_slice(
@@ -4369,7 +4333,8 @@ pub(crate) fn run_builtin_interruptible(
                                 plan.algorithm,
                                 std::mem::take(&mut unread_stdin),
                                 source.map_or("-", HashInput::label),
-                            )
+                                cancel_reason,
+                            )?
                             .as_bytes(),
                         );
                         continue;
@@ -4377,7 +4342,9 @@ pub(crate) fn run_builtin_interruptible(
                     Some(HashInput::Empty(label)) => {
                         // `/dev/null` digests the EMPTY input, which is a real
                         // digest and not an error.
-                        out.extend_from_slice(hash_line(plan.algorithm, &[], label).as_bytes());
+                        out.extend_from_slice(
+                            hash_line(plan.algorithm, &[], label, cancel_reason)?.as_bytes(),
+                        );
                         continue;
                     }
                     Some(HashInput::File(path)) => path,
@@ -4389,9 +4356,9 @@ pub(crate) fn run_builtin_interruptible(
                     continue;
                 }
                 match read_path(filesystem, path, cwd) {
-                    Ok(bytes) => {
-                        out.extend_from_slice(hash_line(plan.algorithm, &bytes, path).as_bytes())
-                    }
+                    Ok(bytes) => out.extend_from_slice(
+                        hash_line(plan.algorithm, &bytes, path, cancel_reason)?.as_bytes(),
+                    ),
                     Err(error) => {
                         let reported = operand_failure(
                             command,
@@ -4410,7 +4377,16 @@ pub(crate) fn run_builtin_interruptible(
         }
         "ls" | "dir" => {
             let plan = effects.ls_plan.as_ref().expect("ls interpretation");
-            run_ls(&plan.options, &plan.targets, cwd, filesystem)
+            run_ls(
+                &plan.options,
+                &plan.targets,
+                cwd,
+                filesystem,
+                cancel_reason,
+                None,
+                output_budget,
+                None,
+            )
         }
         "mkdir" | "md" => {
             let plan = effects.mkdir_plan.as_ref().expect("mkdir interpretation");
@@ -4599,7 +4575,8 @@ pub(crate) fn run_builtin_interruptible(
         }
         "find" => {
             let validated = effects.find_plan.as_ref().expect("find interpretation");
-            let (stdout, stderr) = crate::find::run_find_command(filesystem, cwd, validated)?;
+            let (stdout, stderr) =
+                crate::find::run_find_command(filesystem, cwd, validated, cancel_reason)?;
             let mut result = output(stdout, i32::from(!stderr.is_empty()), cwd);
             result.stderr = stderr;
             Ok(result)
@@ -4904,75 +4881,146 @@ pub(crate) fn run_builtin_interruptible(
                     cwd,
                 ));
             }
-            if invocation.plan.in_place && invocation.file.is_none() {
+            if invocation.plan.in_place && invocation.files.is_empty() {
                 return Ok(output_with_stderr(
                     b"sed: -i requires a file operand\n".to_vec(),
                     1,
                     cwd,
                 ));
             }
-            let input_bytes = match text_coreutils::read_input(
-                filesystem,
-                cwd,
-                invocation.file.as_deref(),
-                input,
-            )? {
-                Ok(bytes) => bytes,
-                Err(OperandFailure::IsDirectory) if invocation.plan.in_place => {
-                    let file = invocation.file.as_deref().expect("in-place file");
-                    return Ok(output_with_stderr(
-                        format!("sed: couldn't edit {file}: not a regular file\n").into_bytes(),
-                        4,
-                        cwd,
-                    ));
-                }
-                Err(failure) => {
-                    let file = invocation.file.as_deref().unwrap_or("-");
-                    let (action, status) = if matches!(
-                        failure,
-                        OperandFailure::Missing
-                            | OperandFailure::NotADirectory
-                            | OperandFailure::PermissionDenied
-                    ) {
-                        ("can't read", 2)
-                    } else {
-                        ("read error on", 4)
-                    };
-                    return Ok(output_with_stderr(
-                        format!("sed: {action} {file}: {}\n", failure.reason()).into_bytes(),
-                        status,
-                        cwd,
-                    ));
-                }
-            };
-            let result = sed_awk::run_sed(&invocation.plan, &input_bytes)?;
             if invocation.plan.in_place {
-                let file = invocation.file.as_ref().expect("checked above");
                 let mut mutations = Vec::new();
-                if !invocation.plan.backup_suffix.is_empty() {
-                    let backup = format!("{file}{}", invocation.plan.backup_suffix);
-                    mutations.push(filesystem.write(
+                let mut stderr = Vec::new();
+                let mut code = 0;
+                let mut stdin_used = false;
+                for file in &invocation.files {
+                    check_cancellation(cancel_reason)?;
+                    let file_is_stdin = matches!(file.as_str(), "-" | "/dev/stdin");
+                    let file_input = if file_is_stdin && std::mem::replace(&mut stdin_used, true) {
+                        &[][..]
+                    } else if file_is_stdin {
+                        input
+                    } else {
+                        &[][..]
+                    };
+                    let input_bytes = match text_coreutils::read_input_interruptible(
+                        filesystem,
                         cwd,
-                        Path::new(&backup),
-                        &input_bytes,
-                        false,
-                    )?);
-                }
-                match filesystem.write(cwd, Path::new(file), &result, false) {
-                    Ok(path) => mutations.push(path),
-                    Err(mut error) => {
-                        if !mutations.is_empty() {
-                            error.partial_mutations.extend(mutations);
-                            error.cleanup_complete = Some(false);
+                        Some(file),
+                        file_input,
+                        cancel_reason,
+                    )? {
+                        Ok(bytes) => bytes,
+                        Err(OperandFailure::IsDirectory) => {
+                            code = code.max(4);
+                            stderr.extend_from_slice(
+                                format!("sed: couldn't edit {file}: not a regular file\n")
+                                    .as_bytes(),
+                            );
+                            break;
                         }
-                        return Err(error);
+                        Err(failure) => {
+                            let (action, status) = if matches!(
+                                failure,
+                                OperandFailure::Missing
+                                    | OperandFailure::NotADirectory
+                                    | OperandFailure::PermissionDenied
+                            ) {
+                                ("can't read", 2)
+                            } else {
+                                ("read error on", 4)
+                            };
+                            code = code.max(status);
+                            stderr.extend_from_slice(
+                                format!("sed: {action} {file}: {}\n", failure.reason()).as_bytes(),
+                            );
+                            continue;
+                        }
+                    };
+                    let result = sed_awk::run_sed(&invocation.plan, &input_bytes, cancel_reason)?;
+                    if !invocation.plan.backup_suffix.is_empty() {
+                        let backup = format!("{file}{}", invocation.plan.backup_suffix);
+                        match filesystem.write(cwd, Path::new(&backup), &input_bytes, false) {
+                            Ok(path) => mutations.push(path),
+                            Err(mut error) => {
+                                error.partial_mutations.extend(mutations);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    match filesystem.write(cwd, Path::new(file), &result, false) {
+                        Ok(path) => mutations.push(path),
+                        Err(mut error) => {
+                            error.partial_mutations.extend(mutations);
+                            return Err(error);
+                        }
                     }
                 }
-                let mut completed = output(Vec::new(), 0, cwd);
+                let mut completed = output(Vec::new(), code, cwd);
+                completed.stderr = stderr;
                 completed.mutations = mutations;
                 Ok(completed)
             } else {
-                Ok(output(result, 0, cwd))
+                let files: Vec<Option<&str>> = if invocation.files.is_empty() {
+                    vec![None]
+                } else {
+                    invocation
+                        .files
+                        .iter()
+                        .map(|file| Some(file.as_str()))
+                        .collect()
+                };
+                let mut streams = Vec::new();
+                let mut stderr = Vec::new();
+                let mut code = 0;
+                let mut stdin_used = false;
+                for file in files {
+                    check_cancellation(cancel_reason)?;
+                    let file_is_stdin = file.is_none_or(|file| matches!(file, "-" | "/dev/stdin"));
+                    let file_input = if file_is_stdin && std::mem::replace(&mut stdin_used, true) {
+                        &[][..]
+                    } else if file_is_stdin {
+                        input
+                    } else {
+                        &[][..]
+                    };
+                    let bytes = match text_coreutils::read_input_interruptible(
+                        filesystem,
+                        cwd,
+                        file,
+                        file_input,
+                        cancel_reason,
+                    )? {
+                        Ok(bytes) => bytes,
+                        Err(failure) => {
+                            let name = file.unwrap_or("-");
+                            let (action, status) = if matches!(
+                                failure,
+                                OperandFailure::Missing
+                                    | OperandFailure::NotADirectory
+                                    | OperandFailure::PermissionDenied
+                            ) {
+                                ("can't read", 2)
+                            } else {
+                                ("read error on", 4)
+                            };
+                            code = code.max(status);
+                            stderr.extend_from_slice(
+                                format!("sed: {action} {name}: {}\n", failure.reason()).as_bytes(),
+                            );
+                            if status == 4 {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    streams.push(bytes);
+                }
+                let stream_refs: Vec<&[u8]> = streams.iter().map(Vec::as_slice).collect();
+                let result = sed_awk::run_sed_files(&invocation.plan, &stream_refs, cancel_reason)?;
+                let mut completed = output(result, code, cwd);
+                completed.stderr = stderr;
+                Ok(completed)
             }
         }
         "awk" => {
@@ -4988,27 +5036,80 @@ pub(crate) fn run_builtin_interruptible(
                     cwd,
                 ));
             }
-            let (input_bytes, filename): (Vec<u8>, String) = match &invocation.file {
-                Some(file) => match filesystem.read(cwd, Path::new(file)) {
-                    Ok(bytes) => (bytes, file.clone()),
-                    Err(error) if error.io_failure.is_some() => {
-                        return Ok(output_with_stderr(
-                            format!("awk: fatal: cannot open file `{file}' for reading: No such file or directory\n").into_bytes(),
-                            2,
-                            cwd,
-                        ));
-                    }
-                    Err(error) => return Err(error),
-                },
-                None => (input.to_vec(), "-".to_string()),
+            let files: Vec<Option<&str>> = if !invocation.reads_input() {
+                Vec::new()
+            } else if invocation.files.is_empty() {
+                vec![None]
+            } else {
+                invocation
+                    .files
+                    .iter()
+                    .map(|file| Some(file.as_str()))
+                    .collect()
             };
-            let input = String::from_utf8_lossy(&input_bytes).into_owned();
-            let result =
-                sed_awk::run_awk(&invocation.rules, &input, &filename, invocation.separator);
-            Ok(output(result.into_bytes(), 0, cwd))
+            let mut inputs = Vec::new();
+            let mut stderr = Vec::new();
+            let mut code = 0;
+            let mut fatal_open = false;
+            let mut stdin_used = false;
+            for file in files {
+                check_cancellation(cancel_reason)?;
+                let file_is_stdin = file.is_none_or(|file| matches!(file, "-" | "/dev/stdin"));
+                let file_input = if file_is_stdin && std::mem::replace(&mut stdin_used, true) {
+                    &[][..]
+                } else if file_is_stdin {
+                    input
+                } else {
+                    &[][..]
+                };
+                let bytes = match text_coreutils::read_input_interruptible(
+                    filesystem,
+                    cwd,
+                    file,
+                    file_input,
+                    cancel_reason,
+                )? {
+                    Ok(bytes) => bytes,
+                    Err(OperandFailure::IsDirectory) => {
+                        if let Some(file) = file {
+                            stderr.extend_from_slice(
+                                format!("awk: warning: command line argument `{file}' is a directory: skipped\n").as_bytes(),
+                            );
+                            inputs.push((file.to_string(), String::new()));
+                            continue;
+                        }
+                        unreachable!("stdin is always readable");
+                    }
+                    Err(failure) => {
+                        let file = file.unwrap_or("-");
+                        code = 2;
+                        fatal_open = true;
+                        stderr.extend_from_slice(
+                            format!(
+                                "awk: fatal: cannot open file `{file}' for reading: {}\n",
+                                failure.reason()
+                            )
+                            .as_bytes(),
+                        );
+                        break;
+                    }
+                };
+                let filename = file.unwrap_or("-").to_string();
+                inputs.push((filename, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+            let result = sed_awk::run_awk(
+                &invocation.rules,
+                &inputs,
+                invocation.separator,
+                cancel_reason,
+                !fatal_open,
+            )?;
+            let mut completed = output(result.into_bytes(), code, cwd);
+            completed.stderr = stderr;
+            Ok(completed)
         }
         "which" | "type" => Ok(lookup_command(name, args, cwd, |_| None)),
-        "sleep" => run_sleep(args, None, cwd),
+        "sleep" => run_sleep_interruptible(args, None, cwd, cancel_reason),
         "date" => {
             let plan = effects.date_plan.as_ref().expect("date interpretation");
             let now = std::time::SystemTime::now();
@@ -5060,6 +5161,7 @@ pub(crate) fn run_builtin_interruptible(
             }
             let mut out = String::new();
             for index in 0..count {
+                check_cancellation(cancel_reason)?;
                 let value = start + (index as f64) * step;
                 out.push_str(&format_seq_value(value, decimals));
                 out.push('\n');
@@ -5080,13 +5182,15 @@ pub(crate) fn run_builtin_interruptible(
             let mut any_child_failed = false;
             for invocation in plan.invocations {
                 let effects = interpret_builtin_effects(&plan.command, &invocation)?;
-                let result = run_builtin_with_effects(
+                let result = run_builtin_with_output_budget(
                     &plan.command,
                     &invocation,
                     &[],
                     cwd,
                     filesystem,
                     &effects,
+                    cancel_reason,
+                    output_budget.saturating_sub(combined.output_bytes()),
                 )?;
                 combined.stdout.extend(result.stdout);
                 combined.stderr.extend(result.stderr);
@@ -5213,15 +5317,17 @@ pub(crate) fn duration_seconds(raw: &str) -> Option<f64> {
     (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
 }
 
-pub(crate) fn run_sleep(
+pub(crate) fn run_sleep_interruptible(
     args: &[String],
     deadline: Option<std::time::Instant>,
     cwd: &Path,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     run_sleep_with_clock(
         args,
         deadline,
         cwd,
+        cancel_reason,
         std::time::Instant::now,
         std::thread::sleep,
     )
@@ -5231,6 +5337,7 @@ fn run_sleep_with_clock(
     args: &[String],
     deadline: Option<std::time::Instant>,
     cwd: &Path,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
     now: impl Fn() -> std::time::Instant,
     sleep: impl Fn(std::time::Duration),
 ) -> Result<BuiltinOutput, FlintError> {
@@ -5287,6 +5394,7 @@ fn run_sleep_with_clock(
         if remaining.is_zero() {
             return Ok(output(Vec::new(), 0, cwd));
         }
+        check_cancellation(cancel_reason)?;
         let slice = remaining.min(Duration::from_millis(25));
         sleep(slice.min(remaining_budget.unwrap_or(slice)));
     }
@@ -5453,6 +5561,10 @@ pub(crate) struct LsOptions {
     all: bool,
     almost_all: bool,
     directory: bool,
+    recursive: bool,
+    size_sort: bool,
+    human: bool,
+    ignore: Vec<String>,
     /// C38: `-l`/`--long` long-format rows.
     long: bool,
     /// C38: `-t` newest-first ordering.
@@ -5466,6 +5578,7 @@ pub(crate) struct LsOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LsTimeStyle {
     FullIso,
+    LongIso,
     Format(String),
 }
 
@@ -5473,7 +5586,8 @@ fn parse_ls_args(args: &[String]) -> Result<(LsOptions, Vec<String>), FlintError
     let mut options = LsOptions::default();
     let mut paths = Vec::new();
     let mut options_enabled = true;
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         if options_enabled && arg == "--" {
             options_enabled = false;
             continue;
@@ -5481,13 +5595,15 @@ fn parse_ls_args(args: &[String]) -> Result<(LsOptions, Vec<String>), FlintError
         if options_enabled && arg == "--time-style=locale" {
             return Err(FlintError::new(
                 ErrorCode::UnsupportedConstruct,
-                "Flint does not support ls --time-style=locale; supported: full-iso or +FORMAT; rewrite using the supported batch-shell subset",
+                "Flint does not support ls --time-style=locale; supported: full-iso, long-iso or +FORMAT; rewrite using the supported batch-shell subset",
             ));
         }
         if options_enabled && arg.starts_with("--time-style=") {
             let value = arg["--time-style=".len()..].to_string();
             options.time_style = Some(if value == "full-iso" {
                 LsTimeStyle::FullIso
+            } else if value == "long-iso" {
+                LsTimeStyle::LongIso
             } else if let Some(spec) = value.strip_prefix('+') {
                 // Validate the strftime set now so an unknown specifier
                 // refuses at parse, exactly as the date refusal does.
@@ -5497,91 +5613,143 @@ fn parse_ls_args(args: &[String]) -> Result<(LsOptions, Vec<String>), FlintError
                 return Err(FlintError::new(
                     ErrorCode::UnsupportedConstruct,
                     format!(
-                        "Flint does not support ls --time-style={value}; supported: full-iso or +FORMAT; rewrite using the supported batch-shell subset"
+                        "Flint does not support ls --time-style={value}; supported: full-iso, long-iso or +FORMAT; rewrite using the supported batch-shell subset"
                     ),
                 ));
             });
             continue;
         }
-        if options_enabled && arg == "-a" {
-            options.all = true;
-            continue;
-        }
-        if options_enabled && arg == "-A" {
-            options.almost_all = true;
-            continue;
-        }
-        if options_enabled && arg == "-d" {
-            options.directory = true;
-            continue;
-        }
-        if options_enabled && arg == "-l" {
-            options.long = true;
-            continue;
-        }
-        if options_enabled && arg == "-t" {
-            options.time_sort = true;
-            continue;
-        }
-        if options_enabled
-            && matches!(
-                arg.as_str(),
-                "--all" | "--almost-all" | "--directory" | "--long"
-            )
-        {
-            match arg.as_str() {
-                "--all" => options.all = true,
-                "--almost-all" => options.almost_all = true,
-                "--directory" => options.directory = true,
-                "--long" => options.long = true,
-                _ => unreachable!(),
-            }
-            continue;
-        }
-        if options_enabled && arg.starts_with('-') && arg != "-" {
-            for flag in arg[1..].chars() {
-                match flag {
-                    'a' => options.all = true,
-                    'A' => options.almost_all = true,
-                    'd' => options.directory = true,
-                    'l' => options.long = true,
-                    't' => options.time_sort = true,
-                    '1' => {}
-                    _ => {
-                        return Err(FlintError::new(
+        if options_enabled && matches!(arg.as_str(), "--ignore" | "-I") {
+            options.ignore.push(
+                args.next()
+                    .ok_or_else(|| {
+                        FlintError::new(
                             ErrorCode::UnsupportedConstruct,
-                            format!(
-                                "Flint does not support ls flag {arg} (supported: -a --all -A --almost-all -l --long -d --directory -t -1); rewrite using the supported batch-shell subset"
-                            ),
-                        ));
+                            "ls: missing ignore pattern",
+                        )
+                    })?
+                    .clone(),
+            );
+            continue;
+        }
+        if options_enabled {
+            if let Some(pattern) = arg.strip_prefix("--ignore=") {
+                options.ignore.push(pattern.into());
+                continue;
+            }
+            let short = match arg.as_str() {
+                "--all" => Some("a"),
+                "--almost-all" => Some("A"),
+                "--directory" => Some("d"),
+                "--long" => Some("l"),
+                "--recursive" => Some("R"),
+                "--human-readable" => Some("h"),
+                s if s.starts_with('-') && s != "-" => Some(&s[1..]),
+                _ => None,
+            };
+            if let Some(flags) = short {
+                for (offset, flag) in flags.char_indices() {
+                    match flag {
+                        'a' => { options.all=true; options.almost_all=false; }
+                        'A' => { options.almost_all=true; options.all=false; }
+                        'd' => options.directory=true, 'l' => options.long=true, '1' => {},
+                        't' => { options.time_sort=true; options.size_sort=false; }
+                        'S' => { options.size_sort=true; options.time_sort=false; }
+                        'h' => options.human=true, 'R' => options.recursive=true,
+                        'I' => {
+                            let rest = &flags[offset+1..];
+                            let pat = if rest.is_empty() { args.next().map(String::as_str).ok_or_else(|| FlintError::new(ErrorCode::UnsupportedConstruct, "ls: missing ignore pattern"))? } else { rest };
+                            options.ignore.push(pat.to_owned()); break;
+                        }
+                        _ => return Err(FlintError::new(ErrorCode::UnsupportedConstruct, format!("Flint does not support ls flag {arg}; rewrite using the supported batch-shell subset"))),
                     }
                 }
+                continue;
             }
-            continue;
         }
         paths.push(arg.clone());
     }
     Ok((options, paths))
 }
 
-fn run_ls(
+fn ls_ignored(pattern: &str, name: &str) -> Result<bool, FlintError> {
+    if name.starts_with('.') && !pattern.starts_with('.') && !pattern.starts_with("\\.") {
+        return Ok(false);
+    }
+    let mut text = String::new();
+    let mut mask = Vec::new();
+    let mut it = pattern.chars();
+    while let Some(ch) = it.next() {
+        if ch == '\\' {
+            let Some(ch) = it.next() else {
+                return Ok(false);
+            };
+            text.push(ch);
+            mask.push(false);
+        } else {
+            text.push(ch);
+            mask.push(true);
+        }
+    }
+    flint_core::pattern::try_matches(&text, &mask, name)
+}
+
+fn ls_ignored_by_any(patterns: &[String], name: &str) -> Result<bool, FlintError> {
+    for p in patterns {
+        if ls_ignored(p, name)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn run_ls(
     options: &LsOptions,
     interpreted_targets: &[String],
     cwd: &Path,
     filesystem: &FileSystem,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+    mut policy: Option<&mut dyn FnMut(&Path) -> Result<(), FlintError>>,
+    limit: u64,
+    deadline: Option<std::time::Instant>,
 ) -> Result<BuiltinOutput, FlintError> {
-    let options = options.clone();
-    let targets = interpreted_targets.to_vec();
+    if options.recursive && !options.directory && policy.is_none() {
+        return Err(FlintError::new(
+            ErrorCode::PolicyDenied,
+            "recursive ls requires descendant authorization",
+        ));
+    }
+    let checkpoint = || {
+        check_cancellation(cancel_reason)?;
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(FlintError::new(
+                ErrorCode::TimedOut,
+                "ls command deadline reached",
+            ));
+        }
+        Ok(())
+    };
+    let targets = interpreted_targets;
 
-    let mut files: Vec<(String, Option<std::fs::Metadata>)> = Vec::new();
+    let mut files: Vec<(String, Option<std::fs::Metadata>, PathBuf)> = Vec::new();
     let mut directories = Vec::new();
     let mut stderr = Vec::new();
     for target in targets {
-        match filesystem.metadata(cwd, Path::new(&target)) {
-            Ok(metadata) if metadata.is_dir() && !options.directory => {
-                directories.push(target);
+        checkpoint()?;
+        let meta = if options.recursive {
+            filesystem.entry_metadata(cwd, Path::new(&target))
+        } else {
+            filesystem.metadata(cwd, Path::new(&target))
+        };
+        match meta {
+            Ok(metadata)
+                if metadata.is_dir()
+                    && !options.directory
+                    && (!options.recursive || !crate::filesystem::is_reparse_point(&metadata)) =>
+            {
+                directories.push((target.clone(), Some(metadata), PathBuf::from(target)));
             }
-            Ok(metadata) => files.push((target, Some(metadata))),
+            Ok(metadata) => files.push((target.clone(), Some(metadata), PathBuf::from(target))),
             Err(error) => {
                 let failure = OperandFailure::from_metadata_error(error)?;
                 stderr.push(format!(
@@ -5594,74 +5762,125 @@ fn run_ls(
 
     // `-t` orders newest-first; the name breaks ties. Byte-order sort is the
     // default everywhere else (the observed Alpha/Beta/delta/gamma order).
-    let order_entries = |entries: &mut Vec<(String, Option<std::fs::Metadata>)>| {
-        if options.time_sort {
-            entries.sort_by(|(a, a_meta), (b, b_meta)| {
+    let order_entries = |entries: &mut Vec<(String, Option<std::fs::Metadata>, PathBuf)>| {
+        if options.size_sort {
+            let size = |m: &Option<std::fs::Metadata>| {
+                m.as_ref().map(|v| if v.is_dir() { 0 } else { v.len() })
+            };
+            entries
+                .sort_by(|(a, am, _), (b, bm, _)| size(bm).cmp(&size(am)).then_with(|| a.cmp(b)));
+        } else if options.time_sort {
+            entries.sort_by(|(a, a_meta, _), (b, b_meta, _)| {
                 let a_time = a_meta.as_ref().and_then(|m| m.modified().ok());
                 let b_time = b_meta.as_ref().and_then(|m| m.modified().ok());
                 b_time.cmp(&a_time).then_with(|| a.cmp(b))
             });
         } else {
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            entries.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
         }
     };
     order_entries(&mut files);
-    directories.sort();
-
-    let section_count = usize::from(!files.is_empty()) + directories.len();
-    let labelled = section_count > 1;
-    let mut sections: Vec<(Option<String>, Vec<String>)> = Vec::new();
-    if !files.is_empty() {
-        let mut rows = Vec::new();
-        for (name, metadata) in &files {
-            rows.push(render_ls_entry(name, metadata.as_ref(), &options)?);
+    order_entries(&mut directories);
+    let labelled = options.recursive || usize::from(!files.is_empty()) + directories.len() > 1;
+    let mut sections = 0usize;
+    let mut out = String::new();
+    let mut append = |s: &str| -> Result<(), FlintError> {
+        checkpoint()?;
+        if (out.len() as u64).saturating_add(s.len() as u64) > limit {
+            return Err(FlintError::new(
+                ErrorCode::OutputLimitExceeded,
+                "combined output limit exceeded",
+            ));
         }
-        sections.push((None, rows));
+        out.push_str(s);
+        Ok(())
+    };
+    for (name, meta, _) in files {
+        append(&render_ls_entry(&name, meta.as_ref(), options)?)?;
+        append("\n")?;
+        sections = 1;
     }
-    for directory in directories {
-        let mut entries: Vec<(String, Option<std::fs::Metadata>)> = filesystem
-            .read_dir(cwd, Path::new(&directory))?
-            .into_iter()
-            .filter_map(|entry| {
-                entry
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .filter(|name| options.all || options.almost_all || !name.starts_with('.'))
-            .map(|name| {
-                let path = Path::new(&directory).join(&name);
-                let metadata = filesystem.metadata(cwd, &path).ok();
-                (name, metadata)
-            })
-            .collect();
+    directories.reverse();
+    while let Some((display, dir_meta, raw_dir)) = directories.pop() {
+        checkpoint()?;
+        let dir = raw_dir.as_path();
+        let mut entries = Vec::new();
+        for child in filesystem.read_dir_with_check(cwd, dir, &checkpoint)? {
+            let Some(name) = child.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if name.starts_with('.') && !(options.all || options.almost_all) {
+                continue;
+            }
+            if ls_ignored_by_any(&options.ignore, &name)? {
+                continue;
+            }
+            checkpoint()?;
+            let meta =
+                if options.recursive || options.long || options.time_sort || options.size_sort {
+                    if let Some(policy) = policy.as_deref_mut() {
+                        policy(&child)?;
+                        checkpoint()?;
+                    }
+                    Some(filesystem.entry_metadata(cwd, &child)?)
+                } else {
+                    None
+                };
+            entries.push((name, meta, child));
+        }
         if options.all {
-            let dot = filesystem.metadata(cwd, Path::new(&directory)).ok();
-            let parent = filesystem
-                .metadata(cwd, &Path::new(&directory).join(".."))
-                .ok();
-            entries.push((".".into(), dot.clone()));
-            entries.push(("..".into(), parent.or(dot)));
+            for name in [".", ".."] {
+                if ls_ignored_by_any(&options.ignore, name)? {
+                    continue;
+                }
+                let meta = if name == "." {
+                    dir_meta.clone()
+                } else if options.long || options.size_sort || options.time_sort {
+                    let parent = filesystem.lexical(cwd, &dir.join(".."));
+                    if parent.starts_with(filesystem.root()) {
+                        if let Some(policy) = policy.as_deref_mut() {
+                            policy(&parent)?;
+                            checkpoint()?;
+                        }
+                        Some(filesystem.entry_metadata(cwd, &parent)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                entries.push((name.into(), meta, dir.join(name)));
+            }
         }
         order_entries(&mut entries);
-        let mut rows = Vec::new();
-        for (name, metadata) in &entries {
-            rows.push(render_ls_entry(name, metadata.as_ref(), &options)?);
+        if sections > 0 {
+            append("\n")?;
         }
-        sections.push((labelled.then_some(directory.clone()), rows));
-    }
-
-    let mut out = String::new();
-    for (index, (label, entries)) in sections.iter().enumerate() {
-        if index > 0 {
-            out.push('\n');
+        if labelled {
+            append(&display)?;
+            append(":\n")?;
         }
-        if let Some(label) = label {
-            out.push_str(label);
-            out.push_str(":\n");
+        sections += 1;
+        for (name, meta, _) in &entries {
+            append(&render_ls_entry(name, meta.as_ref(), options)?)?;
+            append("\n")?;
         }
-        for entry in entries {
-            out.push_str(entry);
-            out.push('\n');
+        if options.recursive {
+            for (name, meta, child) in entries.into_iter().rev() {
+                if name != "."
+                    && name != ".."
+                    && meta
+                        .as_ref()
+                        .is_some_and(|m| m.is_dir() && !crate::filesystem::is_reparse_point(m))
+                {
+                    let sep = if display.ends_with(['/', '\\']) {
+                        ""
+                    } else {
+                        "/"
+                    };
+                    directories.push((format!("{display}{sep}{name}"), meta, child));
+                }
+            }
         }
     }
     let status = if stderr.is_empty() { 0 } else { 2 };
@@ -5682,21 +5901,31 @@ fn render_ls_entry(
     options: &LsOptions,
 ) -> Result<String, FlintError> {
     let Some(metadata) = metadata else {
-        return Ok(name.to_string());
+        return Ok(if options.long {
+            format!("?????????? ? ? ? ? ? {name}")
+        } else {
+            name.to_string()
+        });
     };
     if !options.long {
         return Ok(name.to_string());
     }
     let is_dir = metadata.is_dir();
     let executable = !is_dir && executable_by_extension(name);
-    let type_char = if is_dir { 'd' } else { '-' };
+    let type_char = if crate::filesystem::is_reparse_point(metadata) {
+        'l'
+    } else if is_dir {
+        'd'
+    } else {
+        '-'
+    };
     let write = if metadata.permissions().readonly() {
         '-'
     } else {
         'w'
     };
     let execute = if is_dir || executable { 'x' } else { '-' };
-    let size = if is_dir { 0 } else { metadata.len() };
+    let size = ls_size(if is_dir { 0 } else { metadata.len() }, options.human);
     let modified = metadata
         .modified()
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
@@ -5709,6 +5938,7 @@ fn render_ls_entry(
             let format = if recent { "%b %e %H:%M" } else { "%b %e  %Y" };
             render_strftime(modified, format, "ls", false)?
         }
+        Some(LsTimeStyle::LongIso) => render_strftime(modified, "%Y-%m-%d %H:%M", "ls", false)?,
         Some(LsTimeStyle::FullIso) => {
             render_strftime(modified, "%Y-%m-%d %H:%M:%S%.9f %z", "ls", false)?
         }
@@ -5717,6 +5947,28 @@ fn render_ls_entry(
     Ok(format!(
         "{type_char}r{write}{execute}?????? ? ? ? {size} {rendered} {name}"
     ))
+}
+
+/// GNU-style binary display units: round upwards, keep a tenth below ten,
+/// and promote to the next unit rather than printing 1024K.
+fn ls_size(bytes: u64, human: bool) -> String {
+    if !human || bytes < 1024 {
+        return bytes.to_string();
+    }
+    let mut unit = 1024u128;
+    for suffix in ["K", "M", "G", "T", "P", "E"] {
+        let b = u128::from(bytes);
+        let tenths = (10 * b).div_ceil(unit);
+        if tenths < 100 {
+            return format!("{}.{}{suffix}", tenths / 10, tenths % 10);
+        }
+        let whole = b.div_ceil(unit);
+        if whole < 1024 {
+            return format!("{whole}{suffix}");
+        }
+        unit *= 1024;
+    }
+    unreachable!("all u64 sizes fit in EiB")
 }
 
 /// Windows executable extensions, matched case-insensitively: the observed
@@ -5738,6 +5990,30 @@ mod tests {
         DuTargetSnapshot, DuTraversalSnapshot, ErrorCode,
     };
     use crate::filesystem::FileSystem;
+
+    #[test]
+    fn ls_ignore_pattern_errors_never_admit_an_entry() {
+        let error = super::ls_ignored_by_any(&["?".repeat(135_000)], &"x".repeat(255)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidExpansion);
+    }
+
+    #[test]
+    fn p205_printf_xargs_low_level_shares_output_budget() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let fs = FileSystem::new(cwd).unwrap();
+        let argv = ["-n", "1", "printf", "%8s"].map(String::from);
+        let effects = interpret_builtin_effects("xargs", &argv).unwrap();
+        let run = |limit| {
+            super::run_builtin_with_output_budget(
+                "xargs", &argv, b"a b c d", cwd, &fs, &effects, None, limit,
+            )
+        };
+        assert_eq!(run(31).unwrap_err().code, ErrorCode::OutputLimitExceeded);
+        let result = run(32).unwrap();
+        assert_eq!(result.output_bytes(), 32);
+        assert_eq!(result.stdout, b"       a       b       c       d");
+    }
 
     #[test]
     fn sleep_clamp_and_deadline_use_controllable_time() {
@@ -5762,6 +6038,7 @@ mod tests {
                 &[raw.into()],
                 deadline,
                 Path::new("."),
+                None,
                 || clock.get(),
                 |duration| {
                     assert!(duration > Duration::ZERO && duration <= Duration::from_millis(50));
@@ -5784,19 +6061,15 @@ mod tests {
         let ls = interpret_builtin_effects("ls", &["--".into(), "-secret".into()]).unwrap();
         assert_eq!(ls.reads, vec!["-secret"]);
         assert_eq!(ls.ls_plan.unwrap().targets, vec!["-secret"]);
-        // C34: multiple operands are refused, but only after BOTH operands
-        // are declared as reads, so an authorization denial still outranks
-        // the refusal. The refusal is deferred to execution (D-17).
+        // C34: every independent operand is declared as a read before native
+        // execution, so an authorization denial cannot be broadened or skipped.
         let effects =
             interpret_builtin_effects("head", &["denied.txt".into(), "allowed.txt".into()])
                 .unwrap();
         assert_eq!(effects.reads, vec!["denied.txt", "allowed.txt"]);
         assert_eq!(
-            effects
-                .head_tail_plan
-                .as_ref()
-                .and_then(|plan| plan.refusal.as_deref()),
-            Some("head/tail with multiple files")
+            effects.head_tail_plan.as_ref().unwrap().paths,
+            vec!["denied.txt", "allowed.txt"]
         );
         assert_eq!(
             interpret_builtin_effects("wc", &["denied.txt".into(), "allowed.txt".into()])
@@ -5839,12 +6112,9 @@ mod tests {
         effects.du_snapshot = Some(DuTraversalSnapshot {
             targets: vec![DuTargetSnapshot {
                 display: "authorized.bin".into(),
-                bytes: 1536,
-                is_directory: false,
                 entries_postorder: vec![DuEntrySnapshot {
                     display: "authorized.bin".into(),
                     bytes: 1536,
-                    is_directory: false,
                 }],
             }],
         });
@@ -6167,5 +6437,112 @@ mod tests {
         .unwrap();
 
         assert_eq!(result.stdout, b"allowed\n");
+    }
+}
+
+#[cfg(test)]
+mod native_work_stop_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::time::Instant;
+
+    // Call the authorized body directly, past the launch check. Each row
+    // exercises its own safe point without depending on scheduler timing.
+    #[test]
+    fn read_only_work_polls_stop_and_timeout_in_its_own_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let fs = FileSystem::new(cwd).unwrap();
+        fs.write(cwd, Path::new("a"), b"alpha\nbeta\n", false)
+            .unwrap();
+        fs.write(cwd, Path::new("b"), b"alpha\ngamma\n", false)
+            .unwrap();
+        let rows: &[(&str, &[&str])] = &[
+            ("sleep", &["1"]),
+            ("seq", &["1", "10"]),
+            ("find", &[".", "-type", "f"]),
+            ("ls", &["."]),
+            ("dir", &["."]),
+            ("cat", &["a", "b"]),
+            ("nl", &["a"]),
+            ("comm", &["a", "b"]),
+            ("paste", &["a", "b"]),
+            ("rev", &["a"]),
+            ("sha256sum", &["a"]),
+            ("md5sum", &["a"]),
+            ("head", &["-n", "1", "a"]),
+            ("tail", &["-n", "1", "a"]),
+            ("wc", &["a"]),
+            ("sort", &["a"]),
+            ("uniq", &["a"]),
+            ("diff", &["a", "b"]),
+            ("cut", &["-c", "1", "a"]),
+            ("tr", &["a", "A"]),
+            ("sed", &["-n", "/a/p", "a"]),
+            ("awk", &["{ print $1 }", "a"]),
+        ];
+        for (name, raw) in rows {
+            let args: Vec<String> = raw.iter().map(|s| (*s).into()).collect();
+            let effects = interpret_builtin_effects(name, &args).unwrap();
+            for (reason, expected) in [(1, ErrorCode::Cancelled), (2, ErrorCode::TimedOut)] {
+                let flag = AtomicU8::new(reason);
+                let result = run_builtin_interruptible(
+                    name,
+                    &args,
+                    b"alpha\n",
+                    cwd,
+                    &fs,
+                    &effects,
+                    Some(&flag),
+                );
+                assert_eq!(result.unwrap_err().code, expected, "{name}");
+            }
+        }
+        let args: Vec<String> = ["-i.bak", "s/alpha/delta/", "a"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let effects = interpret_builtin_effects("sed", &args).unwrap();
+        let stop = AtomicU8::new(1);
+        assert_eq!(
+            run_builtin_interruptible("sed", &args, b"", cwd, &fs, &effects, Some(&stop))
+                .unwrap_err()
+                .code,
+            ErrorCode::Cancelled
+        );
+        assert_eq!(std::fs::read(cwd.join("a")).unwrap(), b"alpha\nbeta\n");
+        assert!(!cwd.join("a.bak").exists());
+    }
+
+    #[test]
+    fn sleeping_observes_stop_after_start_without_masking_prior_completion() {
+        use std::cell::Cell;
+        let now = Cell::new(Instant::now());
+        let flag = AtomicU8::new(0);
+        let error = run_sleep_with_clock(
+            &["1".into()],
+            None,
+            Path::new("."),
+            Some(&flag),
+            || now.get(),
+            |d| {
+                now.set(now.get() + d);
+                flag.store(1, Ordering::Release);
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        // Zero-duration sleep has already finished by the time we reach its
+        // first safe point. A late Stop does not relabel it.
+        let result = run_sleep_with_clock(
+            &["0".into()],
+            None,
+            Path::new("."),
+            Some(&flag),
+            || now.get(),
+            |_| panic!("already finished"),
+        )
+        .unwrap();
+        assert_eq!(result.code, 0);
     }
 }

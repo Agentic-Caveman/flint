@@ -1,0 +1,288 @@
+{
+  "version": "GNU bash, version 5.3.9(1)-release (x86_64-pc-cygwin)",
+  "sha256": "92cff5f145d42f85b55aa3be8d3ad9827844a21ec4fbeaa1ddfe1dd4d76c6474",
+  "locale": "C",
+  "source": "independently authored fixed argv; Bash builtin; no historical command text",
+  "cases": [
+    {
+      "id": "left3",
+      "argv": "'<%-3s>' xy",
+      "expect": "exact",
+      "stdoutHex": "3c7879203e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "left34",
+      "argv": "'<%-34s>' station",
+      "expect": "exact",
+      "stdoutHex": "3c73746174696f6e2020202020202020202020202020202020202020202020202020203e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "left38",
+      "argv": "'<%-38s>' quartz",
+      "expect": "exact",
+      "stdoutHex": "3c71756172747a20202020202020202020202020202020202020202020202020202020202020203e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "left42",
+      "argv": "'[%-42s]' sun",
+      "expect": "exact",
+      "stdoutHex": "5b73756e2020202020202020202020202020202020202020202020202020202020202020202020202020205d",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "left45",
+      "argv": "'[%-45s]' raven",
+      "expect": "exact",
+      "stdoutHex": "5b726176656e202020202020202020202020202020202020202020202020202020202020202020202020202020205d",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "right4",
+      "argv": "'<%4s>' abc",
+      "expect": "exact",
+      "stdoutHex": "3c206162633e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "right5int",
+      "argv": "'<%5d>' 12",
+      "expect": "exact",
+      "stdoutHex": "3c20202031323e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "left-negative",
+      "argv": "'<%-5d>' -12",
+      "expect": "exact",
+      "stdoutHex": "3c2d313220203e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "no-truncate",
+      "argv": "'[%3s]' 123456",
+      "expect": "exact",
+      "stdoutHex": "5b3132333435365d",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "byte-width",
+      "argv": "'[%4s]' '\u00e9'",
+      "expect": "exact",
+      "stdoutHex": "5b2020c3a95d",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "width-c",
+      "argv": "'[%3c]' orange",
+      "expect": "exact",
+      "stdoutHex": "5b20206f5d",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "missing",
+      "argv": "'<%5d:%4s:%3c>'",
+      "expect": "exact",
+      "stdoutHex": "3c20202020303a202020203a2020003e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "reuse",
+      "argv": "'[%4s:%5d]' a 2 bb -8 ccc",
+      "expect": "exact",
+      "stdoutHex": "5b202020613a20202020325d5b202062623a2020202d385d5b206363633a20202020305d",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "escaped",
+      "argv": "'%%|\\n|%-3s|\\t|%4d\\\\' x 3",
+      "expect": "exact",
+      "stdoutHex": "257c0a7c7820207c097c202020335c",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "invalid-int",
+      "argv": "'[%4d:%s]' 12oops next",
+      "expect": "exact",
+      "stdoutHex": "5b202031323a6e6578745d",
+      "stderr": "printf: 12oops: invalid number\n",
+      "status": 1
+    },
+    {
+      "id": "invalid-octal",
+      "argv": "'[%4d]' 09",
+      "expect": "exact",
+      "stdoutHex": "5b202020305d",
+      "stderr": "printf: 09: invalid octal number\n",
+      "status": 1
+    },
+    {
+      "id": "overflow",
+      "argv": "'[%5d]' 9223372036854775808",
+      "expect": "exact",
+      "stdoutHex": "5b393232333337323033363835343737353830375d",
+      "stderr": "printf: 9223372036854775808: Numerical result out of range\n",
+      "status": 1
+    },
+    {
+      "id": "plain",
+      "argv": "'[%s:%d:%c:%%]' aa -9 Zed",
+      "expect": "exact",
+      "stdoutHex": "5b61613a2d393a5a3a255d",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "plain-reuse",
+      "argv": "'%s/%d;' a 1 b",
+      "expect": "exact",
+      "stdoutHex": "612f313b622f303b",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "dashdash",
+      "argv": "-%4s a",
+      "expect": "exact",
+      "stdoutHex": "2d20202061",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "zero-width_string",
+      "argv": "'<%0s>' xx",
+      "expect": "exact",
+      "stdoutHex": "3c78783e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "precision-s",
+      "argv": "'<%.2s>' hello",
+      "expect": "exact",
+      "stdoutHex": "3c68653e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "precision-width-s",
+      "argv": "'<%-5.2s>' hello",
+      "expect": "exact",
+      "stdoutHex": "3c68652020203e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "precision-unicode",
+      "argv": "'<%.1s>' '\u00e9'",
+      "expect": "exact",
+      "stdoutHex": "3cc33e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "zero-string-precision",
+      "argv": "'<%.0s>' ab",
+      "expect": "exact",
+      "stdoutHex": "3c3e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "missing-precision",
+      "argv": "'<%.s>' ab",
+      "expect": "exact",
+      "stdoutHex": "3c3e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "int-precision",
+      "argv": "'<%5.3d>' -5",
+      "expect": "exact",
+      "stdoutHex": "3c202d3030353e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "int-zero-empty",
+      "argv": "'<%3.0d>' 0",
+      "expect": "exact",
+      "stdoutHex": "3c2020203e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "float",
+      "argv": "'<%f>' 1",
+      "expect": "retained-unsupported",
+      "stdoutHex": "3c312e3030303030303e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "float-precision",
+      "argv": "'<%.2f>' 3.25",
+      "expect": "retained-unsupported",
+      "stdoutHex": "3c332e32353e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "dynamic-width",
+      "argv": "'<%*s>' 4 x",
+      "expect": "retained-unsupported",
+      "stdoutHex": "3c202020783e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "zero-pad",
+      "argv": "'<%05d>' -12",
+      "expect": "exact",
+      "stdoutHex": "3c2d303031323e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "plus",
+      "argv": "'<%+5d>' 3",
+      "expect": "retained-unsupported",
+      "stdoutHex": "3c2020202b333e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "non-verb",
+      "argv": "'<%Q>' 'x y'",
+      "expect": "retained-unsupported",
+      "stdoutHex": "3c785c20793e",
+      "stderr": "",
+      "status": 0
+    },
+    {
+      "id": "malformed",
+      "argv": "'bad %'",
+      "expect": "retained-terminal-percent",
+      "stdoutHex": "62616420",
+      "stderr": "printf: `%': missing format character\n",
+      "status": 1
+    }
+  ]
+}

@@ -109,6 +109,21 @@ Symbol Intelligence and its stdio/MCP adapters live on the
 [Symbol Intelligence integration branch](https://github.com/Agentic-Caveman/flint/tree/codex/flint-symbol-intelligence-plan).
 The Windows x64 preview from `main` ships the standalone CLI.
 
+### Native text operands
+
+The current runtime accepts multiple inputs for `head`, `tail`, `sort`, `cut`, `sed`
+and `awk`, plus an explicit output for `uniq`. Counts restart for each head or tail
+operand. Sort uses a single ordered set of records. Sed addresses span files
+except during in-place editing. AWK keeps variables and NR across the run,
+restarts FNR for each file and exposes the operand spelling through FILENAME.
+
+The `command_operands` integration tests exercise the dispatcher, per-path
+permissions, mutation results, cancellation and the combined output budget.
+The reference executables are Git for Windows GNU coreutils 8.32, sed 4.9 and
+GNU Awk 5.4.0 under `LC_ALL=C`. Run `cargo test -p flint-runtime --test
+command_operands --test text_coreutils_parity --test c57_c58_parity --test
+p207_sort_contract` with an external target directory.
+
 ## Continuous integration
 
 [![Standalone CI](https://github.com/Agentic-Caveman/flint/actions/workflows/standalone-ci.yml/badge.svg?event=pull_request)](https://github.com/Agentic-Caveman/flint/actions/workflows/standalone-ci.yml)

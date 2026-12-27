@@ -231,16 +231,16 @@ async fn c38_ls_rows_match_the_observed_reference() {
         "ref-c38-05",
         &run,
         ErrorCode::UnsupportedConstruct,
-        "Flint does not support ls --time-style=locale; supported: full-iso or +FORMAT; rewrite using the supported batch-shell subset",
+        "Flint does not support ls --time-style=locale; supported: full-iso, long-iso or +FORMAT; rewrite using the supported batch-shell subset",
     );
 
     // ref-c38-06: unknown flag refused with the observed supported list.
-    let (_, run) = run_row("ls -R", &[], &[], 30).await;
+    let (_, run) = run_row("ls -Z", &[], &[], 30).await;
     expect_error(
         "ref-c38-06",
         &run,
         ErrorCode::UnsupportedConstruct,
-        "Flint does not support ls flag -R (supported: -a --all -A --almost-all -l --long -d --directory -t -1); rewrite using the supported batch-shell subset",
+        "Flint does not support ls flag -Z; rewrite using the supported batch-shell subset",
     );
 
     // ref-c38-07: missing operand is a status-2 result.

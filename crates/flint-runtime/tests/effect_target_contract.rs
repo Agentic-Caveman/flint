@@ -2,10 +2,9 @@ use async_trait::async_trait;
 use flint_core::ErrorCode;
 use flint_runtime::evidence::EvidenceEvent;
 use flint_runtime::{
-    AuthorizationRequest, CapabilityRequest, CapabilityResolution, CapabilityResolver,
-    EventSink, EvidenceSink, ExecutionLimits, ExecutionOutcome, ExecutionRequest, FlintRuntime,
-    HostError, PolicyDecision, PolicyEngine, RuntimeEvent, WorkspaceMutationEvent,
-    WorkspaceMutationSink,
+    AuthorizationRequest, CapabilityRequest, CapabilityResolution, CapabilityResolver, EventSink,
+    EvidenceSink, ExecutionLimits, ExecutionOutcome, ExecutionRequest, FlintRuntime, HostError,
+    PolicyDecision, PolicyEngine, RuntimeEvent, WorkspaceMutationEvent, WorkspaceMutationSink,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -48,7 +47,6 @@ fn create_test_junction(link: impl AsRef<str>, target: impl AsRef<str>) {
         "test junction {link} does not resolve through to {target}"
     );
 }
-
 
 fn request(script: &str, cwd: &Path, state_root: &Path) -> ExecutionRequest {
     ExecutionRequest {
@@ -93,10 +91,7 @@ struct NoCapabilities;
 
 #[async_trait]
 impl CapabilityResolver for NoCapabilities {
-    async fn resolve(
-        &self,
-        request: CapabilityRequest,
-    ) -> Result<CapabilityResolution, HostError> {
+    async fn resolve(&self, request: CapabilityRequest) -> Result<CapabilityResolution, HostError> {
         Ok(CapabilityResolution::KnownUnavailable(request))
     }
 }
@@ -128,10 +123,7 @@ impl WorkspaceMutationSink for NoMutations {
     }
 }
 
-fn runtime(
-    denied: &str,
-    requests: Arc<Mutex<Vec<AuthorizationRequest>>>,
-) -> FlintRuntime {
+fn runtime(denied: &str, requests: Arc<Mutex<Vec<AuthorizationRequest>>>) -> FlintRuntime {
     runtime_with_policy(Arc::new(DenyBasenamePolicy {
         denied: denied.into(),
         requests,
@@ -155,8 +147,12 @@ async fn multi_source_transfer_checks_each_destination_before_mutating() {
 
     #[async_trait]
     impl PolicyEngine for DenySecondDestination {
-        async fn evaluate(&self, request: AuthorizationRequest) -> Result<PolicyDecision, HostError> {
-            if matches!(request, AuthorizationRequest::FileWrite { path, .. } if path.ends_with(Path::new("destination/second"))) {
+        async fn evaluate(
+            &self,
+            request: AuthorizationRequest,
+        ) -> Result<PolicyDecision, HostError> {
+            if matches!(request, AuthorizationRequest::FileWrite { path, .. } if path.ends_with(Path::new("destination/second")))
+            {
                 return Ok(PolicyDecision::Deny {
                     code: ErrorCode::PolicyDenied,
                     reason: "second destination denied".into(),
@@ -181,8 +177,15 @@ async fn multi_source_transfer_checks_each_destination_before_mutating() {
         "env cp first second destination",
         "printf 'first second destination' | xargs mv",
     ] {
-        let result = runtime.execute(request(script, cwd, state.path())).await.unwrap();
-        assert_eq!(result.outcome, ExecutionOutcome::Denied, "{script}: {result:?}");
+        let result = runtime
+            .execute(request(script, cwd, state.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.outcome,
+            ExecutionOutcome::Denied,
+            "{script}: {result:?}"
+        );
         assert!(!cwd.join("destination/first").exists(), "{script}");
         assert!(cwd.join("first").is_file(), "{script}");
         assert!(cwd.join("second").is_file(), "{script}");
@@ -202,7 +205,10 @@ async fn recursive_diff_authorizes_matching_files_inside_both_directories() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let runtime = runtime("secret", requests.clone());
 
-    let result = runtime.execute(request("diff -r left right", cwd, state.path())).await.unwrap();
+    let result = runtime
+        .execute(request("diff -r left right", cwd, state.path()))
+        .await
+        .unwrap();
 
     assert_eq!(result.outcome, ExecutionOutcome::Denied, "{result:?}");
     assert!(result.stdout.retained.is_empty());
@@ -319,7 +325,11 @@ async fn wc_and_sort_authorize_the_same_first_operand_that_execution_reads() {
             .await
             .unwrap();
 
-        assert_eq!(result.outcome, ExecutionOutcome::Denied, "command: {command}");
+        assert_eq!(
+            result.outcome,
+            ExecutionOutcome::Denied,
+            "command: {command}"
+        );
         assert_eq!(
             result.runtime_error.as_ref().map(|error| &error.code),
             Some(&ErrorCode::PolicyDenied),
@@ -355,9 +365,7 @@ async fn fetch_authorizes_the_output_target_that_execution_writes() {
 
     let result = runtime("denied.txt", requests.clone())
         .execute(request(
-            &format!(
-                "fetch http://{address}/body -o allowed.txt -o denied.txt"
-            ),
+            &format!("fetch http://{address}/body -o allowed.txt -o denied.txt"),
             workspace.path(),
             state.path(),
         ))
@@ -397,14 +405,25 @@ async fn archive_creation_authorizes_descendants_before_reading_them() {
             .await
             .unwrap();
 
-        assert_eq!(result.outcome, ExecutionOutcome::Denied, "command: {command}");
+        assert_eq!(
+            result.outcome,
+            ExecutionOutcome::Denied,
+            "command: {command}"
+        );
         assert_eq!(
             result.runtime_error.as_ref().map(|error| &error.code),
             Some(&ErrorCode::PolicyDenied),
             "command: {command}"
         );
         assert!(
-            !workspace.path().join(if command.starts_with("zip") { "bundle.zip" } else { "bundle.tar" }).exists(),
+            !workspace
+                .path()
+                .join(if command.starts_with("zip") {
+                    "bundle.zip"
+                } else {
+                    "bundle.tar"
+                })
+                .exists(),
             "command: {command}"
         );
         assert!(
@@ -446,24 +465,37 @@ async fn c50_archive_listing_authorizes_reads_without_destination_writes() {
             .execute(request(create, workspace.path(), state.path()))
             .await
             .unwrap();
-        assert_eq!(created.outcome, ExecutionOutcome::Completed, "{create}: {created:?}");
+        assert_eq!(
+            created.outcome,
+            ExecutionOutcome::Completed,
+            "{create}: {created:?}"
+        );
         requests.lock().unwrap().clear();
 
         let listed = runtime("c50-list-destination", requests.clone())
             .execute(request(list, workspace.path(), state.path()))
             .await
             .unwrap();
-        assert_eq!(listed.outcome, ExecutionOutcome::Completed, "{list}: {listed:?}");
+        assert_eq!(
+            listed.outcome,
+            ExecutionOutcome::Completed,
+            "{list}: {listed:?}"
+        );
         let requests = requests.lock().unwrap();
-        assert!(requests.iter().any(|request| matches!(
-            request,
-            AuthorizationRequest::FileRead { path, .. }
-                if path.file_name().and_then(|name| name.to_str()) == Some(archive)
-        )), "listing must authorize its archive read: {list}");
-        assert!(!requests.iter().any(|request| matches!(
-            request,
-            AuthorizationRequest::FileWrite { .. }
-        )), "listing must not ask for any destination write authority: {list}");
+        assert!(
+            requests.iter().any(|request| matches!(
+                request,
+                AuthorizationRequest::FileRead { path, .. }
+                    if path.file_name().and_then(|name| name.to_str()) == Some(archive)
+            )),
+            "listing must authorize its archive read: {list}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|request| matches!(request, AuthorizationRequest::FileWrite { .. })),
+            "listing must not ask for any destination write authority: {list}"
+        );
         assert!(!workspace.path().join("c50-list-destination").exists());
     }
 }
@@ -493,13 +525,21 @@ async fn archive_creation_preserves_nested_members_for_zip_and_tar() {
             .execute(request(create, workspace.path(), state.path()))
             .await
             .unwrap();
-        assert_eq!(result.outcome, ExecutionOutcome::Completed, "command: {create}");
+        assert_eq!(
+            result.outcome,
+            ExecutionOutcome::Completed,
+            "command: {create}"
+        );
 
         let result = runtime("never-denied.txt", requests)
             .execute(request(extract, workspace.path(), state.path()))
             .await
             .unwrap();
-        assert_eq!(result.outcome, ExecutionOutcome::Completed, "command: {extract}");
+        assert_eq!(
+            result.outcome,
+            ExecutionOutcome::Completed,
+            "command: {extract}"
+        );
         assert_eq!(
             std::fs::read(workspace.path().join(member)).unwrap(),
             b"nested payload",
@@ -714,7 +754,11 @@ async fn archive_creation_never_emits_unsafe_source_names() {
         .replace('\\', "/");
 
     let cases = [
-        (format!("zip absolute.zip '{absolute}'"), "absolute.zip", true),
+        (
+            format!("zip absolute.zip '{absolute}'"),
+            "absolute.zip",
+            true,
+        ),
         (
             format!("tar -cf absolute.tar '{absolute}'"),
             "absolute.tar",
@@ -767,7 +811,10 @@ async fn archive_creation_never_emits_unsafe_source_names() {
             );
         }
     }
-    assert!(unsafe_entries.is_empty(), "unsafe archive entries: {unsafe_entries:?}");
+    assert!(
+        unsafe_entries.is_empty(),
+        "unsafe archive entries: {unsafe_entries:?}"
+    );
 }
 
 fn zip_entry_names(bytes: &[u8]) -> Vec<String> {
@@ -825,7 +872,11 @@ async fn archive_creation_rejects_entries_inserted_after_authorization() {
     });
 
     let result = runtime_with_policy(policy)
-        .execute(request("zip bundle.zip sources", workspace.path(), state.path()))
+        .execute(request(
+            "zip bundle.zip sources",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
 
@@ -868,8 +919,14 @@ async fn archive_creation_refuses_windows_junction_descendants() {
             .await
             .unwrap();
 
-        assert_eq!(result.outcome, ExecutionOutcome::Failed, "command: {command}");
-        let error = result.runtime_error.expect("a failed archive must carry its error");
+        assert_eq!(
+            result.outcome,
+            ExecutionOutcome::Failed,
+            "command: {command}"
+        );
+        let error = result
+            .runtime_error
+            .expect("a failed archive must carry its error");
         assert_eq!(error.code, ErrorCode::IoDenied, "command: {command}");
         assert!(
             error.message.contains("junction"),
@@ -877,7 +934,14 @@ async fn archive_creation_refuses_windows_junction_descendants() {
             error.message
         );
         assert!(
-            !workspace.path().join(if command.starts_with("zip") { "bundle.zip" } else { "bundle.tar" }).exists(),
+            !workspace
+                .path()
+                .join(if command.starts_with("zip") {
+                    "bundle.zip"
+                } else {
+                    "bundle.tar"
+                })
+                .exists(),
             "no archive may be written from a tree containing an unapproved junction: {command}"
         );
     }
@@ -887,7 +951,9 @@ async fn archive_creation_refuses_windows_junction_descendants() {
 async fn c29_recursive_rm_authorizes_descendants_without_following_links() {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let tree = std::fs::canonicalize(workspace.path()).unwrap().join("tree");
+    let tree = std::fs::canonicalize(workspace.path())
+        .unwrap()
+        .join("tree");
     std::fs::create_dir_all(tree.join("nested")).unwrap();
     std::fs::write(tree.join("root.txt"), b"root").unwrap();
     std::fs::write(tree.join("nested/child.txt"), b"child").unwrap();
@@ -919,7 +985,10 @@ async fn c29_recursive_rm_authorizes_descendants_without_following_links() {
         tree.join("root.txt").exists()
     );
     assert!(!tree.exists());
-    assert_eq!(std::fs::read(state.path().join("outside.txt")).unwrap(), b"outside");
+    assert_eq!(
+        std::fs::read(state.path().join("outside.txt")).unwrap(),
+        b"outside"
+    );
 
     let delete_paths = requests
         .lock()
@@ -979,13 +1048,11 @@ async fn c29_touch_timestamp_authorizes_only_its_file_operand() {
     let requests = Arc::new(Mutex::new(Vec::new()));
 
     let result = runtime("not-denied", requests.clone())
-        .execute(
-            request(
-                "touch -t 202608040000 stamped.txt",
-                workspace.path(),
-                state.path(),
-            ),
-        )
+        .execute(request(
+            "touch -t 202608040000 stamped.txt",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
 
@@ -1001,7 +1068,9 @@ async fn c29_touch_timestamp_authorizes_only_its_file_operand() {
         .collect::<Vec<_>>();
     assert_eq!(
         writes,
-        vec![std::fs::canonicalize(workspace.path()).unwrap().join("stamped.txt")]
+        vec![std::fs::canonicalize(workspace.path())
+            .unwrap()
+            .join("stamped.txt")]
     );
 }
 
@@ -1034,5 +1103,211 @@ async fn c29_recursive_rm_denial_on_a_descendant_prevents_all_mutation() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert!(paths.iter().any(|path| path.ends_with("tree/nested/child.txt")));
+    assert!(paths
+        .iter()
+        .any(|path| path.ends_with("tree/nested/child.txt")));
+}
+
+/// Stop while an *actual descendant read* is in approval, not before dispatch.
+/// Neither a cancelled archive nor the next shell command may be published.
+#[tokio::test]
+async fn descendant_traversal_stop_is_terminal_and_does_not_commit_an_output() {
+    struct Gate {
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl PolicyEngine for Gate {
+        async fn evaluate(
+            &self,
+            request: AuthorizationRequest,
+        ) -> Result<PolicyDecision, HostError> {
+            if matches!(request, AuthorizationRequest::FileRead { ref path, .. } if path.ends_with("inner.txt"))
+            {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(PolicyDecision::Allow)
+        }
+    }
+    for command in [
+        "du -s tree",
+        "env du -s tree",
+        "diff -r tree second",
+        "zip result.zip tree",
+        "tar -cf result.tar tree",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        for folder in ["tree", "second"] {
+            let folder = root.path().join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("inner.txt"), b"ordinary fixture").unwrap();
+        }
+        let gate = Arc::new(Gate {
+            entered: Default::default(),
+            resume: Default::default(),
+        });
+        let runtime = runtime_with_policy(gate.clone());
+        let script = format!("{command}; echo unexpected > after.txt");
+        let h = runtime
+            .start(request(&script, root.path(), state.path()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{command}: did not reach descendant"));
+        h.cancel();
+        gate.resume.notify_one();
+        let r = h.wait().await.unwrap();
+        assert_eq!(r.outcome, ExecutionOutcome::Cancelled, "{command}: {r:?}");
+        assert_eq!(
+            r.runtime_error.as_ref().map(|e| &e.code),
+            Some(&ErrorCode::Cancelled)
+        );
+        assert_eq!(
+            r.runtime_error.as_ref().and_then(|e| e.cleanup_complete),
+            Some(true)
+        );
+        for file in ["after.txt", "result.zip", "result.tar"] {
+            assert!(
+                !root.path().join(file).exists(),
+                "{command}: unexpected {file}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn relative_sed_preserves_independent_read_target_write_and_backup_write() {
+    struct Gate {
+        deny: Option<(&'static str, &'static str)>,
+        seen: Mutex<Vec<(&'static str, String)>>,
+    }
+    #[async_trait]
+    impl PolicyEngine for Gate {
+        async fn evaluate(
+            &self,
+            request: AuthorizationRequest,
+        ) -> Result<PolicyDecision, HostError> {
+            let (action, path) = match &request {
+                AuthorizationRequest::FileRead { path, .. } => ("read", path),
+                AuthorizationRequest::FileWrite { path, .. } => ("write", path),
+                _ => return Ok(PolicyDecision::Allow),
+            };
+            let name = path.file_name().unwrap().to_str().unwrap();
+            self.seen.lock().unwrap().push((action, name.to_string()));
+            if self.deny == Some((action, name)) {
+                return Ok(PolicyDecision::Deny {
+                    code: ErrorCode::PolicyDenied,
+                    reason: "fixture policy".into(),
+                    steer: None,
+                });
+            }
+            Ok(PolicyDecision::Allow)
+        }
+    }
+    for deny in [
+        None,
+        Some(("read", "sample")),
+        Some(("write", "sample")),
+        Some(("write", "sample.bak")),
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let before = b"alpha\nbeta\ngamma";
+        std::fs::write(cwd.join("sample"), before).unwrap();
+        let gate = Arc::new(Gate {
+            deny,
+            seen: Mutex::default(),
+        });
+        let host = runtime_with_policy(gate.clone());
+        let read = host
+            .execute(request("sed -n '2,+0p' sample", cwd, state.path()))
+            .await
+            .unwrap();
+        if deny == Some(("read", "sample")) {
+            assert_eq!(read.outcome, ExecutionOutcome::Denied);
+            assert!(read.stdout.retained.is_empty());
+        } else {
+            assert_eq!(read.outcome, ExecutionOutcome::Completed);
+            assert_eq!(read.stdout.retained, b"beta\n");
+        }
+        {
+            let mut seen = gate.seen.lock().unwrap();
+            assert!(seen.contains(&("read", "sample".to_owned())));
+            assert!(!seen.iter().any(|(kind, _)| *kind == "write"));
+            seen.clear();
+        }
+        let result = host
+            .execute(request("sed -i.bak '2,+0d' sample", cwd, state.path()))
+            .await
+            .unwrap();
+        if let Some((action, name)) = deny {
+            assert_eq!(result.outcome, ExecutionOutcome::Denied, "{result:?}");
+            assert!(gate
+                .seen
+                .lock()
+                .unwrap()
+                .contains(&(action, name.to_owned())));
+            assert_eq!(std::fs::read(cwd.join("sample")).unwrap(), before);
+            assert!(!cwd.join("sample.bak").exists());
+        } else {
+            assert_eq!(result.outcome, ExecutionOutcome::Completed, "{result:?}");
+            for (action, name) in [
+                ("read", "sample"),
+                ("write", "sample"),
+                ("write", "sample.bak"),
+            ] {
+                assert!(gate
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .contains(&(action, name.to_owned())));
+            }
+            assert_eq!(std::fs::read(cwd.join("sample")).unwrap(), b"alpha\ngamma");
+            assert_eq!(std::fs::read(cwd.join("sample.bak")).unwrap(), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn p207_sort_declares_only_actual_file_reads_and_preserves_deny() {
+    let cwd = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let file = cwd.path().join("input");
+    std::fs::write(&file, b"a:20\nb:1\n").unwrap();
+    for (denied, want) in [
+        ("2", ExecutionOutcome::Completed),
+        ("input", ExecutionOutcome::Denied),
+    ] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runtime = runtime(denied, seen.clone());
+        let result = runtime
+            .execute(request("sort -t : -k 2 -n input", cwd.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, want, "{result:?}");
+        let seen = seen.lock().unwrap();
+        let reads: Vec<_> = seen
+            .iter()
+            .filter_map(|req| match req {
+                AuthorizationRequest::FileRead { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !reads.is_empty() && reads.iter().all(|path| path.ends_with("input")),
+            "{reads:?}"
+        );
+        assert!(seen
+            .iter()
+            .all(|req| !matches!(req, AuthorizationRequest::ExternalProcess { .. })));
+        if want == ExecutionOutcome::Completed {
+            assert_eq!(result.stdout.retained, b"b:1\na:20\n");
+        } else {
+            assert!(result.stdout.retained.is_empty());
+        }
+    }
 }

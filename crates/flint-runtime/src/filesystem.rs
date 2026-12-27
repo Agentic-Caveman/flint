@@ -638,6 +638,26 @@ impl FileSystem {
         Ok(target)
     }
 
+    /// Compare an authorized input and authorized output by filesystem
+    /// identity. This catches hard-link aliases as well as spelling and
+    /// symlink aliases without granting either effect implicitly.
+    pub(crate) fn same_read_write_file(
+        &self,
+        cwd: &Path,
+        input: &Path,
+        output: &Path,
+    ) -> Result<bool, FlintError> {
+        let input = self.resolve_existing(cwd, input, EffectKind::Read)?;
+        let output = self.resolve_for_create(cwd, output, EffectKind::Write)?;
+        let input_identity = output_file_identity(&input).map_err(io_error)?;
+        let output_identity = match output_file_identity(&output) {
+            Ok(identity) => identity,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(io_error(error)),
+        };
+        Ok(input_identity == output_identity)
+    }
+
     /// Source through the same authorized read view as file builtins. Bind
     /// each invocation's bytes to its own checked open object, not a later
     /// path lookup or the identity or contents of an earlier inclusion.
@@ -674,28 +694,63 @@ impl FileSystem {
         }
     }
 
-    pub(crate) fn read_limited(
+    /// Read an already-authorized operand in chunks. Stop is observed
+    /// between reads; the operating system owns any single in-progress read.
+    pub(crate) fn read_interruptible(
         &self,
         cwd: &Path,
         path: &Path,
-        limit: usize,
+        limit: Option<usize>,
+        cancel: Option<&std::sync::atomic::AtomicU8>,
     ) -> Result<Vec<u8>, FlintError> {
         let Some(target) = self.read_source(cwd, path)? else {
             return Ok(Vec::new());
         };
+        let mut file = fs::File::open(target).map_err(io_error)?;
         let mut bytes = Vec::new();
-        fs::File::open(target)
-            .map_err(io_error)?
-            .take((limit as u64).saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(io_error)?;
-        if bytes.len() > limit {
-            return Err(FlintError::new(
-                ErrorCode::ExecutionFailed,
-                format!("input exceeds {limit} bytes"),
-            ));
+        let mut chunk = [0; 64 * 1024];
+        loop {
+            crate::api::check_cancellation(cancel)?;
+            let size = limit.map_or(chunk.len(), |max| {
+                chunk
+                    .len()
+                    .min(max.saturating_sub(bytes.len()).saturating_add(1))
+            });
+            let n = match file.read(&mut chunk[..size]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io_error(e)),
+            };
+            if n == 0 {
+                return Ok(bytes);
+            }
+            if let Some(max) = limit {
+                if n > max.saturating_sub(bytes.len()) {
+                    return Err(FlintError::new(
+                        ErrorCode::ExecutionFailed,
+                        format!("input exceeds {max} bytes"),
+                    ));
+                }
+            }
+            bytes.extend_from_slice(&chunk[..n]);
         }
-        Ok(bytes)
+    }
+
+    /// Open the same authorized, redirect-aware source as ordinary reads.
+    pub(crate) fn open_operand(
+        &self,
+        cwd: &Path,
+        path: &Path,
+    ) -> Result<Option<fs::File>, FlintError> {
+        let Some(target) = self.read_source(cwd, path)? else {
+            return Ok(None);
+        };
+        if fs::metadata(&target).map_err(io_error)?.is_dir() {
+            return Err(io_error(io::Error::from(io::ErrorKind::IsADirectory)));
+        }
+        fs::File::open(&target)
+            .map(Some)
+            .map_err(|e| io_error_for_path(&target, e))
     }
 
     fn read_source(&self, cwd: &Path, path: &Path) -> Result<Option<PathBuf>, FlintError> {
@@ -727,11 +782,23 @@ impl FileSystem {
     }
 
     pub fn read_dir(&self, cwd: &Path, path: &Path) -> Result<Vec<PathBuf>, FlintError> {
+        self.read_dir_with_check(cwd, path, &|| Ok(()))
+    }
+
+    pub(crate) fn read_dir_with_check(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        check: &impl Fn() -> Result<(), FlintError>,
+    ) -> Result<Vec<PathBuf>, FlintError> {
+        check()?;
         let directory = self.resolve_existing(cwd, path, EffectKind::Read)?;
-        let mut entries = fs::read_dir(directory)
-            .map_err(io_error)?
-            .map(|entry| entry.map(|entry| entry.path()).map_err(io_error))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(directory).map_err(io_error)? {
+            check()?;
+            entries.push(entry.map_err(io_error)?.path());
+        }
+        check()?;
         entries.sort_by(|a, b| {
             a.to_string_lossy()
                 .as_bytes()
@@ -746,6 +813,38 @@ impl FileSystem {
 
     pub fn entry_metadata(&self, cwd: &Path, path: &Path) -> Result<fs::Metadata, FlintError> {
         fs::symlink_metadata(self.resolve_entry(cwd, path, EffectKind::Read)?).map_err(io_error)
+    }
+
+    pub(crate) fn du_usage(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        plan: &crate::du_usage::DuPlan,
+    ) -> Result<crate::du_usage::Usage, FlintError> {
+        let path = self.resolve_entry(cwd, path, EffectKind::Read)?;
+        #[cfg(unix)]
+        {
+            let meta = fs::symlink_metadata(&path).map_err(|e| io_error_for_path(&path, e))?;
+            crate::du_usage::from_metadata(&meta, plan).map_err(|e| io_error_for_path(&path, e))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            };
+            let f = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .map_err(|e| io_error_for_path(&path, e))?;
+            let actual =
+                crate::process::canonical_file_path(&f).map_err(|e| io_error_for_path(&path, e))?;
+            if !same_path_identity(&actual, &path) {
+                return Err(denied(&path));
+            }
+            crate::du_usage::from_file(&f, plan).map_err(|e| io_error_for_path(&path, e))
+        }
     }
 
     /// C45: the symlink-read primitive the inventory previously lacked. The
@@ -850,6 +949,17 @@ impl FileSystem {
         cwd: &Path,
         path: &Path,
     ) -> Result<Vec<PathBuf>, FlintError> {
+        self.recursive_delete_targets_with_check(cwd, path, &|| Ok(()))
+    }
+
+    /// Read-only preparation; no approval or removal is performed here.
+    pub(crate) fn recursive_delete_targets_with_check(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        check: &impl Fn() -> Result<(), FlintError>,
+    ) -> Result<Vec<PathBuf>, FlintError> {
+        check()?;
         let target = match self.resolve_entry(cwd, path, EffectKind::Delete) {
             Ok(target) => target,
             Err(error)
@@ -869,7 +979,7 @@ impl FileSystem {
                 return Ok(vec![absolute(cwd, path)]);
             }
             if metadata.is_dir() && !is_reparse_point(&metadata) {
-                self.collect_recursive_delete_targets(cwd, &target, &mut targets)?;
+                self.collect_recursive_delete_targets(cwd, &target, &mut targets, check)?;
             }
         }
         Ok(targets)
@@ -880,12 +990,14 @@ impl FileSystem {
         cwd: &Path,
         directory: &Path,
         targets: &mut Vec<PathBuf>,
+        check: &impl Fn() -> Result<(), FlintError>,
     ) -> Result<(), FlintError> {
-        for child in self.read_dir(cwd, directory)? {
+        for child in self.read_dir_with_check(cwd, directory, check)? {
+            check()?;
             targets.push(child.clone());
             let metadata = fs::symlink_metadata(&child).map_err(io_error)?;
             if metadata.is_dir() && !is_reparse_point(&metadata) {
-                self.collect_recursive_delete_targets(cwd, &child, targets)?;
+                self.collect_recursive_delete_targets(cwd, &child, targets, check)?;
             }
         }
         Ok(())
@@ -2603,6 +2715,46 @@ fn glob_match_masked(pattern: &str, mask: &[bool], value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn du_measurement_stays_bound_to_an_attribute_only_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("input");
+        std::fs::write(&path, vec![b'a'; 8192]).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(&path)
+            .unwrap();
+        let plan = crate::du_usage::parse(&["-x".into()]).unwrap();
+        let before = crate::du_usage::from_file(&file, &plan).unwrap();
+        let id = crate::process::volume_file_id(&file).unwrap();
+        std::fs::rename(&path, temp.path().join("original")).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        let replacement = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(&path)
+            .unwrap();
+        assert_ne!(id, crate::process::volume_file_id(&replacement).unwrap());
+        assert_eq!(id, crate::process::volume_file_id(&file).unwrap());
+        assert_eq!(
+            before.bytes,
+            crate::du_usage::from_file(&file, &plan).unwrap().bytes
+        );
+        let logical = crate::du_usage::parse(&["-b".into()]).unwrap();
+        assert_eq!(
+            crate::du_usage::from_file(&file, &logical).unwrap().bytes,
+            8192
+        );
+        assert_eq!(
+            crate::du_usage::from_file(&replacement, &logical)
+                .unwrap()
+                .bytes,
+            3
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -2756,5 +2908,50 @@ mod tests {
             .publish_prepared_output(&root, &original, &prepared, b"new", false, None)
             .is_err());
         assert!(!directory.join("output.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod recursive_prepare_stop_test {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[test]
+    fn recursive_remove_plan_stops_inside_discovery_without_mutating() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let tree = root.join("tree");
+        fs::create_dir_all(tree.join("nested")).unwrap();
+        for i in 0..16 {
+            fs::write(tree.join("nested").join(i.to_string()), b"inert").unwrap();
+        }
+        let filesystem = FileSystem::new(root).unwrap();
+        let expected = filesystem
+            .recursive_delete_targets(root, Path::new("tree"))
+            .unwrap();
+        assert_eq!(expected.len(), 18);
+        for (reason, code) in [(1, ErrorCode::Cancelled), (2, ErrorCode::TimedOut)] {
+            let calls = Cell::new(0);
+            let flag = AtomicU8::new(0);
+            let error = filesystem
+                .recursive_delete_targets_with_check(root, Path::new("tree"), &|| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 9 {
+                        flag.store(reason, Ordering::Release);
+                    }
+                    crate::api::check_cancellation(Some(&flag))
+                })
+                .unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(error.cleanup_complete, Some(true));
+            assert_eq!(calls.get(), 9);
+            assert_eq!(
+                filesystem
+                    .recursive_delete_targets(root, Path::new("tree"))
+                    .unwrap(),
+                expected,
+            );
+        }
     }
 }

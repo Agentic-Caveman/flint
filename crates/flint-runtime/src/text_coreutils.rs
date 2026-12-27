@@ -24,7 +24,6 @@ pub(super) fn parse_head_tail(name: &str, args: &[String]) -> Result<HeadTailPla
         count: SliceCount::Take(10),
         bytes_mode: false,
         paths: Vec::new(),
-        refusal: None,
     };
     let mut iter = args.iter().map(String::as_str);
     let mut options = true;
@@ -105,45 +104,14 @@ pub(super) fn parse_wc(args: &[String]) -> Result<WcPlan, FlintError> {
     })
 }
 pub(super) fn parse_sort(args: &[String]) -> Result<SortPlan, FlintError> {
-    let (mut reverse, mut numeric, mut unique) = (false, false, false);
-    let mut paths = Vec::new();
-    let mut options = true;
-    for a in args {
-        if options && a == "--" {
-            options = false;
-        } else if options && matches!(a.as_str(), "--reverse" | "--unique" | "--numeric-sort") {
-            reverse |= a == "--reverse";
-            unique |= a == "--unique";
-            numeric |= a == "--numeric-sort";
-        } else if options && a.starts_with('-') && a != "-" {
-            let flags = &a[1..];
-            if flags.is_empty() || !flags.chars().all(|c| matches!(c, 'r' | 'n' | 'u')) {
-                return Err(bad_flag(
-                    "sort",
-                    a,
-                    "-r --reverse -u --unique -n --numeric-sort",
-                ));
-            }
-            reverse |= flags.contains('r');
-            numeric |= flags.contains('n');
-            unique |= flags.contains('u');
-        } else {
-            paths.push(a.clone());
-        }
-    }
-    Ok(SortPlan {
-        reverse,
-        numeric,
-        unique,
-        paths,
-        refusal: None,
-    })
+    let (order, paths) = sort_keys::Options::parse(args).map_err(unsupported)?;
+    Ok(SortPlan { order, paths })
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UniqPlan {
     pub count: bool,
     pub paths: Vec<String>,
-    pub refusal: Option<String>,
 }
 pub(super) fn parse_uniq(args: &[String]) -> Result<UniqPlan, FlintError> {
     let mut count = false;
@@ -160,11 +128,7 @@ pub(super) fn parse_uniq(args: &[String]) -> Result<UniqPlan, FlintError> {
             paths.push(a.clone());
         }
     }
-    Ok(UniqPlan {
-        count,
-        paths,
-        refusal: None,
-    })
+    Ok(UniqPlan { count, paths })
 }
 // Outer Err is a refusal (including confinement/authorization). Only an
 // explicitly classified operational error can become a command diagnostic.
@@ -202,50 +166,270 @@ pub(super) fn read_input(
         Err(e) => Err(e),
     }
 }
+
+pub(super) fn read_input_interruptible(
+    fs: &FileSystem,
+    cwd: &Path,
+    path: Option<&str>,
+    input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+) -> Result<Result<Vec<u8>, OperandFailure>, FlintError> {
+    check_cancellation(cancel_reason)?;
+    match path {
+        None | Some("-" | "/dev/stdin") => return Ok(Ok(input.to_vec())),
+        Some("/dev/null") => return Ok(Ok(Vec::new())),
+        _ => {}
+    }
+    let path = path.expect("non-pseudo input path");
+    let meta = match fs.metadata(cwd, Path::new(path)) {
+        Ok(metadata) => metadata,
+        Err(error) if error.io_failure == Some(IoFailure::NotFound) => {
+            return Ok(Err(OperandFailure::Missing))
+        }
+        Err(error) if error.io_failure == Some(IoFailure::PermissionDenied) => {
+            return Ok(Err(OperandFailure::PermissionDenied))
+        }
+        Err(error) if error.io_failure == Some(IoFailure::NotADirectory) => {
+            return Ok(Err(OperandFailure::NotADirectory))
+        }
+        Err(error) => return Err(error),
+    };
+    if meta.is_dir() {
+        return Ok(Err(OperandFailure::IsDirectory));
+    }
+    match fs.read_interruptible(cwd, Path::new(path), None, cancel_reason) {
+        Ok(bytes) => Ok(Ok(bytes)),
+        Err(error) if error.io_failure.is_some() => {
+            Ok(Err(OperandFailure::Unreadable(error.message)))
+        }
+        Err(error) => Err(error),
+    }
+}
+// Locate a line boundary without a file-sized buffer or a per-line index.
+// A final LF ends a record and does not introduce an empty trailing record.
+fn selected_bytes(
+    reader: &mut (impl std::io::Read + std::io::Seek),
+    head: bool,
+    plan: &HeadTailPlan,
+    budget: usize,
+    cancel: Option<&std::sync::atomic::AtomicU8>,
+) -> Result<Vec<u8>, FlintError> {
+    use std::io::SeekFrom;
+    let io_error = |e: std::io::Error| {
+        FlintError::new(ErrorCode::ExecutionFailed, e.to_string())
+            .with_io_failure(IoFailure::from(e.kind()))
+    };
+    let len = reader.seek(SeekFrom::End(0)).map_err(io_error)?;
+    let (mut count, reverse) = match plan.count {
+        SliceCount::Take(n) => (n, !head),
+        SliceCount::From(n) => (n, false),
+        SliceCount::ExceptLast(n) => (n, true),
+    };
+    let mut block = [0u8; 8192];
+    let mut pos = if reverse { len } else { 0 };
+    if plan.bytes_mode {
+        pos = if reverse {
+            len.saturating_sub(count as u64)
+        } else {
+            len.min(count as u64)
+        };
+    } else {
+        while count > 0 {
+            check_cancellation(cancel)?;
+            let available = if reverse { pos } else { len - pos };
+            let size = available.min(block.len() as u64) as usize;
+            if size == 0 {
+                break;
+            }
+            let start = if reverse { pos - size as u64 } else { pos };
+            reader.seek(SeekFrom::Start(start)).map_err(io_error)?;
+            reader.read_exact(&mut block[..size]).map_err(io_error)?;
+            for i in 0..size {
+                let index = if reverse { size - 1 - i } else { i };
+                if reverse {
+                    pos -= 1;
+                } else {
+                    pos += 1;
+                }
+                if block[index] == b'\n' && (!reverse || pos + 1 != len) {
+                    count -= 1;
+                    if count == 0 {
+                        if reverse {
+                            pos += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let (start, mut remaining) = if head { (0, pos) } else { (pos, len - pos) };
+    if remaining > budget as u64 {
+        return Err(FlintError::new(
+            ErrorCode::OutputLimitExceeded,
+            "combined output limit exceeded",
+        ));
+    }
+    reader.seek(SeekFrom::Start(start)).map_err(io_error)?;
+    let mut out = Vec::new();
+    while remaining > 0 {
+        check_cancellation(cancel)?;
+        let n = remaining.min(block.len() as u64) as usize;
+        reader.read_exact(&mut block[..n]).map_err(io_error)?;
+        out.extend_from_slice(&block[..n]);
+        remaining -= n as u64;
+    }
+    Ok(out)
+}
+
 pub(super) fn head_tail(
     name: &str,
     plan: &HeadTailPlan,
     fs: &FileSystem,
     cwd: &Path,
-    input: &[u8],
+    mut input: &[u8],
+    stdin_is_file: bool,
+    output_budget: u64,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
-    if let Some(construct) = &plan.refusal {
-        return Err(unsupported(construct.clone()));
+    let head = name == "head";
+    if !head && plan.count == SliceCount::Take(0) {
+        return Ok(output(Vec::new(), 0, cwd));
     }
-    let operand = plan.paths.first().map(|p| p.as_str()).unwrap_or("-");
-    let bytes = match read_input(fs, cwd, Some(operand), input)? {
-        Ok(b) => b,
-        Err(f) => return Ok(operand_failure(name, operand, f, cwd)),
-    };
-    let slice = |len: usize| match plan.count {
-        SliceCount::Take(count) if name == "head" => 0..len.min(count),
-        SliceCount::Take(count) => len.saturating_sub(count)..len,
-        SliceCount::ExceptLast(count) => 0..len.saturating_sub(count),
-        SliceCount::From(start) => len.min(start)..len,
-    };
-    let out = if plan.bytes_mode {
-        bytes[slice(bytes.len())].to_vec()
+    let paths: Vec<&str> = if plan.paths.is_empty() {
+        vec!["-"]
     } else {
-        let mut offsets = vec![0];
-        for (index, byte) in bytes.iter().enumerate() {
-            if *byte == b'\n' {
-                offsets.push(index + 1);
+        plan.paths.iter().map(String::as_str).collect()
+    };
+    let headers = paths.len() > 1;
+    let mut result = output(Vec::new(), 0, cwd);
+    let mut printed = false;
+    let limit = usize::try_from(output_budget).unwrap_or(usize::MAX);
+    for operand in paths {
+        check_cancellation(cancel_reason)?;
+        let remaining = limit.saturating_sub(result.stdout.len());
+        let selected = match operand {
+            "-" | "/dev/stdin" => {
+                let bytes = selected_bytes(
+                    &mut std::io::Cursor::new(input),
+                    head,
+                    plan,
+                    remaining,
+                    cancel_reason,
+                )?;
+                input = if head
+                    && matches!(plan.count, SliceCount::Take(_))
+                    && (stdin_is_file || plan.bytes_mode)
+                {
+                    &input[bytes.len()..]
+                } else {
+                    &[]
+                };
+                Ok(bytes)
+            }
+            "/dev/null" => Ok(Vec::new()),
+            _ => fs
+                .open_operand(cwd, Path::new(operand))
+                .and_then(|file| match file {
+                    Some(mut file) => {
+                        selected_bytes(&mut file, head, plan, remaining, cancel_reason)
+                    }
+                    None => Ok(Vec::new()),
+                }),
+        };
+        let read = match selected {
+            Ok(bytes) => Ok(bytes),
+            Err(e) => match e.io_failure {
+                Some(IoFailure::NotFound) => Err(OperandFailure::Missing),
+                Some(IoFailure::PermissionDenied) => Err(OperandFailure::PermissionDenied),
+                Some(IoFailure::NotADirectory) => Err(OperandFailure::NotADirectory),
+                Some(IoFailure::IsDirectory) if head && plan.count == SliceCount::Take(0) => {
+                    Ok(Vec::new())
+                }
+                Some(IoFailure::IsDirectory) => Err(OperandFailure::IsDirectory),
+                Some(_) => Err(OperandFailure::Unreadable(e.message)),
+                None => return Err(e),
+            },
+        };
+        if headers
+            && matches!(
+                &read,
+                Ok(_) | Err(OperandFailure::IsDirectory | OperandFailure::Unreadable(_))
+            )
+        {
+            if printed {
+                result.stdout.push(b'\n');
+            }
+            let label = if operand == "-" {
+                "standard input"
+            } else {
+                operand
+            };
+            result
+                .stdout
+                .extend_from_slice(format!("==> {label} <==\n").as_bytes());
+            printed = true;
+        }
+        match read {
+            Ok(bytes) => result.stdout.extend(bytes),
+            Err(failure) => {
+                result.code = 1;
+                result
+                    .stderr
+                    .extend(operand_failure(name, operand, failure, cwd).stderr);
             }
         }
-        if offsets.last().copied() != Some(bytes.len()) {
-            offsets.push(bytes.len());
+        if result.stdout.len().saturating_add(result.stderr.len()) > limit {
+            return Err(FlintError::new(
+                ErrorCode::OutputLimitExceeded,
+                "combined output limit exceeded",
+            ));
         }
-        let range = slice(offsets.len() - 1);
-        bytes[offsets[range.start]..offsets[range.end]].to_vec()
-    };
-    Ok(output(out, 0, cwd))
+    }
+    Ok(result)
 }
+
+/// Count bounded spans without splitting a valid Unicode whitespace character.
+fn count_wc(
+    bytes: &[u8],
+    flags: [bool; 3],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+) -> Result<[u64; 3], FlintError> {
+    let (mut lines, mut words, mut in_word) = (0u64, 0u64, false);
+    let mut start = 0;
+    while start < bytes.len() && (flags[0] || flags[1]) {
+        check_cancellation(cancel_reason)?;
+        let target = (start + 64 * 1024).min(bytes.len());
+        let mut end = target;
+        // At most three UTF-8 continuation bytes can belong to a scalar
+        // starting in this span. Additional stray continuation bytes are
+        // replacement characters (non-whitespace), as in the original scan.
+        while end < bytes.len() && end - target < 3 && bytes[end] & 0xc0 == 0x80 {
+            end += 1;
+        }
+        let span = &bytes[start..end];
+        if flags[0] {
+            lines += span.iter().filter(|&&b| b == b'\n').count() as u64;
+        }
+        if flags[1] {
+            for c in String::from_utf8_lossy(span).chars() {
+                let word = !c.is_whitespace();
+                words += u64::from(word && !in_word);
+                in_word = word;
+            }
+        }
+        start = end;
+    }
+    Ok([lines, words, bytes.len() as u64])
+}
+
 pub(super) fn wc(
     plan: &WcPlan,
     fs: &FileSystem,
     cwd: &Path,
     input: &[u8],
     stdin_is_file: bool,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     let defaults = !plan.line && !plan.word && !plan.byte;
     let flags = [
@@ -267,6 +451,7 @@ pub(super) fn wc(
     let mut fallback = false;
     let mut unread_stdin = input;
     for path in &paths {
+        check_cancellation(cancel_reason)?;
         let stdin = if matches!(path, None | Some("-" | "/dev/stdin")) {
             std::mem::take(&mut unread_stdin)
         } else {
@@ -274,11 +459,7 @@ pub(super) fn wc(
         };
         match read_input(fs, cwd, *path, stdin)? {
             Ok(b) => {
-                let counts = [
-                    b.iter().filter(|b| **b == b'\n').count() as u64,
-                    String::from_utf8_lossy(&b).split_whitespace().count() as u64,
-                    b.len() as u64,
-                ];
+                let counts = count_wc(&b, flags, cancel_reason)?;
                 let is_stdin = matches!(path, None | Some("-" | "/dev/stdin"));
                 if (is_stdin && !stdin_is_file) || matches!(path, Some("/dev/null")) {
                     fallback = true;
@@ -337,60 +518,42 @@ pub(super) fn byte_records(input: &[u8]) -> impl Iterator<Item = &[u8]> {
         .map(|record| record.strip_suffix(b"\n").unwrap_or(record))
 }
 
-// GNU numeric sort compares the leading decimal number, not an i64
-// parsed from the entire record. Keep borrowed digit slices so the order
-// is exact even for values beyond machine integer or floating precision.
-#[derive(Clone, Copy)]
-struct DecimalKey<'a> {
-    negative: bool,
-    integer: &'a [u8],
-    fraction: &'a [u8],
-}
-impl<'a> DecimalKey<'a> {
-    fn new(mut raw: &'a [u8]) -> Self {
-        while raw.first().is_some_and(|b| matches!(b, b' ' | b'\t')) {
-            raw = &raw[1..];
-        }
-        let negative = raw.first() == Some(&b'-');
-        if negative {
-            raw = &raw[1..];
-        }
-        let digits = raw.iter().take_while(|b| b.is_ascii_digit()).count();
-        let mut integer = &raw[..digits];
-        while integer.first() == Some(&b'0') {
-            integer = &integer[1..];
-        }
-        let mut fraction = if raw.get(digits) == Some(&b'.') {
-            let rest = &raw[digits + 1..];
-            &rest[..rest.iter().take_while(|b| b.is_ascii_digit()).count()]
-        } else {
-            &raw[..0]
-        };
-        while fraction.last() == Some(&b'0') {
-            fraction = &fraction[..fraction.len() - 1];
-        }
-        Self {
-            negative: negative && (!integer.is_empty() || !fraction.is_empty()),
-            integer,
-            fraction,
-        }
+fn sort_with_stop<T: Copy>(
+    items: &mut Vec<T>,
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+) -> Result<(), FlintError> {
+    const RUN: usize = 1024;
+    if cancel_reason.is_none() || items.len() <= RUN {
+        items.sort_by(&compare);
+        return Ok(());
     }
-    fn cmp(self, other: Self) -> std::cmp::Ordering {
-        if self.negative != other.negative {
-            return other.negative.cmp(&self.negative);
-        }
-        let magnitude = self
-            .integer
-            .len()
-            .cmp(&other.integer.len())
-            .then_with(|| self.integer.cmp(other.integer))
-            .then_with(|| self.fraction.cmp(other.fraction));
-        if self.negative {
-            magnitude.reverse()
-        } else {
-            magnitude
-        }
+    for chunk in items.chunks_mut(RUN) {
+        check_cancellation(cancel_reason)?;
+        chunk.sort_by(&compare);
     }
+    let mut scratch = Vec::with_capacity(items.len());
+    let mut width = RUN;
+    while width < items.len() {
+        scratch.clear();
+        for pair in items.chunks(width.saturating_mul(2)) {
+            let (left, right) = pair.split_at(width.min(pair.len()));
+            let (mut a, mut b) = (0, 0);
+            while a < left.len() || b < right.len() {
+                check_cancellation(cancel_reason)?;
+                if b == right.len() || (a < left.len() && !compare(&left[a], &right[b]).is_gt()) {
+                    scratch.push(left[a]);
+                    a += 1;
+                } else {
+                    scratch.push(right[b]);
+                    b += 1;
+                }
+            }
+        }
+        std::mem::swap(items, &mut scratch);
+        width = width.saturating_mul(2);
+    }
+    Ok(())
 }
 
 pub(super) fn sort(
@@ -398,45 +561,79 @@ pub(super) fn sort(
     fs: &FileSystem,
     cwd: &Path,
     input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+    output_budget: u64,
 ) -> Result<BuiltinOutput, FlintError> {
-    if let Some(construct) = &plan.refusal {
-        return Err(unsupported(construct.clone()));
-    }
-    let operand = plan.paths.first().map(String::as_str).unwrap_or("-");
-    let bytes = match read_input(fs, cwd, Some(operand), input)? {
-        Ok(bytes) => bytes,
-        Err(failure) => return Ok(operand_failure("sort", operand, failure, cwd)),
+    let paths: Vec<&str> = if plan.paths.is_empty() {
+        vec!["-"]
+    } else {
+        plan.paths.iter().map(String::as_str).collect()
     };
-    let mut lines: Vec<_> = byte_records(&bytes)
-        .map(|line| (line, plan.numeric.then(|| DecimalKey::new(line))))
-        .collect();
-    let compare = |left: &(&[u8], Option<DecimalKey<'_>>),
-                   right: &(&[u8], Option<DecimalKey<'_>>)| {
-        match (left.1, right.1) {
-            (Some(left), Some(right)) => left.cmp(right),
-            _ => left.0.cmp(right.0),
-        }
-    };
-    lines.sort_by(|left, right| {
-        let mut order = compare(left, right);
-        if plan.numeric && !plan.unique {
-            order = order.then_with(|| left.0.cmp(right.0));
-        }
-        if plan.reverse {
-            order.reverse()
+    let mut buffers = Vec::new();
+    let mut stderr = Vec::new();
+    let mut code = 0;
+    let mut stdin_used = false;
+    let order = plan.order;
+    for operand in paths {
+        check_cancellation(cancel_reason)?;
+        let is_stdin = matches!(operand, "-" | "/dev/stdin");
+        let operand_input = if is_stdin && std::mem::replace(&mut stdin_used, true) {
+            &[][..]
+        } else if is_stdin {
+            input
         } else {
-            order
-        }
-    });
-    if plan.unique {
-        lines.dedup_by(|left, right| compare(left, right).is_eq());
+            &[][..]
+        };
+        let bytes =
+            match read_input_interruptible(fs, cwd, Some(operand), operand_input, cancel_reason)? {
+                Ok(bytes) => bytes,
+                Err(failure) => {
+                    let failed = operand_failure("sort", operand, failure, cwd);
+                    code = 2;
+                    stderr.extend(failed.stderr);
+                    continue;
+                }
+            };
+        buffers.push(bytes);
     }
+    if code != 0 {
+        let mut result = output(Vec::new(), code, cwd);
+        result.stderr = stderr;
+        return Ok(result);
+    }
+    let mut rows = Vec::new();
+    for bytes in &buffers {
+        for line in byte_records(bytes) {
+            check_cancellation(cancel_reason)?;
+            rows.push(order.record(line));
+        }
+    }
+    sort_with_stop(&mut rows, |a, b| order.cmp(a, b), cancel_reason)?;
     let mut out = Vec::new();
-    for (line, _) in lines {
-        out.extend_from_slice(line);
+    let mut previous = None;
+    for row in rows {
+        check_cancellation(cancel_reason)?;
+        if order.unique
+            && previous
+                .as_ref()
+                .is_some_and(|p| order.value_cmp(p, &row).is_eq())
+        {
+            continue;
+        }
+        previous = Some(row);
+        let additional = row.line.len().saturating_add(1) as u64;
+        if additional > output_budget.saturating_sub(out.len() as u64) {
+            return Err(FlintError::new(
+                ErrorCode::OutputLimitExceeded,
+                "combined output limit exceeded",
+            ));
+        }
+        out.extend_from_slice(row.line);
         out.push(b'\n');
     }
-    Ok(output(out, 0, cwd))
+    let mut result = output(out, code, cwd);
+    result.stderr = stderr;
+    Ok(result)
 }
 
 pub(super) fn uniq(
@@ -444,28 +641,83 @@ pub(super) fn uniq(
     fs: &FileSystem,
     cwd: &Path,
     input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+    output_budget: u64,
 ) -> Result<BuiltinOutput, FlintError> {
-    if let Some(construct) = &plan.refusal {
-        return Err(unsupported(construct.clone()));
+    if plan.paths.len() > 2 {
+        let extra = &plan.paths[2];
+        return Ok(output_with_stderr(
+            format!("uniq: extra operand '{extra}'\nTry 'uniq --help' for more information.\n")
+                .into_bytes(),
+            1,
+            cwd,
+        ));
     }
-    let operand = plan.paths.first().map(String::as_str).unwrap_or("-");
-    let bytes = match read_input(fs, cwd, Some(operand), input)? {
+    let input_operand = plan.paths.first().map(String::as_str).unwrap_or("-");
+    let output_operand = plan.paths.get(1).map(String::as_str);
+    let stdin = matches!(input_operand, "-" | "/dev/stdin");
+    let bytes = match read_input_interruptible(
+        fs,
+        cwd,
+        Some(input_operand),
+        if stdin { input } else { &[] },
+        cancel_reason,
+    )? {
         Ok(bytes) => bytes,
         Err(OperandFailure::IsDirectory) => {
-            return Ok(output_with_stderr(
-                format!("uniq: error reading '{operand}'\n").into_bytes(),
-                1,
-                cwd,
-            ));
+            // GNU opens an explicit output after opening the input directory,
+            // before the first read fails. Publish only the already-authorized
+            // output, preserving the broker's atomic replacement semantics.
+            let mut result = match output_operand {
+                Some(path) if path != "-" => publish_uniq_output(fs, cwd, path, &[])?,
+                _ => output(Vec::new(), 0, cwd),
+            };
+            if result.code == 0 {
+                result.code = 1;
+                result.stderr = format!("uniq: error reading '{input_operand}'\n").into_bytes();
+            }
+            return Ok(result);
         }
-        Err(failure) => return Ok(operand_failure("uniq", operand, failure, cwd)),
+        Err(failure) => return Ok(operand_failure("uniq", input_operand, failure, cwd)),
     };
+    if let Some(output_operand) = output_operand {
+        if text_coreutils_same_path(fs, cwd, input_operand, output_operand)? {
+            let mut result = output(Vec::new(), 0, cwd);
+            let paths = if input_operand == output_operand {
+                vec![output_operand]
+            } else {
+                vec![input_operand, output_operand]
+            };
+            for path in paths {
+                let written = fs.write(cwd, Path::new(path), &[], false)?;
+                if written != Path::new("NUL") {
+                    result.mutations.push(written);
+                }
+            }
+            return Ok(result);
+        }
+    }
     let mut out = Vec::new();
     let mut lines = byte_records(&bytes).peekable();
+    let writes_stdout = output_operand.is_none() || output_operand == Some("-");
     while let Some(line) = lines.next() {
+        check_cancellation(cancel_reason)?;
         let mut count = 1;
         while lines.next_if(|next| *next == line).is_some() {
+            check_cancellation(cancel_reason)?;
             count += 1;
+        }
+        let prefix_len = if plan.count {
+            format!("{count:>7} ").len()
+        } else {
+            0
+        };
+        let additional = prefix_len.saturating_add(line.len()).saturating_add(1) as u64;
+        if writes_stdout && additional > output_budget.saturating_sub(out.len() as u64) {
+            return Err(FlintError::new(
+                ErrorCode::OutputLimitExceeded,
+                "combined output limit exceeded",
+            ));
         }
         if plan.count {
             out.extend_from_slice(format!("{count:>7} ").as_bytes());
@@ -473,17 +725,61 @@ pub(super) fn uniq(
         out.extend_from_slice(line);
         out.push(b'\n');
     }
-    Ok(output(out, 0, cwd))
+    if output_operand == Some("-") {
+        Ok(output(out, 0, cwd))
+    } else if let Some(output_operand) = output_operand {
+        publish_uniq_output(fs, cwd, output_operand, &out)
+    } else {
+        Ok(output(out, 0, cwd))
+    }
+}
+
+fn publish_uniq_output(
+    fs: &FileSystem,
+    cwd: &Path,
+    output_operand: &str,
+    bytes: &[u8],
+) -> Result<BuiltinOutput, FlintError> {
+    match fs.write(cwd, Path::new(output_operand), bytes, false) {
+        Ok(written) => {
+            let mut result = output(Vec::new(), 0, cwd);
+            if written != Path::new("NUL") {
+                result.mutations.push(written);
+            }
+            Ok(result)
+        }
+        Err(error) if !error.partial_mutations.is_empty() => Err(error),
+        Err(error) => match operand_io_diagnostic(&error) {
+            Some(message) => Ok(output_with_stderr(
+                format!("uniq: {output_operand}: {message}\n").into_bytes(),
+                1,
+                cwd,
+            )),
+            None => Err(error),
+        },
+    }
+}
+
+fn text_coreutils_same_path(
+    fs: &FileSystem,
+    cwd: &Path,
+    input: &str,
+    output: &str,
+) -> Result<bool, FlintError> {
+    if !real_path(input) || !real_path(output) {
+        return Ok(false);
+    }
+    fs.same_read_write_file(cwd, Path::new(input), Path::new(output))
 }
 
 // ---------------------------------------------------------------------------
-// C40 — diff
+// C40 â€” diff
 // ---------------------------------------------------------------------------
 
 /// A refusal whose `construct` field stays `None`.
 ///
-/// CD's observed contract splits its rejections two ways: structural refusals
-/// (`cut with multiple files`) and `tee`/`wc` flag rejections carry a construct
+/// CD's observed contract splits its rejections two ways:
+/// `tee`/`wc` flag rejections carry a construct
 /// through the shared rejector, while `diff`/`cut`/`tr` unknown-flag and
 /// bad-class refusals carry `construct = None`. Both are `UnsupportedConstruct`;
 /// only the construct field differs, and that difference is itself asserted.
@@ -510,21 +806,21 @@ pub(super) fn diff_label_missing() -> FlintError {
     runtime_error("diff: --label requires a value")
 }
 
-/// CD's builtin line cap for `diff` inputs.
-const DIFF_LINE_CAP: usize = 20_000;
-/// Unified-diff context width.
-///
-/// Every observed CD case has at most three lines per side, so the reference
-/// bank cannot distinguish a context width — 3 is the GNU default and is used
-/// here. This is the one diff parameter the executed evidence does not pin.
-const DIFF_CONTEXT: usize = 3;
-
 pub(crate) fn diff_files(
     plan: &DiffPlan,
     filesystem: &FileSystem,
     cwd: &Path,
     input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+    output_budget: u64,
 ) -> Result<BuiltinOutput, FlintError> {
+    if plan.flags.version {
+        return Ok(output(
+            format!("diff (Flint) {}\n", env!("CARGO_PKG_VERSION")).into_bytes(),
+            0,
+            cwd,
+        ));
+    }
     let [left, right] = plan.operands.as_slice() else {
         return Ok(output_with_stderr(
             b"diff: expected exactly two files\n".to_vec(),
@@ -546,272 +842,43 @@ pub(crate) fn diff_files(
     }
     let left = &values[0];
     let right = &values[1];
-    let stdout = if plan.mode == DiffMode::Brief {
-        if left == right {
+    if left.contains(&0) || right.contains(&0) {
+        let changed = left != right;
+        let stdout = if !changed {
             Vec::new()
-        } else {
+        } else if plan.mode == DiffMode::Brief {
             format!("Files {left_label} and {right_label} differ\n").into_bytes()
-        }
-    } else if left.contains(&0) || right.contains(&0) {
-        if left == right {
-            Vec::new()
         } else {
             format!("Binary files {left_label} and {right_label} differ\n").into_bytes()
-        }
-    } else {
-        render_diff(left, right, left_label, right_label, plan.mode)?
-    };
-    Ok(output(stdout, i32::from(left != right), cwd))
-}
-
-fn diff_lines(bytes: &[u8]) -> Result<Vec<&[u8]>, FlintError> {
-    let lines: Vec<_> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
-    if lines.len() > DIFF_LINE_CAP {
-        return Err(runtime_error(
-            "diff inputs exceed the 20000-line builtin cap",
-        ));
-    }
-    Ok(lines)
-}
-
-enum Edit {
-    Equal(usize),
-    Delete(usize),
-    Insert(usize),
-}
-
-/// Longest-common-subsequence edit script over line slices.
-///
-/// Common prefix and suffix are trimmed first, which keeps the dynamic-program
-/// table small for the realistic case. Beyond `CELL_BUDGET` the remaining
-/// middle is emitted as one delete-all/insert-all block: correct output, but
-/// not minimal. That degradation is deliberate and bounded rather than an
-/// unbounded table or a silently wrong script.
-fn lcs_edits(a: &[&[u8]], b: &[&[u8]], offset: usize) -> Vec<Edit> {
-    const CELL_BUDGET: usize = 4_000_000;
-    let (n, m) = (a.len(), b.len());
-    if n == 0 || m == 0 || n.saturating_mul(m) > CELL_BUDGET {
-        let mut out = Vec::new();
-        out.extend((0..n).map(|i| Edit::Delete(offset + i)));
-        out.extend((0..m).map(|j| Edit::Insert(offset + j)));
-        return out;
-    }
-    let mut table = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            table[i][j] = if a[i] == b[j] {
-                table[i + 1][j + 1] + 1
-            } else {
-                table[i][j + 1].max(table[i + 1][j])
-            };
-        }
-    }
-    let mut out = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            out.push(Edit::Equal(offset + i));
-            i += 1;
-            j += 1;
-        } else if table[i + 1][j] >= table[i][j + 1] {
-            out.push(Edit::Delete(offset + i));
-            i += 1;
-        } else {
-            out.push(Edit::Insert(offset + j));
-            j += 1;
-        }
-    }
-    out.extend((i..n).map(|k| Edit::Delete(offset + k)));
-    out.extend((j..m).map(|k| Edit::Insert(offset + k)));
-    out
-}
-
-fn line_edits(a: &[&[u8]], b: &[&[u8]]) -> Vec<Edit> {
-    let mut prefix = 0;
-    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
-        prefix += 1;
-    }
-    let mut suffix = 0;
-    while suffix < a.len() - prefix
-        && suffix < b.len() - prefix
-        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    let mut edits: Vec<Edit> = (0..prefix).map(Edit::Equal).collect();
-    edits.extend(lcs_edits(
-        &a[prefix..a.len() - suffix],
-        &b[prefix..b.len() - suffix],
-        prefix,
-    ));
-    edits.extend((0..suffix).map(|k| Edit::Equal(a.len() - suffix + k)));
-    edits
-}
-
-fn render_diff(
-    left: &[u8],
-    right: &[u8],
-    left_label: &str,
-    right_label: &str,
-    mode: DiffMode,
-) -> Result<Vec<u8>, FlintError> {
-    let left = diff_lines(left)?;
-    let right = diff_lines(right)?;
-    let edits = line_edits(&left, &right);
-    if edits.iter().all(|edit| matches!(edit, Edit::Equal(..))) {
-        return Ok(Vec::new());
-    }
-    if mode == DiffMode::Normal {
-        return Ok(normal_diff(&left, &right, &edits));
-    }
-    // Group change runs, merging runs separated by no more than 2*CONTEXT
-    // equal lines so their expanded context windows stay disjoint.
-    let total = edits.len();
-    let mut groups: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < total {
-        if matches!(edits[i], Edit::Equal(..)) {
-            i += 1;
-            continue;
-        }
-        let mut end = i;
-        loop {
-            while end < total && !matches!(edits[end], Edit::Equal(..)) {
-                end += 1;
-            }
-            let mut look = end;
-            while look < total && matches!(edits[look], Edit::Equal(..)) {
-                look += 1;
-            }
-            if look < total && look - end <= 2 * DIFF_CONTEXT {
-                end = look;
-                continue;
-            }
-            break;
-        }
-        groups.push((i, end));
-        i = end;
-    }
-    let mut out = format!("--- {left_label}\n+++ {right_label}\n").into_bytes();
-    for (start, end) in groups {
-        let from = start.saturating_sub(DIFF_CONTEXT);
-        let to = (end + DIFF_CONTEXT).min(total);
-        let mut left_before = 0usize;
-        let mut right_before = 0usize;
-        let mut left_count = 0usize;
-        let mut right_count = 0usize;
-        for edit in &edits[..from] {
-            match edit {
-                // An equal line advances BOTH sides' line numbers. Counting it
-                // for the left side only corrupts every hunk after the first.
-                Edit::Equal(..) => {
-                    left_before += 1;
-                    right_before += 1;
-                }
-                Edit::Delete(_) => left_before += 1,
-                Edit::Insert(_) => right_before += 1,
-            }
-        }
-        for edit in &edits[from..to] {
-            match edit {
-                Edit::Equal(..) => {
-                    left_count += 1;
-                    right_count += 1;
-                }
-                Edit::Delete(_) => left_count += 1,
-                Edit::Insert(_) => right_count += 1,
-            }
-        }
-        let header = |before: usize, count: usize| {
-            if count == 0 {
-                format!("{before},0")
-            } else if count == 1 {
-                format!("{}", before + 1)
-            } else {
-                format!("{},{}", before + 1, count)
-            }
         };
-        out.extend_from_slice(
-            format!(
-                "@@ -{} +{} @@\n",
-                header(left_before, left_count),
-                header(right_before, right_count)
+        return Ok(output(stdout, i32::from(changed), cwd));
+    }
+    let check = || check_cancellation(cancel_reason);
+    let (changed, stdout) = crate::diff_options::render(
+        &plan.flags,
+        left,
+        right,
+        left_label,
+        right_label,
+        usize::try_from(output_budget).unwrap_or(usize::MAX),
+        || {
+            FlintError::new(
+                ErrorCode::OutputLimitExceeded,
+                "combined output limit exceeded",
             )
-            .as_bytes(),
-        );
-        for edit in &edits[from..to] {
-            match edit {
-                Edit::Equal(l) => emit_diff_line(&mut out, b" ", left[*l]),
-                Edit::Delete(l) => emit_diff_line(&mut out, b"-", left[*l]),
-                Edit::Insert(r) => emit_diff_line(&mut out, b"+", right[*r]),
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn emit_diff_line(out: &mut Vec<u8>, prefix: &[u8], line: &[u8]) {
-    out.extend_from_slice(prefix);
-    out.extend_from_slice(line);
-    if !line.ends_with(b"\n") {
-        out.extend_from_slice(b"\n\\ No newline at end of file\n");
-    }
-}
-
-fn normal_diff(left: &[&[u8]], right: &[&[u8]], edits: &[Edit]) -> Vec<u8> {
-    let range = |start: usize, end: usize| match end - start {
-        0 => start.to_string(),
-        1 => (start + 1).to_string(),
-        _ => format!("{},{}", start + 1, end),
-    };
-    let mut output = Vec::new();
-    let (mut l, mut r, mut index) = (0, 0, 0);
-    while index < edits.len() {
-        if matches!(edits[index], Edit::Equal(..)) {
-            l += 1;
-            r += 1;
-            index += 1;
-            continue;
-        }
-        let (left_start, right_start) = (l, r);
-        while let Some(edit) = edits.get(index) {
-            match edit {
-                Edit::Equal(..) => break,
-                Edit::Delete(_) => l += 1,
-                Edit::Insert(_) => r += 1,
-            }
-            index += 1;
-        }
-        let opcode = if left_start == l {
-            'a'
-        } else if right_start == r {
-            'd'
-        } else {
-            'c'
-        };
-        output.extend_from_slice(
-            format!(
-                "{}{opcode}{}\n",
-                range(left_start, l),
-                range(right_start, r)
-            )
-            .as_bytes(),
-        );
-        for line in &left[left_start..l] {
-            emit_diff_line(&mut output, b"< ", line);
-        }
-        if opcode == 'c' {
-            output.extend_from_slice(b"---\n");
-        }
-        for line in &right[right_start..r] {
-            emit_diff_line(&mut output, b"> ", line);
-        }
-    }
-    output
+        },
+        check,
+        |a, b| {
+            let mut edits = Vec::new();
+            crate::diff_align::align_diff(a, b, &mut edits, &check)?;
+            Ok(edits)
+        },
+    )?;
+    Ok(output(stdout, i32::from(changed), cwd))
 }
 
 // ---------------------------------------------------------------------------
-// C41 — cut
+// C41 â€” cut
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -939,9 +1006,6 @@ pub(super) fn parse_cut(args: &[String]) -> Result<CutPlan, FlintError> {
         }
         i += 1;
     }
-    if paths.len() > 1 {
-        return Err(unsupported("cut with multiple files".to_string()));
-    }
     Ok(CutPlan {
         delimiter,
         fields,
@@ -970,82 +1034,143 @@ fn operand_io_diagnostic(error: &FlintError) -> Option<&'static str> {
     }
 }
 
+fn append_cut_bytes(
+    result: &mut BuiltinOutput,
+    bytes: &[u8],
+    stderr: bool,
+    output_budget: u64,
+) -> Result<(), FlintError> {
+    if bytes.len() as u64 > output_budget.saturating_sub(result.output_bytes()) {
+        return Err(FlintError::new(
+            ErrorCode::OutputLimitExceeded,
+            "combined output limit exceeded",
+        ));
+    }
+    if stderr {
+        result.stderr.extend_from_slice(bytes);
+    } else {
+        result.stdout.extend_from_slice(bytes);
+    }
+    Ok(())
+}
+
 pub(super) fn cut(
     plan: &CutPlan,
     fs: &FileSystem,
     cwd: &Path,
     input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+    output_budget: u64,
 ) -> Result<BuiltinOutput, FlintError> {
-    let operand = plan.paths.first().map(String::as_str).unwrap_or("-");
-    let input = match read_input(fs, cwd, Some(operand), input)? {
-        Ok(bytes) => bytes,
-        Err(failure) => {
-            return Ok(output_with_stderr(
-                format!("cut: {operand}: {}\n", failure.reason()).into_bytes(),
-                1,
-                cwd,
-            ));
-        }
+    let paths: Vec<&str> = if plan.paths.is_empty() {
+        vec!["-"]
+    } else {
+        plan.paths.iter().map(String::as_str).collect()
     };
     let delimiter = plan.delimiter.as_deref().unwrap_or("\t").as_bytes();
-    let mut out = Vec::new();
-    for line in byte_records(&input) {
-        if let Some(ranges) = &plan.chars {
-            out.extend(
-                line.iter()
-                    .enumerate()
-                    .filter_map(|(index, &byte)| in_ranges(ranges, index + 1).then_some(byte)),
-            );
-        } else if let Some(ranges) = &plan.fields {
-            if delimiter.is_empty() {
+    let mut result = output(Vec::new(), 0, cwd);
+    let mut remaining_stdin = input;
+    for operand in paths {
+        check_cancellation(cancel_reason)?;
+        let stdin = if matches!(operand, "-" | "/dev/stdin") {
+            std::mem::take(&mut remaining_stdin)
+        } else {
+            &[]
+        };
+        let bytes = match read_input_interruptible(fs, cwd, Some(operand), stdin, cancel_reason)? {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                result.code = 1;
+                append_cut_bytes(
+                    &mut result,
+                    format!("cut: {operand}: {}\n", failure.reason()).as_bytes(),
+                    true,
+                    output_budget,
+                )?;
+                continue;
+            }
+        };
+        for line in byte_records(&bytes) {
+            check_cancellation(cancel_reason)?;
+            if let Some(ranges) = &plan.chars {
+                for (index, byte) in line.iter().enumerate() {
+                    if index % 4096 == 0 {
+                        check_cancellation(cancel_reason)?;
+                    }
+                    if in_ranges(ranges, index + 1) {
+                        append_cut_bytes(
+                            &mut result,
+                            std::slice::from_ref(byte),
+                            false,
+                            output_budget,
+                        )?;
+                    }
+                }
+            } else if let Some(ranges) = &plan.fields {
+                if delimiter.is_empty() {
+                    return Ok(output_with_stderr(
+                        b"cut: delimiter must not be empty\n".to_vec(),
+                        1,
+                        cwd,
+                    ));
+                }
+                // Scan fields one at a time rather than allocating a table for
+                // a potentially huge record. Only delimiter-separated lines
+                // participate in field selection; undelimited lines retain CD/GNU behavior.
+                let (mut cursor, mut field_start, mut field_index) = (0usize, 0usize, 1usize);
+                let mut printed = false;
+                let mut next_check = 0usize;
+                while cursor < line.len() {
+                    if cursor >= next_check {
+                        check_cancellation(cancel_reason)?;
+                        next_check = cursor.saturating_add(4096);
+                    }
+                    if line[cursor..].starts_with(delimiter) {
+                        if in_ranges(ranges, field_index) {
+                            if printed {
+                                append_cut_bytes(&mut result, delimiter, false, output_budget)?;
+                            }
+                            append_cut_bytes(
+                                &mut result,
+                                &line[field_start..cursor],
+                                false,
+                                output_budget,
+                            )?;
+                            printed = true;
+                        }
+                        cursor += delimiter.len();
+                        field_start = cursor;
+                        field_index += 1;
+                    } else {
+                        cursor += 1;
+                    }
+                }
+                if field_index == 1 {
+                    if plan.suppress {
+                        continue;
+                    }
+                    append_cut_bytes(&mut result, line, false, output_budget)?;
+                } else if in_ranges(ranges, field_index) {
+                    if printed {
+                        append_cut_bytes(&mut result, delimiter, false, output_budget)?;
+                    }
+                    append_cut_bytes(&mut result, &line[field_start..], false, output_budget)?;
+                }
+            } else {
                 return Ok(output_with_stderr(
-                    b"cut: delimiter must not be empty\n".to_vec(),
+                    b"cut: you must specify a list of fields (-f) or characters (-c)\n".to_vec(),
                     1,
                     cwd,
                 ));
             }
-            let mut fields = Vec::new();
-            let mut cursor = 0;
-            while let Some(relative) = line[cursor..]
-                .windows(delimiter.len())
-                .position(|bytes| bytes == delimiter)
-            {
-                let end = cursor + relative;
-                fields.push(&line[cursor..end]);
-                cursor = end + delimiter.len();
-            }
-            if fields.is_empty() {
-                if !plan.suppress {
-                    out.extend_from_slice(line);
-                    out.push(b'\n');
-                }
-                continue;
-            }
-            fields.push(&line[cursor..]);
-            let mut first = true;
-            for (index, field) in fields.into_iter().enumerate() {
-                if in_ranges(ranges, index + 1) {
-                    if !first {
-                        out.extend_from_slice(delimiter);
-                    }
-                    out.extend_from_slice(field);
-                    first = false;
-                }
-            }
-        } else {
-            return Ok(output_with_stderr(
-                b"cut: you must specify a list of fields (-f) or characters (-c)\n".to_vec(),
-                1,
-                cwd,
-            ));
+            append_cut_bytes(&mut result, b"\n", false, output_budget)?;
         }
-        out.push(b'\n');
     }
-    Ok(output(out, 0, cwd))
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
-// C41 — tr
+// C41 â€” tr
 // ---------------------------------------------------------------------------
 
 /// A parsed character set is byte-oriented, like GNU tr in the C locale.
@@ -1190,6 +1315,7 @@ pub(super) fn tr(
     _fs: &FileSystem,
     cwd: &Path,
     input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
     let Some(from) = &plan.from else {
         return Ok(output_with_stderr(
@@ -1203,15 +1329,17 @@ pub(super) fn tr(
         for &byte in from {
             present[byte as usize] = true;
         }
-        return Ok(output(
-            input
-                .iter()
-                .copied()
-                .filter(|&byte| !present[byte as usize])
-                .collect(),
-            0,
-            cwd,
-        ));
+        let mut out = Vec::new();
+        for chunk in input.chunks(64 * 1024) {
+            check_cancellation(cancel_reason)?;
+            out.extend(
+                chunk
+                    .iter()
+                    .copied()
+                    .filter(|&byte| !present[byte as usize]),
+            );
+        }
+        return Ok(output(out, 0, cwd));
     }
     let Some(to) = &plan.to else {
         return Ok(output_with_stderr(
@@ -1231,18 +1359,16 @@ pub(super) fn tr(
     for (index, &byte) in from.iter().enumerate() {
         translation[byte as usize] = to.get(index).copied().unwrap_or(padding);
     }
-    Ok(output(
-        input
-            .iter()
-            .map(|&byte| translation[byte as usize])
-            .collect(),
-        0,
-        cwd,
-    ))
+    let mut out = Vec::with_capacity(input.len());
+    for chunk in input.chunks(64 * 1024) {
+        check_cancellation(cancel_reason)?;
+        out.extend(chunk.iter().map(|&byte| translation[byte as usize]));
+    }
+    Ok(output(out, 0, cwd))
 }
 
 // ---------------------------------------------------------------------------
-// C41 — tee
+// C41 â€” tee
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1304,4 +1430,55 @@ pub(super) fn tee(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod text_native_work_stop_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[test]
+    fn chunked_wc_preserves_whole_buffer_unicode_whitespace_semantics() {
+        for offset in 0..4 {
+            let mut bytes = vec![b'a'; 64 * 1024 - offset];
+            bytes.extend_from_slice("\u{2003}\u{2001}second\n".as_bytes());
+            bytes.extend(std::iter::repeat_n(0x80, 64 * 1024 + 8));
+            bytes.extend_from_slice(b"\nthird");
+            let words = String::from_utf8_lossy(&bytes).split_whitespace().count() as u64;
+            assert_eq!(
+                count_wc(&bytes, [true; 3], Some(&AtomicU8::new(0))).unwrap(),
+                [2, words, bytes.len() as u64]
+            );
+            assert_eq!(
+                count_wc(&bytes, [false, false, true], None).unwrap(),
+                [0, 0, bytes.len() as u64]
+            );
+        }
+    }
+
+    #[test]
+    fn chunked_sort_is_stable_and_stops_during_comparison_work() {
+        let source: Vec<_> = (0..5_000).map(|i| ((i * 13) % 61, i)).collect();
+        let mut expected = source.clone();
+        expected.sort_by_key(|p| p.0);
+        let mut actual = source.clone();
+        let reason = AtomicU8::new(0);
+        sort_with_stop(&mut actual, |a, b| a.0.cmp(&b.0), Some(&reason)).unwrap();
+        assert_eq!(actual, expected);
+        let mut interrupted = source;
+        let comparisons = Cell::new(0);
+        let result = sort_with_stop(
+            &mut interrupted,
+            |a, b| {
+                comparisons.set(comparisons.get() + 1);
+                if comparisons.get() == 300 {
+                    reason.store(1, Ordering::Release);
+                }
+                a.0.cmp(&b.0)
+            },
+            Some(&reason),
+        );
+        assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+    }
 }
