@@ -128,10 +128,7 @@ pub(super) fn parse_uniq(args: &[String]) -> Result<UniqPlan, FlintError> {
             paths.push(a.clone());
         }
     }
-    Ok(UniqPlan {
-        count,
-        paths,
-    })
+    Ok(UniqPlan { count, paths })
 }
 // Outer Err is a refusal (including confinement/authorization). Only an
 // explicitly classified operational error can become a command diagnostic.
@@ -219,7 +216,8 @@ fn selected_bytes(
 ) -> Result<Vec<u8>, FlintError> {
     use std::io::SeekFrom;
     let io_error = |e: std::io::Error| {
-        FlintError::new(ErrorCode::ExecutionFailed, e.to_string()).with_io_failure(IoFailure::from(e.kind()))
+        FlintError::new(ErrorCode::ExecutionFailed, e.to_string())
+            .with_io_failure(IoFailure::from(e.kind()))
     };
     let len = reader.seek(SeekFrom::End(0)).map_err(io_error)?;
     let (mut count, reverse) = match plan.count {
@@ -230,23 +228,35 @@ fn selected_bytes(
     let mut block = [0u8; 8192];
     let mut pos = if reverse { len } else { 0 };
     if plan.bytes_mode {
-        pos = if reverse { len.saturating_sub(count as u64) } else { len.min(count as u64) };
+        pos = if reverse {
+            len.saturating_sub(count as u64)
+        } else {
+            len.min(count as u64)
+        };
     } else {
         while count > 0 {
             check_cancellation(cancel)?;
             let available = if reverse { pos } else { len - pos };
             let size = available.min(block.len() as u64) as usize;
-            if size == 0 { break; }
+            if size == 0 {
+                break;
+            }
             let start = if reverse { pos - size as u64 } else { pos };
             reader.seek(SeekFrom::Start(start)).map_err(io_error)?;
             reader.read_exact(&mut block[..size]).map_err(io_error)?;
             for i in 0..size {
                 let index = if reverse { size - 1 - i } else { i };
-                if reverse { pos -= 1; } else { pos += 1; }
+                if reverse {
+                    pos -= 1;
+                } else {
+                    pos += 1;
+                }
                 if block[index] == b'\n' && (!reverse || pos + 1 != len) {
                     count -= 1;
                     if count == 0 {
-                        if reverse { pos += 1; }
+                        if reverse {
+                            pos += 1;
+                        }
                         break;
                     }
                 }
@@ -255,7 +265,10 @@ fn selected_bytes(
     }
     let (start, mut remaining) = if head { (0, pos) } else { (pos, len - pos) };
     if remaining > budget as u64 {
-        return Err(FlintError::new(ErrorCode::OutputLimitExceeded, "combined output limit exceeded"));
+        return Err(FlintError::new(
+            ErrorCode::OutputLimitExceeded,
+            "combined output limit exceeded",
+        ));
     }
     reader.seek(SeekFrom::Start(start)).map_err(io_error)?;
     let mut out = Vec::new();
@@ -297,17 +310,32 @@ pub(super) fn head_tail(
         let remaining = limit.saturating_sub(result.stdout.len());
         let selected = match operand {
             "-" | "/dev/stdin" => {
-                let bytes = selected_bytes(&mut std::io::Cursor::new(input), head, plan, remaining, cancel_reason)?;
-                input = if head && matches!(plan.count, SliceCount::Take(_)) && (stdin_is_file || plan.bytes_mode) {
+                let bytes = selected_bytes(
+                    &mut std::io::Cursor::new(input),
+                    head,
+                    plan,
+                    remaining,
+                    cancel_reason,
+                )?;
+                input = if head
+                    && matches!(plan.count, SliceCount::Take(_))
+                    && (stdin_is_file || plan.bytes_mode)
+                {
                     &input[bytes.len()..]
-                } else { &[] };
+                } else {
+                    &[]
+                };
                 Ok(bytes)
             }
             "/dev/null" => Ok(Vec::new()),
-            _ => fs.open_operand(cwd, Path::new(operand)).and_then(|file| match file {
-                Some(mut file) => selected_bytes(&mut file, head, plan, remaining, cancel_reason),
-                None => Ok(Vec::new()),
-            }),
+            _ => fs
+                .open_operand(cwd, Path::new(operand))
+                .and_then(|file| match file {
+                    Some(mut file) => {
+                        selected_bytes(&mut file, head, plan, remaining, cancel_reason)
+                    }
+                    None => Ok(Vec::new()),
+                }),
         };
         let read = match selected {
             Ok(bytes) => Ok(bytes),
@@ -315,34 +343,58 @@ pub(super) fn head_tail(
                 Some(IoFailure::NotFound) => Err(OperandFailure::Missing),
                 Some(IoFailure::PermissionDenied) => Err(OperandFailure::PermissionDenied),
                 Some(IoFailure::NotADirectory) => Err(OperandFailure::NotADirectory),
-                Some(IoFailure::IsDirectory) if head && plan.count == SliceCount::Take(0) => Ok(Vec::new()),
+                Some(IoFailure::IsDirectory) if head && plan.count == SliceCount::Take(0) => {
+                    Ok(Vec::new())
+                }
                 Some(IoFailure::IsDirectory) => Err(OperandFailure::IsDirectory),
                 Some(_) => Err(OperandFailure::Unreadable(e.message)),
                 None => return Err(e),
             },
         };
-        if headers && matches!(&read, Ok(_) | Err(OperandFailure::IsDirectory | OperandFailure::Unreadable(_))) {
-            if printed { result.stdout.push(b'\n'); }
-            let label = if operand == "-" { "standard input" } else { operand };
-            result.stdout.extend_from_slice(format!("==> {label} <==\n").as_bytes());
+        if headers
+            && matches!(
+                &read,
+                Ok(_) | Err(OperandFailure::IsDirectory | OperandFailure::Unreadable(_))
+            )
+        {
+            if printed {
+                result.stdout.push(b'\n');
+            }
+            let label = if operand == "-" {
+                "standard input"
+            } else {
+                operand
+            };
+            result
+                .stdout
+                .extend_from_slice(format!("==> {label} <==\n").as_bytes());
             printed = true;
         }
         match read {
             Ok(bytes) => result.stdout.extend(bytes),
             Err(failure) => {
                 result.code = 1;
-                result.stderr.extend(operand_failure(name, operand, failure, cwd).stderr);
+                result
+                    .stderr
+                    .extend(operand_failure(name, operand, failure, cwd).stderr);
             }
         }
         if result.stdout.len().saturating_add(result.stderr.len()) > limit {
-            return Err(FlintError::new(ErrorCode::OutputLimitExceeded, "combined output limit exceeded"));
+            return Err(FlintError::new(
+                ErrorCode::OutputLimitExceeded,
+                "combined output limit exceeded",
+            ));
         }
     }
     Ok(result)
 }
 
 /// Count bounded spans without splitting a valid Unicode whitespace character.
-fn count_wc(bytes: &[u8], flags: [bool; 3], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<[u64; 3], FlintError> {
+fn count_wc(
+    bytes: &[u8],
+    flags: [bool; 3],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+) -> Result<[u64; 3], FlintError> {
     let (mut lines, mut words, mut in_word) = (0u64, 0u64, false);
     let mut start = 0;
     while start < bytes.len() && (flags[0] || flags[1]) {
@@ -356,7 +408,9 @@ fn count_wc(bytes: &[u8], flags: [bool; 3], cancel_reason: Option<&std::sync::at
             end += 1;
         }
         let span = &bytes[start..end];
-        if flags[0] { lines += span.iter().filter(|&&b| b == b'\n').count() as u64; }
+        if flags[0] {
+            lines += span.iter().filter(|&&b| b == b'\n').count() as u64;
+        }
         if flags[1] {
             for c in String::from_utf8_lossy(span).chars() {
                 let word = !c.is_whitespace();
@@ -530,15 +584,16 @@ pub(super) fn sort(
         } else {
             &[][..]
         };
-        let bytes = match read_input_interruptible(fs, cwd, Some(operand), operand_input, cancel_reason)? {
-            Ok(bytes) => bytes,
-            Err(failure) => {
-                let failed = operand_failure("sort", operand, failure, cwd);
-                code = 2;
-                stderr.extend(failed.stderr);
-                continue;
-            }
-        };
+        let bytes =
+            match read_input_interruptible(fs, cwd, Some(operand), operand_input, cancel_reason)? {
+                Ok(bytes) => bytes,
+                Err(failure) => {
+                    let failed = operand_failure("sort", operand, failure, cwd);
+                    code = 2;
+                    stderr.extend(failed.stderr);
+                    continue;
+                }
+            };
         buffers.push(bytes);
     }
     if code != 0 {
@@ -553,12 +608,16 @@ pub(super) fn sort(
             rows.push(order.record(line));
         }
     }
-    sort_with_stop(&mut rows, |a,b| order.cmp(a,b), cancel_reason)?;
+    sort_with_stop(&mut rows, |a, b| order.cmp(a, b), cancel_reason)?;
     let mut out = Vec::new();
     let mut previous = None;
     for row in rows {
         check_cancellation(cancel_reason)?;
-        if order.unique && previous.as_ref().is_some_and(|p| order.value_cmp(p, &row).is_eq()) {
+        if order.unique
+            && previous
+                .as_ref()
+                .is_some_and(|p| order.value_cmp(p, &row).is_eq())
+        {
             continue;
         }
         previous = Some(row);
@@ -588,7 +647,8 @@ pub(super) fn uniq(
     if plan.paths.len() > 2 {
         let extra = &plan.paths[2];
         return Ok(output_with_stderr(
-            format!("uniq: extra operand '{extra}'\nTry 'uniq --help' for more information.\n").into_bytes(),
+            format!("uniq: extra operand '{extra}'\nTry 'uniq --help' for more information.\n")
+                .into_bytes(),
             1,
             cwd,
         ));
@@ -652,9 +712,7 @@ pub(super) fn uniq(
         } else {
             0
         };
-        let additional = prefix_len
-            .saturating_add(line.len())
-            .saturating_add(1) as u64;
+        let additional = prefix_len.saturating_add(line.len()).saturating_add(1) as u64;
         if writes_stdout && additional > output_budget.saturating_sub(out.len() as u64) {
             return Err(FlintError::new(
                 ErrorCode::OutputLimitExceeded,
@@ -757,7 +815,11 @@ pub(crate) fn diff_files(
     output_budget: u64,
 ) -> Result<BuiltinOutput, FlintError> {
     if plan.flags.version {
-        return Ok(output(format!("diff (Flint) {}\n", env!("CARGO_PKG_VERSION")).into_bytes(), 0, cwd));
+        return Ok(output(
+            format!("diff (Flint) {}\n", env!("CARGO_PKG_VERSION")).into_bytes(),
+            0,
+            cwd,
+        ));
     }
     let [left, right] = plan.operands.as_slice() else {
         return Ok(output_with_stderr(
@@ -793,13 +855,22 @@ pub(crate) fn diff_files(
     }
     let check = || check_cancellation(cancel_reason);
     let (changed, stdout) = crate::diff_options::render(
-        &plan.flags, left, right, left_label, right_label,
+        &plan.flags,
+        left,
+        right,
+        left_label,
+        right_label,
         usize::try_from(output_budget).unwrap_or(usize::MAX),
-        || FlintError::new(ErrorCode::OutputLimitExceeded, "combined output limit exceeded"),
+        || {
+            FlintError::new(
+                ErrorCode::OutputLimitExceeded,
+                "combined output limit exceeded",
+            )
+        },
         check,
-        |a,b| {
+        |a, b| {
             let mut edits = Vec::new();
-            crate::diff_align::align_diff(a,b,&mut edits,&check)?;
+            crate::diff_align::align_diff(a, b, &mut edits, &check)?;
             Ok(edits)
         },
     )?;
@@ -1027,7 +1098,12 @@ pub(super) fn cut(
                         check_cancellation(cancel_reason)?;
                     }
                     if in_ranges(ranges, index + 1) {
-                        append_cut_bytes(&mut result, std::slice::from_ref(byte), false, output_budget)?;
+                        append_cut_bytes(
+                            &mut result,
+                            std::slice::from_ref(byte),
+                            false,
+                            output_budget,
+                        )?;
                     }
                 }
             } else if let Some(ranges) = &plan.fields {
@@ -1054,7 +1130,12 @@ pub(super) fn cut(
                             if printed {
                                 append_cut_bytes(&mut result, delimiter, false, output_budget)?;
                             }
-                            append_cut_bytes(&mut result, &line[field_start..cursor], false, output_budget)?;
+                            append_cut_bytes(
+                                &mut result,
+                                &line[field_start..cursor],
+                                false,
+                                output_budget,
+                            )?;
                             printed = true;
                         }
                         cursor += delimiter.len();
@@ -1065,7 +1146,9 @@ pub(super) fn cut(
                     }
                 }
                 if field_index == 1 {
-                    if plan.suppress { continue; }
+                    if plan.suppress {
+                        continue;
+                    }
                     append_cut_bytes(&mut result, line, false, output_budget)?;
                 } else if in_ranges(ranges, field_index) {
                     if printed {
@@ -1249,7 +1332,12 @@ pub(super) fn tr(
         let mut out = Vec::new();
         for chunk in input.chunks(64 * 1024) {
             check_cancellation(cancel_reason)?;
-            out.extend(chunk.iter().copied().filter(|&byte| !present[byte as usize]));
+            out.extend(
+                chunk
+                    .iter()
+                    .copied()
+                    .filter(|&byte| !present[byte as usize]),
+            );
         }
         return Ok(output(out, 0, cwd));
     }
@@ -1358,9 +1446,14 @@ mod text_native_work_stop_tests {
             bytes.extend(std::iter::repeat_n(0x80, 64 * 1024 + 8));
             bytes.extend_from_slice(b"\nthird");
             let words = String::from_utf8_lossy(&bytes).split_whitespace().count() as u64;
-            assert_eq!(count_wc(&bytes, [true; 3], Some(&AtomicU8::new(0))).unwrap(),
-                       [2, words, bytes.len() as u64]);
-            assert_eq!(count_wc(&bytes, [false, false, true], None).unwrap(), [0, 0, bytes.len() as u64]);
+            assert_eq!(
+                count_wc(&bytes, [true; 3], Some(&AtomicU8::new(0))).unwrap(),
+                [2, words, bytes.len() as u64]
+            );
+            assert_eq!(
+                count_wc(&bytes, [false, false, true], None).unwrap(),
+                [0, 0, bytes.len() as u64]
+            );
         }
     }
 
@@ -1371,15 +1464,21 @@ mod text_native_work_stop_tests {
         expected.sort_by_key(|p| p.0);
         let mut actual = source.clone();
         let reason = AtomicU8::new(0);
-        sort_with_stop(&mut actual, |a,b| a.0.cmp(&b.0), Some(&reason)).unwrap();
+        sort_with_stop(&mut actual, |a, b| a.0.cmp(&b.0), Some(&reason)).unwrap();
         assert_eq!(actual, expected);
         let mut interrupted = source;
         let comparisons = Cell::new(0);
-        let result = sort_with_stop(&mut interrupted, |a,b| {
-            comparisons.set(comparisons.get() + 1);
-            if comparisons.get() == 300 { reason.store(1, Ordering::Release); }
-            a.0.cmp(&b.0)
-        }, Some(&reason));
+        let result = sort_with_stop(
+            &mut interrupted,
+            |a, b| {
+                comparisons.set(comparisons.get() + 1);
+                if comparisons.get() == 300 {
+                    reason.store(1, Ordering::Release);
+                }
+                a.0.cmp(&b.0)
+            },
+            Some(&reason),
+        );
         assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
     }
 }

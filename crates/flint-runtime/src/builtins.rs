@@ -6,10 +6,10 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-#[path = "printf_format.rs"]
-mod printf_format;
 #[path = "cat_format.rs"]
 mod cat_format;
+#[path = "printf_format.rs"]
+mod printf_format;
 #[path = "sort_keys.rs"]
 mod sort_keys;
 #[path = "text_coreutils.rs"]
@@ -687,17 +687,19 @@ impl TextLines {
     ) -> Result<Result<Self, OperandFailure>, FlintError> {
         match input {
             TextInput::Stdin => Ok(Ok(Self::Stdin)),
-            TextInput::File(path) => match text_coreutils::read_input(filesystem, cwd, Some(path), &[])? {
-                Err(failure) => Ok(Err(failure)),
-                Ok(bytes) => {
-                    let mut records = Vec::new();
-                    for line in text_coreutils::byte_records(&bytes) {
-                        check_cancellation(cancel_reason)?;
-                        records.push(line.to_vec());
+            TextInput::File(path) => {
+                match text_coreutils::read_input(filesystem, cwd, Some(path), &[])? {
+                    Err(failure) => Ok(Err(failure)),
+                    Ok(bytes) => {
+                        let mut records = Vec::new();
+                        for line in text_coreutils::byte_records(&bytes) {
+                            check_cancellation(cancel_reason)?;
+                            records.push(line.to_vec());
+                        }
+                        Ok(Ok(Self::File(records.into_iter())))
                     }
-                    Ok(Ok(Self::File(records.into_iter())))
                 }
-            },
+            }
         }
     }
 
@@ -1110,10 +1112,13 @@ pub(crate) struct LsPlan {
 }
 impl LsPlan {
     pub(crate) fn needs_descendants(&self) -> bool {
-        !self.options.directory && (self.options.recursive || self.options.long || self.options.time_sort || self.options.size_sort)
+        !self.options.directory
+            && (self.options.recursive
+                || self.options.long
+                || self.options.time_sort
+                || self.options.size_sort)
     }
 }
-
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MkdirPlan {
@@ -1233,10 +1238,17 @@ pub(crate) enum HashAlgorithm {
 impl HashAlgorithm {
     /// Hex digest of `bytes`, lowercase and unpadded — the spelling both GNU
     /// tools print.
-    fn digest(self, bytes: &[u8], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<String, FlintError> {
+    fn digest(
+        self,
+        bytes: &[u8],
+        cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+    ) -> Result<String, FlintError> {
         // Incremental updates preserve the exact digest; a chunk is a safe
         // interruption point, not a maximum input size.
-        fn compute<D: Digest>(bytes: &[u8], reason: Option<&std::sync::atomic::AtomicU8>) -> Result<String, FlintError> {
+        fn compute<D: Digest>(
+            bytes: &[u8],
+            reason: Option<&std::sync::atomic::AtomicU8>,
+        ) -> Result<String, FlintError> {
             let mut hash = D::new();
             for chunk in bytes.chunks(64 * 1024) {
                 check_cancellation(reason)?;
@@ -2043,7 +2055,9 @@ fn parse_cat_plan(args: &[String]) -> Result<CatPlan, FlintError> {
             continue;
         }
         if options && arg.starts_with('-') && arg != "-" {
-            if format.accept(arg) { continue; }
+            if format.accept(arg) {
+                continue;
+            }
             return Err(unsupported_option(arg));
         }
         inputs.push(match arg.as_str() {
@@ -2750,14 +2764,24 @@ fn parse_diff_plan(args: &[String]) -> Result<DiffPlan, FlintError> {
     let mut flags = diff_options::parse(args).map_err(|err| match err {
         BadArg::Unknown(v) => text_coreutils::diff_unknown_flag(&v),
         BadArg::LabelMissing => text_coreutils::diff_label_missing(),
-        BadArg::TooManyLabels => text_coreutils::unsupported_plain("diff supports at most two labels".into()),
+        BadArg::TooManyLabels => {
+            text_coreutils::unsupported_plain("diff supports at most two labels".into())
+        }
         BadArg::Invalid(msg) => text_coreutils::unsupported_plain(msg),
     })?;
     let mode = match flags.style {
-        Style::Brief => DiffMode::Brief, Style::Unified | Style::Context => DiffMode::Unified,
+        Style::Brief => DiffMode::Brief,
+        Style::Unified | Style::Context => DiffMode::Unified,
         Style::Normal | Style::Groups => DiffMode::Normal,
     };
-    Ok(DiffPlan {operands: std::mem::take(&mut flags.operands), labels: std::mem::take(&mut flags.labels), options: std::mem::take(&mut flags.options), recursive: flags.recursive, mode, flags})
+    Ok(DiffPlan {
+        operands: std::mem::take(&mut flags.operands),
+        labels: std::mem::take(&mut flags.labels),
+        options: std::mem::take(&mut flags.options),
+        recursive: flags.recursive,
+        mode,
+        flags,
+    })
 }
 
 fn parse_du_plan(args: &[String]) -> Result<DuPlan, FlintError> {
@@ -3042,8 +3066,16 @@ fn classify_operand(filesystem: &FileSystem, cwd: &Path, path: &str) -> Result<(
 ///
 /// Digests are computed over RAW BYTES, never over a decoded `String`, so a
 /// file holding NUL or invalid UTF-8 still hashes to its true digest.
-fn hash_line(algorithm: HashAlgorithm, bytes: &[u8], label: &str, cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<String, FlintError> {
-    Ok(format!("{}  {label}\n", algorithm.digest(bytes, cancel_reason)?))
+fn hash_line(
+    algorithm: HashAlgorithm,
+    bytes: &[u8],
+    label: &str,
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+) -> Result<String, FlintError> {
+    Ok(format!(
+        "{}  {label}\n",
+        algorithm.digest(bytes, cancel_reason)?
+    ))
 }
 
 /// The failed-operand result: diagnostic on stderr, nonzero status, script
@@ -3453,8 +3485,16 @@ pub(crate) fn run_builtin_interruptible(
     effects: &BuiltinEffects,
     cancel_reason: Option<&std::sync::atomic::AtomicU8>,
 ) -> Result<BuiltinOutput, FlintError> {
-    run_builtin_with_output_budget(name, args, input, cwd, filesystem, effects, cancel_reason,
-        crate::api::ExecutionLimits::default().combined_observed_bytes)
+    run_builtin_with_output_budget(
+        name,
+        args,
+        input,
+        cwd,
+        filesystem,
+        effects,
+        cancel_reason,
+        crate::api::ExecutionLimits::default().combined_observed_bytes,
+    )
 }
 
 pub(crate) fn run_builtin_with_output_budget(
@@ -3482,11 +3522,18 @@ pub(crate) fn run_builtin_with_output_budget(
             let args = printf_format_args(args);
             let format = args.first().map(String::as_str).unwrap_or_default();
             let (stdout, stderr, status) = printf_format::render(
-                format, &args[args.len().min(1)..], usize::try_from(output_budget).unwrap_or(usize::MAX),
-                printf_integer, || check_cancellation(cancel_reason),
-            ).map_err(|failure| match failure {
+                format,
+                &args[args.len().min(1)..],
+                usize::try_from(output_budget).unwrap_or(usize::MAX),
+                printf_integer,
+                || check_cancellation(cancel_reason),
+            )
+            .map_err(|failure| match failure {
                 printf_format::Failure::Unsupported(ch) => unsupported_option(&format!("%{ch}")),
-                printf_format::Failure::OutputLimit => FlintError::new(ErrorCode::OutputLimitExceeded, "combined output limit exceeded"),
+                printf_format::Failure::OutputLimit => FlintError::new(
+                    ErrorCode::OutputLimitExceeded,
+                    "combined output limit exceeded",
+                ),
                 printf_format::Failure::Interrupted(error) => error,
             })?;
             let mut result = output(stdout, status, cwd);
@@ -3666,7 +3713,17 @@ pub(crate) fn run_builtin_with_output_budget(
                 }
                 match filesystem.read_interruptible(cwd, Path::new(path), None, cancel_reason) {
                     Ok(bytes) => append(&bytes)?,
-                    Err(error) if matches!(error.code, ErrorCode::Cancelled | ErrorCode::TimedOut | ErrorCode::IoDenied | ErrorCode::PolicyDenied) => return Err(error),
+                    Err(error)
+                        if matches!(
+                            error.code,
+                            ErrorCode::Cancelled
+                                | ErrorCode::TimedOut
+                                | ErrorCode::IoDenied
+                                | ErrorCode::PolicyDenied
+                        ) =>
+                    {
+                        return Err(error)
+                    }
                     Err(error) => {
                         let reported = operand_failure(
                             "cat",
@@ -3796,11 +3853,18 @@ pub(crate) fn run_builtin_with_output_budget(
             for (target, snapshot) in plan.targets.iter().zip(&snapshot.targets) {
                 check_cancellation(cancel_reason)?;
                 if snapshot.display != *target {
-                    return Err(FlintError::new(ErrorCode::InternalError,"du traversal target changed after authorization"));
+                    return Err(FlintError::new(
+                        ErrorCode::InternalError,
+                        "du traversal target changed after authorization",
+                    ));
                 }
                 for entry in &snapshot.entries_postorder {
                     check_cancellation(cancel_reason)?;
-                    out.push_str(&format!("{}\t{}\n", plan.format_size(entry.bytes), entry.display));
+                    out.push_str(&format!(
+                        "{}\t{}\n",
+                        plan.format_size(entry.bytes),
+                        entry.display
+                    ));
                 }
             }
             Ok(output(out.into_bytes(), 0, cwd))
@@ -3893,7 +3957,10 @@ pub(crate) fn run_builtin_with_output_budget(
             let read_source = |path: &Path| {
                 check_cancellation(cancel_reason)?;
                 filesystem.read_interruptible(
-                    cwd, path, plan.text_mode.then_some(crate::search::MAX_GREP_SOURCE), cancel_reason,
+                    cwd,
+                    path,
+                    plan.text_mode.then_some(crate::search::MAX_GREP_SOURCE),
+                    cancel_reason,
                 )
             };
             if plan.paths.is_empty() {
@@ -4275,7 +4342,9 @@ pub(crate) fn run_builtin_with_output_budget(
                     Some(HashInput::Empty(label)) => {
                         // `/dev/null` digests the EMPTY input, which is a real
                         // digest and not an error.
-                        out.extend_from_slice(hash_line(plan.algorithm, &[], label, cancel_reason)?.as_bytes());
+                        out.extend_from_slice(
+                            hash_line(plan.algorithm, &[], label, cancel_reason)?.as_bytes(),
+                        );
                         continue;
                     }
                     Some(HashInput::File(path)) => path,
@@ -4287,9 +4356,9 @@ pub(crate) fn run_builtin_with_output_budget(
                     continue;
                 }
                 match read_path(filesystem, path, cwd) {
-                    Ok(bytes) => {
-                        out.extend_from_slice(hash_line(plan.algorithm, &bytes, path, cancel_reason)?.as_bytes())
-                    }
+                    Ok(bytes) => out.extend_from_slice(
+                        hash_line(plan.algorithm, &bytes, path, cancel_reason)?.as_bytes(),
+                    ),
                     Err(error) => {
                         let reported = operand_failure(
                             command,
@@ -4308,7 +4377,16 @@ pub(crate) fn run_builtin_with_output_budget(
         }
         "ls" | "dir" => {
             let plan = effects.ls_plan.as_ref().expect("ls interpretation");
-            run_ls(&plan.options,&plan.targets,cwd,filesystem,cancel_reason,None,output_budget,None)
+            run_ls(
+                &plan.options,
+                &plan.targets,
+                cwd,
+                filesystem,
+                cancel_reason,
+                None,
+                output_budget,
+                None,
+            )
         }
         "mkdir" | "md" => {
             let plan = effects.mkdir_plan.as_ref().expect("mkdir interpretation");
@@ -4497,7 +4575,8 @@ pub(crate) fn run_builtin_with_output_budget(
         }
         "find" => {
             let validated = effects.find_plan.as_ref().expect("find interpretation");
-            let (stdout, stderr) = crate::find::run_find_command(filesystem, cwd, validated, cancel_reason)?;
+            let (stdout, stderr) =
+                crate::find::run_find_command(filesystem, cwd, validated, cancel_reason)?;
             let mut result = output(stdout, i32::from(!stderr.is_empty()), cwd);
             result.stderr = stderr;
             Ok(result)
@@ -4835,7 +4914,8 @@ pub(crate) fn run_builtin_with_output_budget(
                         Err(OperandFailure::IsDirectory) => {
                             code = code.max(4);
                             stderr.extend_from_slice(
-                                format!("sed: couldn't edit {file}: not a regular file\n").as_bytes(),
+                                format!("sed: couldn't edit {file}: not a regular file\n")
+                                    .as_bytes(),
                             );
                             break;
                         }
@@ -4884,7 +4964,11 @@ pub(crate) fn run_builtin_with_output_budget(
                 let files: Vec<Option<&str>> = if invocation.files.is_empty() {
                     vec![None]
                 } else {
-                    invocation.files.iter().map(|file| Some(file.as_str())).collect()
+                    invocation
+                        .files
+                        .iter()
+                        .map(|file| Some(file.as_str()))
+                        .collect()
                 };
                 let mut streams = Vec::new();
                 let mut stderr = Vec::new();
@@ -4957,7 +5041,11 @@ pub(crate) fn run_builtin_with_output_budget(
             } else if invocation.files.is_empty() {
                 vec![None]
             } else {
-                invocation.files.iter().map(|file| Some(file.as_str())).collect()
+                invocation
+                    .files
+                    .iter()
+                    .map(|file| Some(file.as_str()))
+                    .collect()
             };
             let mut inputs = Vec::new();
             let mut stderr = Vec::new();
@@ -4997,7 +5085,11 @@ pub(crate) fn run_builtin_with_output_budget(
                         code = 2;
                         fatal_open = true;
                         stderr.extend_from_slice(
-                            format!("awk: fatal: cannot open file `{file}' for reading: {}\n", failure.reason()).as_bytes(),
+                            format!(
+                                "awk: fatal: cannot open file `{file}' for reading: {}\n",
+                                failure.reason()
+                            )
+                            .as_bytes(),
                         );
                         break;
                     }
@@ -5809,14 +5901,24 @@ fn render_ls_entry(
     options: &LsOptions,
 ) -> Result<String, FlintError> {
     let Some(metadata) = metadata else {
-        return Ok(if options.long {format!("?????????? ? ? ? ? ? {name}")} else {name.to_string()});
+        return Ok(if options.long {
+            format!("?????????? ? ? ? ? ? {name}")
+        } else {
+            name.to_string()
+        });
     };
     if !options.long {
         return Ok(name.to_string());
     }
     let is_dir = metadata.is_dir();
     let executable = !is_dir && executable_by_extension(name);
-    let type_char = if crate::filesystem::is_reparse_point(metadata) {'l'} else if is_dir {'d'} else {'-'};
+    let type_char = if crate::filesystem::is_reparse_point(metadata) {
+        'l'
+    } else if is_dir {
+        'd'
+    } else {
+        '-'
+    };
     let write = if metadata.permissions().readonly() {
         '-'
     } else {
@@ -6351,32 +6453,63 @@ mod native_work_stop_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path();
         let fs = FileSystem::new(cwd).unwrap();
-        fs.write(cwd, Path::new("a"), b"alpha\nbeta\n", false).unwrap();
-        fs.write(cwd, Path::new("b"), b"alpha\ngamma\n", false).unwrap();
+        fs.write(cwd, Path::new("a"), b"alpha\nbeta\n", false)
+            .unwrap();
+        fs.write(cwd, Path::new("b"), b"alpha\ngamma\n", false)
+            .unwrap();
         let rows: &[(&str, &[&str])] = &[
-            ("sleep", &["1"]), ("seq", &["1", "10"]),
-            ("find", &[".", "-type", "f"]), ("ls", &["."]), ("dir", &["."]),
-            ("cat", &["a", "b"]), ("nl", &["a"]),
-            ("comm", &["a", "b"]), ("paste", &["a", "b"]), ("rev", &["a"]),
-            ("sha256sum", &["a"]), ("md5sum", &["a"]),
-            ("head", &["-n", "1", "a"]), ("tail", &["-n", "1", "a"]),
-            ("wc", &["a"]), ("sort", &["a"]), ("uniq", &["a"]),
-            ("diff", &["a", "b"]), ("cut", &["-c", "1", "a"]), ("tr", &["a", "A"]),
-            ("sed", &["-n", "/a/p", "a"]), ("awk", &["{ print $1 }", "a"]),
+            ("sleep", &["1"]),
+            ("seq", &["1", "10"]),
+            ("find", &[".", "-type", "f"]),
+            ("ls", &["."]),
+            ("dir", &["."]),
+            ("cat", &["a", "b"]),
+            ("nl", &["a"]),
+            ("comm", &["a", "b"]),
+            ("paste", &["a", "b"]),
+            ("rev", &["a"]),
+            ("sha256sum", &["a"]),
+            ("md5sum", &["a"]),
+            ("head", &["-n", "1", "a"]),
+            ("tail", &["-n", "1", "a"]),
+            ("wc", &["a"]),
+            ("sort", &["a"]),
+            ("uniq", &["a"]),
+            ("diff", &["a", "b"]),
+            ("cut", &["-c", "1", "a"]),
+            ("tr", &["a", "A"]),
+            ("sed", &["-n", "/a/p", "a"]),
+            ("awk", &["{ print $1 }", "a"]),
         ];
         for (name, raw) in rows {
             let args: Vec<String> = raw.iter().map(|s| (*s).into()).collect();
             let effects = interpret_builtin_effects(name, &args).unwrap();
             for (reason, expected) in [(1, ErrorCode::Cancelled), (2, ErrorCode::TimedOut)] {
                 let flag = AtomicU8::new(reason);
-                let result = run_builtin_interruptible(name, &args, b"alpha\n", cwd, &fs, &effects, Some(&flag));
+                let result = run_builtin_interruptible(
+                    name,
+                    &args,
+                    b"alpha\n",
+                    cwd,
+                    &fs,
+                    &effects,
+                    Some(&flag),
+                );
                 assert_eq!(result.unwrap_err().code, expected, "{name}");
             }
         }
-        let args: Vec<String> = ["-i.bak", "s/alpha/delta/", "a"].into_iter().map(String::from).collect();
+        let args: Vec<String> = ["-i.bak", "s/alpha/delta/", "a"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         let effects = interpret_builtin_effects("sed", &args).unwrap();
         let stop = AtomicU8::new(1);
-        assert_eq!(run_builtin_interruptible("sed", &args, b"", cwd, &fs, &effects, Some(&stop)).unwrap_err().code, ErrorCode::Cancelled);
+        assert_eq!(
+            run_builtin_interruptible("sed", &args, b"", cwd, &fs, &effects, Some(&stop))
+                .unwrap_err()
+                .code,
+            ErrorCode::Cancelled
+        );
         assert_eq!(std::fs::read(cwd.join("a")).unwrap(), b"alpha\nbeta\n");
         assert!(!cwd.join("a.bak").exists());
     }
@@ -6386,14 +6519,30 @@ mod native_work_stop_tests {
         use std::cell::Cell;
         let now = Cell::new(Instant::now());
         let flag = AtomicU8::new(0);
-        let error = run_sleep_with_clock(&["1".into()], None, Path::new("."), Some(&flag), || now.get(), |d| {
-            now.set(now.get() + d);
-            flag.store(1, Ordering::Release);
-        }).unwrap_err();
+        let error = run_sleep_with_clock(
+            &["1".into()],
+            None,
+            Path::new("."),
+            Some(&flag),
+            || now.get(),
+            |d| {
+                now.set(now.get() + d);
+                flag.store(1, Ordering::Release);
+            },
+        )
+        .unwrap_err();
         assert_eq!(error.code, ErrorCode::Cancelled);
         // Zero-duration sleep has already finished by the time we reach its
         // first safe point. A late Stop does not relabel it.
-        let result = run_sleep_with_clock(&["0".into()], None, Path::new("."), Some(&flag), || now.get(), |_| panic!("already finished")).unwrap();
+        let result = run_sleep_with_clock(
+            &["0".into()],
+            None,
+            Path::new("."),
+            Some(&flag),
+            || now.get(),
+            |_| panic!("already finished"),
+        )
+        .unwrap();
         assert_eq!(result.code, 0);
     }
 }

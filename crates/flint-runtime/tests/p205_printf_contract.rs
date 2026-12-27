@@ -157,27 +157,45 @@ async fn p205_printf_inherits_pending_output_across_shell_frames() {
     for (template, limit, exact_width, stdout, stderr) in [
         (
             "printf abcdefghijkl; { printf 12345678; { printf '%WIDTHs' x; }; }",
-            32, 12, "abcdefghijkl12345678           x", "",
+            32,
+            12,
+            "abcdefghijkl12345678           x",
+            "",
         ),
         (
             r#"printf abcdefghijkl; unused="$(printf '%WIDTHs' x)""#,
-            32, 20, "abcdefghijkl", "",
+            32,
+            20,
+            "abcdefghijkl",
+            "",
         ),
         (
             r#"printf abcdefgh; unused="$(printf 12345678; other="$(printf '%WIDTHs' x)")""#,
-            32, 16, "abcdefgh", "",
+            32,
+            16,
+            "abcdefgh",
+            "",
         ),
         (
             r#"unused="$(printf '%d' x)$(printf '%WIDTHs' y)""#,
-            64, 11, "", "printf: x: invalid number\n",
+            64,
+            11,
+            "",
+            "printf: x: invalid number\n",
         ),
         (
             r#"for ignored in "$(printf '%d' x)$(printf '%WIDTHs' y)"; do :; done"#,
-            64, 11, "", "printf: x: invalid number\n",
+            64,
+            11,
+            "",
+            "printf: x: invalid number\n",
         ),
         (
             r#": <<< "$(printf '%d' x)$(printf '%WIDTHs' y)""#,
-            64, 11, "", "printf: x: invalid number\n",
+            64,
+            11,
+            "",
+            "printf: x: invalid number\n",
         ),
     ] {
         for width in [exact_width, exact_width + 1] {
@@ -190,7 +208,11 @@ async fn p205_printf_inherits_pending_output_across_shell_frames() {
                 .await
                 .unwrap();
             if width == exact_width {
-                assert_eq!(result.outcome, ExecutionOutcome::Completed, "{script}: {result:?}");
+                assert_eq!(
+                    result.outcome,
+                    ExecutionOutcome::Completed,
+                    "{script}: {result:?}"
+                );
                 assert_eq!(result.shell_exit_code, Some(0), "{script}");
                 assert_eq!(result.stdout.retained, stdout.as_bytes(), "{script}");
                 assert_eq!(result.stderr.retained, stderr.as_bytes(), "{script}");

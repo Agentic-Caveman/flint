@@ -55,17 +55,47 @@ async fn wide_diff_formats_forward_reverse_and_normalized_once() {
     let root = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let common = "same\n".repeat(20_001);
-    std::fs::write(root.path().join("a"),format!("{common}old\n")).unwrap();
-    std::fs::write(root.path().join("b"),format!("{common}new\n")).unwrap();
-    let host=LocalHost::open(LocalHostOptions{workspace_root:root.path().into(),state_root:state.path().into(),noninteractive:true}).await.unwrap();
+    std::fs::write(root.path().join("a"), format!("{common}old\n")).unwrap();
+    std::fs::write(root.path().join("b"), format!("{common}new\n")).unwrap();
+    let host = LocalHost::open(LocalHostOptions {
+        workspace_root: root.path().into(),
+        state_root: state.path().into(),
+        noninteractive: true,
+    })
+    .await
+    .unwrap();
     for (script, expected) in [
         ("diff a b", "20002c20002\n< old\n---\n> new\n"),
         ("diff b a", "20002c20002\n< new\n---\n> old\n"),
-        ("diff -U0 --label=L --label=R a b", "--- L\n+++ R\n@@ -20002 +20002 @@\n-old\n+new\n"),
-        ("diff -w --strip-trailing-cr a b", "20002c20002\n< old\n---\n> new\n"),
+        (
+            "diff -U0 --label=L --label=R a b",
+            "--- L\n+++ R\n@@ -20002 +20002 @@\n-old\n+new\n",
+        ),
+        (
+            "diff -w --strip-trailing-cr a b",
+            "20002c20002\n< old\n---\n> new\n",
+        ),
     ] {
-        let r=host.runtime().execute(ExecutionRequest{script:script.into(),cwd:root.path().into(),state_root:state.path().into(),environment:BTreeMap::new(),limits:ExecutionLimits::default(),correlation:BTreeMap::new()}).await.unwrap();
-        assert_eq!(r.outcome,ExecutionOutcome::Completed,"{script}: {:?}",r.runtime_error);
-        assert_eq!(r.shell_exit_code,Some(1));assert_eq!(r.stdout.retained,expected.as_bytes(),"{script}");assert!(r.stderr.retained.is_empty());
+        let r = host
+            .runtime()
+            .execute(ExecutionRequest {
+                script: script.into(),
+                cwd: root.path().into(),
+                state_root: state.path().into(),
+                environment: BTreeMap::new(),
+                limits: ExecutionLimits::default(),
+                correlation: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            r.outcome,
+            ExecutionOutcome::Completed,
+            "{script}: {:?}",
+            r.runtime_error
+        );
+        assert_eq!(r.shell_exit_code, Some(1));
+        assert_eq!(r.stdout.retained, expected.as_bytes(), "{script}");
+        assert!(r.stderr.retained.is_empty());
     }
 }

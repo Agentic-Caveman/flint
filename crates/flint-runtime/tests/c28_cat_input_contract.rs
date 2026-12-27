@@ -458,16 +458,24 @@ async fn c28_authorization_targets_exactly_the_real_operands_in_order() {
 
 fn p204_write_inputs(root: &std::path::Path) {
     for (name, bytes) in [
-        ("x", &b"X\r\n\n\tY\0\x7f\x80\xff"[..]), ("join", b"!\n"), ("lf", b"\n"),
-        ("empty", b""), ("-n", b"weird\n"),
-    ] { std::fs::write(root.join(name), bytes).unwrap(); }
+        ("x", &b"X\r\n\n\tY\0\x7f\x80\xff"[..]),
+        ("join", b"!\n"),
+        ("lf", b"\n"),
+        ("empty", b""),
+        ("-n", b"weird\n"),
+    ] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
     std::fs::write(root.join("binary"), (0..=255u8).collect::<Vec<_>>()).unwrap();
-    let mut seam = vec![b'p'; 65535]; seam.extend_from_slice(b"\r\nq");
+    let mut seam = vec![b'p'; 65535];
+    seam.extend_from_slice(b"\r\nq");
     std::fs::write(root.join("seam"), seam).unwrap();
 }
 fn p204_feed(hex: &str) -> Vec<u8> {
-    hex.as_bytes().chunks_exact(2).map(|pair|
-        u8::from_str_radix(std::str::from_utf8(pair).unwrap(),16).unwrap()).collect()
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
 }
 
 #[tokio::test]
@@ -476,62 +484,111 @@ async fn p204_real_local_host_matches_gnu_output_and_existing_controlled_refusal
     let fixture = Fixture::new().await;
     let root = &fixture.root;
     p204_write_inputs(root);
-    let data: serde_json::Value = serde_json::from_str(include_str!("fixtures/p204_cat_gnu.json")).unwrap();
+    let data: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/p204_cat_gnu.json")).unwrap();
     for row in data["cases"].as_array().unwrap() {
         let id = row["id"].as_str().unwrap();
         std::fs::write(root.join("feed"), p204_feed(row["feed"].as_str().unwrap())).unwrap();
         let command = format!("cat {} < feed", row["argv"].as_str().unwrap());
         let result = fixture.run(&command).await;
-        if matches!(id,"unknown" | "n-value") {
-            assert_eq!(result.runtime_error.unwrap().code, ErrorCode::UnsupportedOption,"{id}");
+        if matches!(id, "unknown" | "n-value") {
+            assert_eq!(
+                result.runtime_error.unwrap().code,
+                ErrorCode::UnsupportedOption,
+                "{id}"
+            );
         } else {
-            assert_eq!(result.outcome, ExecutionOutcome::Completed, "{id}: {:?}", result.runtime_error);
-            assert_eq!(result.shell_exit_code.map(i64::from),row["status"].as_i64(),"{id}");
-            assert_eq!(result.stdout.sha256,row["sha256"].as_str().unwrap(),"{id}");
+            assert_eq!(
+                result.outcome,
+                ExecutionOutcome::Completed,
+                "{id}: {:?}",
+                result.runtime_error
+            );
+            assert_eq!(
+                result.shell_exit_code.map(i64::from),
+                row["status"].as_i64(),
+                "{id}"
+            );
+            assert_eq!(
+                result.stdout.sha256,
+                row["sha256"].as_str().unwrap(),
+                "{id}"
+            );
             if !result.stdout.truncated {
-                assert_eq!(format!("{:x}",Sha256::digest(stdout(&result))),result.stdout.sha256,"{id}");
+                assert_eq!(
+                    format!("{:x}", Sha256::digest(stdout(&result))),
+                    result.stdout.sha256,
+                    "{id}"
+                );
             }
-            if id == "multi-error" { assert!(String::from_utf8_lossy(stderr(&result)).contains("absent")); }
-            else { assert!(stderr(&result).is_empty(),"{id}"); }
+            if id == "multi-error" {
+                assert!(String::from_utf8_lossy(stderr(&result)).contains("absent"));
+            } else {
+                assert!(stderr(&result).is_empty(), "{id}");
+            }
         }
     }
 }
 #[tokio::test]
 async fn p204_formatting_does_not_add_grants_and_retention_counts_expanded_bytes() {
     let (root, reads) = authorizations("cat -nAv a.txt - /dev/null b.txt").await;
-    assert_eq!(reads,vec![root.path().join("a.txt").canonicalize().unwrap(),root.path().join("b.txt").canonicalize().unwrap()]);
+    assert_eq!(
+        reads,
+        vec![
+            root.path().join("a.txt").canonicalize().unwrap(),
+            root.path().join("b.txt").canonicalize().unwrap()
+        ]
+    );
     let fixture = Fixture::new().await;
-    let mut r = request("cat -n a.txt", &fixture.root,fixture.state.path());
-    r.limits.stdout_retained_bytes=3;
-    let r=fixture.host.runtime().execute(r).await.unwrap();
-    assert_eq!(r.outcome,ExecutionOutcome::Completed);
-    assert_eq!(r.stdout.retained,b"   ");
-    assert!(r.stdout.truncated); assert_eq!(r.stdout.observed_bytes,9);
+    let mut r = request("cat -n a.txt", &fixture.root, fixture.state.path());
+    r.limits.stdout_retained_bytes = 3;
+    let r = fixture.host.runtime().execute(r).await.unwrap();
+    assert_eq!(r.outcome, ExecutionOutcome::Completed);
+    assert_eq!(r.stdout.retained, b"   ");
+    assert!(r.stdout.truncated);
+    assert_eq!(r.stdout.observed_bytes, 9);
 }
 
-#[tokio::test(flavor="multi_thread", worker_threads=2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p204_standalone_actual_authorized_stop_and_no_later_command() {
     use std::time::Duration;
-    let f=Fixture::new().await;
+    let f = Fixture::new().await;
     std::fs::write(f.root.join("large"), b"line\n".repeat(2_000_000)).unwrap();
     // Reuse the same inert input so the command unquestionably outlasts the
     // authorization + 3ms handoff; cancellation is still cooperatively owned.
-    let cmd="cat -nA large large large large; printf finished > next";
-    let h=f.host.runtime().start(request(cmd,&f.root,f.state.path())).await.unwrap();
-    let mut events=h.subscribe();
-    tokio::time::timeout(Duration::from_secs(10),async{
-        loop{match events.recv().await.unwrap(){
-            RuntimeEvent::Evidence(e) if e.kind=="authorization_decision" && e.fields.get("command").and_then(|v|v.as_str())==Some("cat")=>break,
-            RuntimeEvent::Finished{outcome,..}=>panic!("finished before Stop: {outcome:?}"),
-            _=>{}
-        }}
-    }).await.expect("no cat admission marker");
+    let cmd = "cat -nA large large large large; printf finished > next";
+    let h = f
+        .host
+        .runtime()
+        .start(request(cmd, &f.root, f.state.path()))
+        .await
+        .unwrap();
+    let mut events = h.subscribe();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await.unwrap() {
+                RuntimeEvent::Evidence(e)
+                    if e.kind == "authorization_decision"
+                        && e.fields.get("command").and_then(|v| v.as_str()) == Some("cat") =>
+                {
+                    break
+                }
+                RuntimeEvent::Finished { outcome, .. } => {
+                    panic!("finished before Stop: {outcome:?}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("no cat admission marker");
     tokio::time::sleep(Duration::from_millis(3)).await;
-    let start=std::time::Instant::now();
-    h.cancel(); let r=h.wait().await.unwrap();
-    eprintln!("p204 STOP {:?} in {:?}",r.outcome,start.elapsed());
-    assert_eq!(r.outcome,ExecutionOutcome::Cancelled);
-    assert_eq!(r.runtime_error.unwrap().code,ErrorCode::Cancelled);
+    let start = std::time::Instant::now();
+    h.cancel();
+    let r = h.wait().await.unwrap();
+    eprintln!("p204 STOP {:?} in {:?}", r.outcome, start.elapsed());
+    assert_eq!(r.outcome, ExecutionOutcome::Cancelled);
+    assert_eq!(r.runtime_error.unwrap().code, ErrorCode::Cancelled);
     assert!(!f.root.join("next").exists());
 }
 
@@ -540,18 +597,35 @@ async fn p204_denied_formatted_read_never_launches_or_publishes_output() {
     struct DenyRead;
     #[async_trait]
     impl PolicyEngine for DenyRead {
-        async fn evaluate(&self,r:AuthorizationRequest)->Result<PolicyDecision,HostError>{
-            Ok(if matches!(r, AuthorizationRequest::FileRead{ref path,..} if path.ends_with("closed")){
-                PolicyDecision::Deny{code:ErrorCode::PolicyDenied,reason:"inert fixture".into(),steer:None}
-            }else{PolicyDecision::Allow})
+        async fn evaluate(&self, r: AuthorizationRequest) -> Result<PolicyDecision, HostError> {
+            Ok(
+                if matches!(r, AuthorizationRequest::FileRead{ref path,..} if path.ends_with("closed"))
+                {
+                    PolicyDecision::Deny {
+                        code: ErrorCode::PolicyDenied,
+                        reason: "inert fixture".into(),
+                        steer: None,
+                    }
+                } else {
+                    PolicyDecision::Allow
+                },
+            )
         }
     }
-    let f=Fixture::new().await;
-    std::fs::write(f.root.join("closed"),b"fixture").unwrap();
-    let runtime=FlintRuntime::builder().policy_engine(Arc::new(DenyRead))
-        .capability_resolver(Arc::new(NoCapabilities)).evidence_sink(Arc::new(Discard))
-        .event_sink(Arc::new(Discard)).mutation_sink(Arc::new(Discard)).build().unwrap();
-    let r=runtime.execute(request("cat -nAv a.txt closed",&f.root,f.state.path())).await.unwrap();
-    assert_eq!(r.outcome,ExecutionOutcome::Denied);
+    let f = Fixture::new().await;
+    std::fs::write(f.root.join("closed"), b"fixture").unwrap();
+    let runtime = FlintRuntime::builder()
+        .policy_engine(Arc::new(DenyRead))
+        .capability_resolver(Arc::new(NoCapabilities))
+        .evidence_sink(Arc::new(Discard))
+        .event_sink(Arc::new(Discard))
+        .mutation_sink(Arc::new(Discard))
+        .build()
+        .unwrap();
+    let r = runtime
+        .execute(request("cat -nAv a.txt closed", &f.root, f.state.path()))
+        .await
+        .unwrap();
+    assert_eq!(r.outcome, ExecutionOutcome::Denied);
     assert!(r.stdout.retained.is_empty());
 }

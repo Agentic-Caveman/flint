@@ -4,9 +4,11 @@
 //! was differentially proven against GNU findutils 4.10 there; traversal is
 //! Flint-sorted and listings are asserted exactly.
 
-use flint_runtime::{ExecutionRequest, ExecutionLimits, ExecutionOutcome, LocalHost, LocalHostOptions};
 use flint_core::ErrorCode;
 use flint_runtime::find::{parse_find, FindExpr, FindPredicate};
+use flint_runtime::{
+    ExecutionLimits, ExecutionOutcome, ExecutionRequest, LocalHost, LocalHostOptions,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -45,7 +47,6 @@ fn create_test_junction(link: impl AsRef<str>, target: impl AsRef<str>) {
     );
 }
 
-
 fn request(script: &str, cwd: &Path, state: &Path) -> ExecutionRequest {
     ExecutionRequest {
         script: script.into(),
@@ -75,13 +76,7 @@ async fn host_for(workspace: &Path) -> (LocalHost, tempfile::TempDir) {
 async fn seeded_tree() -> (tempfile::TempDir, tempfile::TempDir, LocalHost) {
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    for rel in [
-        "vend/z.rs",
-        "sub/c.rs",
-        "sub/deep.txt",
-        "x.rs",
-        "y.toml",
-    ] {
+    for rel in ["vend/z.rs", "sub/c.rs", "sub/deep.txt", "x.rs", "y.toml"] {
         let path = workspace.path().join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"").unwrap();
@@ -178,10 +173,17 @@ async fn a_prune_at_the_start_point_still_prints_it_once() {
     let (workspace, state, host) = seeded_tree().await;
     let result = host
         .runtime()
-        .execute(request("find ./vend -prune", workspace.path(), state.path()))
+        .execute(request(
+            "find ./vend -prune",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
-    assert_eq!(String::from_utf8(result.stdout.retained).unwrap(), "./vend\n");
+    assert_eq!(
+        String::from_utf8(result.stdout.retained).unwrap(),
+        "./vend\n"
+    );
 }
 
 #[tokio::test]
@@ -197,7 +199,10 @@ async fn explicit_and_spellings_join_like_juxtaposition() {
             ))
             .await
             .unwrap();
-        assert_eq!(String::from_utf8(result.stdout.retained).unwrap(), "./y.toml\n");
+        assert_eq!(
+            String::from_utf8(result.stdout.retained).unwrap(),
+            "./y.toml\n"
+        );
     }
 }
 
@@ -243,7 +248,10 @@ async fn print_placement_is_semantics_not_decoration() {
         ))
         .await
         .unwrap();
-    assert_eq!(String::from_utf8(result.stdout.retained).unwrap(), "pd/r.rs\n");
+    assert_eq!(
+        String::from_utf8(result.stdout.retained).unwrap(),
+        "pd/r.rs\n"
+    );
 }
 
 #[tokio::test]
@@ -251,7 +259,11 @@ async fn the_default_listing_carries_gnu_path_form() {
     let (workspace, state, host) = seeded_tree().await;
     let result = host
         .runtime()
-        .execute(request("find . -maxdepth 1 | sort", workspace.path(), state.path()))
+        .execute(request(
+            "find . -maxdepth 1 | sort",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     assert_eq!(
@@ -267,7 +279,11 @@ async fn execution_predicates_stay_policy_denied_and_printf_deferred() {
     // error, rather than failing the execution future.
     let exec = host
         .runtime()
-        .execute(request("find . -name '*.rs' -exec wc -c {} ;", workspace.path(), state.path()))
+        .execute(request(
+            "find . -name '*.rs' -exec wc -c {} ;",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     assert!(
@@ -279,7 +295,11 @@ async fn execution_predicates_stay_policy_denied_and_printf_deferred() {
     );
     let printf = host
         .runtime()
-        .execute(request("find . -printf '%s\\n'", workspace.path(), state.path()))
+        .execute(request(
+            "find . -printf '%s\\n'",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     assert!(
@@ -367,11 +387,17 @@ async fn size_predicates_compare_gnu_rounded_up_units() {
 
     for (expr, expected) in [
         ("-size 1c", "./one\n"),
-        ("-size +1c", "./block\n./five\n./kib\n./over-block\n./over-kib\n./two\n./under-kib\n"),
+        (
+            "-size +1c",
+            "./block\n./five\n./kib\n./over-block\n./over-kib\n./two\n./under-kib\n",
+        ),
         ("-size -1c", "./empty\n"),
         ("-size 1", "./block\n./five\n./one\n./two\n"),
         ("-size -1", "./empty\n"),
-        ("-size 1k", "./block\n./five\n./kib\n./one\n./over-block\n./two\n./under-kib\n"),
+        (
+            "-size 1k",
+            "./block\n./five\n./kib\n./one\n./over-block\n./two\n./under-kib\n",
+        ),
         ("-size 2k", "./over-kib\n"),
     ] {
         let result = host
@@ -472,7 +498,10 @@ async fn size_predicates_include_directories_with_zero_reported_size() {
         std::fs::write(directory.join(name), vec![b'x'; size]).unwrap();
     }
     std::fs::write(directory.join("sub/b.txt"), b"xx").unwrap();
-    assert_eq!(std::fs::metadata(directory.join("emptydir")).unwrap().len(), 0);
+    assert_eq!(
+        std::fs::metadata(directory.join("emptydir")).unwrap().len(),
+        0
+    );
     assert!(
         std::fs::metadata(&directory).unwrap().len() > 0,
         "the fixture must expose the Windows directory allocation size"
@@ -635,7 +664,10 @@ async fn newermt_composes_with_negation_groups_and_windows() {
         ))
         .await
         .unwrap();
-    assert_eq!(String::from_utf8(result.stdout.retained).unwrap(), "./old.txt\n");
+    assert_eq!(
+        String::from_utf8(result.stdout.retained).unwrap(),
+        "./old.txt\n"
+    );
 
     // A group alternation composes with the time test.
     let result = host
@@ -647,7 +679,10 @@ async fn newermt_composes_with_negation_groups_and_windows() {
         ))
         .await
         .unwrap();
-    assert_eq!(String::from_utf8(result.stdout.retained).unwrap(), "./new.txt\n");
+    assert_eq!(
+        String::from_utf8(result.stdout.retained).unwrap(),
+        "./new.txt\n"
+    );
 
     // Two -newermt spellings bound one window (the observed census shape).
     let result = host
@@ -679,7 +714,10 @@ async fn newermt_refuses_before_traversal_with_no_partial_listing() {
         .unwrap();
     let error = result.runtime_error.as_ref().expect("parse refusal");
     assert_eq!(error.code, ErrorCode::ExecutionFailed);
-    assert!(error.message.contains("cannot interpret 'garbage'"), "{error:?}");
+    assert!(
+        error.message.contains("cannot interpret 'garbage'"),
+        "{error:?}"
+    );
     assert_eq!(result.outcome, ExecutionOutcome::Failed);
     // The whole argv is one parse: nothing was traversed, nothing printed.
     assert!(result.stdout.retained.is_empty(), "{result:?}");
@@ -689,24 +727,66 @@ async fn newermt_refuses_before_traversal_with_no_partial_listing() {
 async fn find_error_spellings_carry_the_reference_classes() {
     let (workspace, state, host) = seeded_tree().await;
     for (script, expected_code, expected_fragment) in [
-        ("find . -name", ErrorCode::ExecutionFailed, "missing argument to '-name'"),
-        ("find . -mtime x", ErrorCode::ExecutionFailed, "invalid -mtime value x"),
-        ("find . -mmin x", ErrorCode::ExecutionFailed, "invalid -mmin value x"),
-        ("find . -size x", ErrorCode::ExecutionFailed, "invalid -size value x"),
-        ("find . -type q", ErrorCode::UnsupportedConstruct, "find -type supports f and d only, got q"),
-        ("find . -size 10Z", ErrorCode::UnsupportedConstruct, "find -size unit Z is not supported"),
-        ("find . -lname x", ErrorCode::UnsupportedConstruct, "find does not support -lname"),
-        ("find . -name a b", ErrorCode::UnsupportedConstruct, "paths must precede expression: 'b'"),
-        ("find . -name a ')'", ErrorCode::UnsupportedConstruct, "unexpected argument ')' after the expression"),
+        (
+            "find . -name",
+            ErrorCode::ExecutionFailed,
+            "missing argument to '-name'",
+        ),
+        (
+            "find . -mtime x",
+            ErrorCode::ExecutionFailed,
+            "invalid -mtime value x",
+        ),
+        (
+            "find . -mmin x",
+            ErrorCode::ExecutionFailed,
+            "invalid -mmin value x",
+        ),
+        (
+            "find . -size x",
+            ErrorCode::ExecutionFailed,
+            "invalid -size value x",
+        ),
+        (
+            "find . -type q",
+            ErrorCode::UnsupportedConstruct,
+            "find -type supports f and d only, got q",
+        ),
+        (
+            "find . -size 10Z",
+            ErrorCode::UnsupportedConstruct,
+            "find -size unit Z is not supported",
+        ),
+        (
+            "find . -lname x",
+            ErrorCode::UnsupportedConstruct,
+            "find does not support -lname",
+        ),
+        (
+            "find . -name a b",
+            ErrorCode::UnsupportedConstruct,
+            "paths must precede expression: 'b'",
+        ),
+        (
+            "find . -name a ')'",
+            ErrorCode::UnsupportedConstruct,
+            "unexpected argument ')' after the expression",
+        ),
     ] {
         let result = host
             .runtime()
             .execute(request(script, workspace.path(), state.path()))
             .await
             .unwrap();
-        let error = result.runtime_error.as_ref().unwrap_or_else(|| panic!("{script} produced no error"));
+        let error = result
+            .runtime_error
+            .as_ref()
+            .unwrap_or_else(|| panic!("{script} produced no error"));
         assert_eq!(error.code, expected_code, "{script}");
-        assert!(error.message.contains(expected_fragment), "{script} -> {error:?}");
+        assert!(
+            error.message.contains(expected_fragment),
+            "{script} -> {error:?}"
+        );
         assert_eq!(result.outcome, ExecutionOutcome::Failed, "{script}");
     }
     // The unknown-predicate diagnostic names the full owned surface,
@@ -718,7 +798,10 @@ async fn find_error_spellings_carry_the_reference_classes() {
         .unwrap();
     let message = result.runtime_error.as_ref().unwrap().message.clone();
     assert!(message.contains("-newermt"), "{message}");
-    assert!(message.contains("(pipe into xargs instead of -exec)"), "{message}");
+    assert!(
+        message.contains("(pipe into xargs instead of -exec)"),
+        "{message}"
+    );
 }
 
 #[tokio::test]
@@ -726,24 +809,41 @@ async fn find_policy_and_formatting_refusals_carry_the_reference_steers() {
     let (workspace, state, host) = seeded_tree().await;
     let exec = host
         .runtime()
-        .execute(request("find . -name '*.rs' -exec wc -c {} ;", workspace.path(), state.path()))
+        .execute(request(
+            "find . -name '*.rs' -exec wc -c {} ;",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     let error = exec.runtime_error.as_ref().expect("policy refusal");
     assert_eq!(error.code, ErrorCode::PolicyDenied);
     assert!(error.message.contains("only enumerates"), "{error:?}");
-    assert!(!error.message.contains("pipe into"), "the guidance lives in the steer, not the message: {error:?}");
+    assert!(
+        !error.message.contains("pipe into"),
+        "the guidance lives in the steer, not the message: {error:?}"
+    );
     // A builtin policy refusal surfaces as a Failed execution, not a command
     // status.
     assert_eq!(exec.outcome, ExecutionOutcome::Failed);
     let steer = error.steer.as_ref().expect("policy steer");
     assert_eq!(steer.kind, "policy");
-    assert_eq!(steer.details.get("use").map(String::as_str), Some("a pipe into xargs"));
-    assert!(steer.details.get("example").is_some_and(|example| example.contains("xargs")));
+    assert_eq!(
+        steer.details.get("use").map(String::as_str),
+        Some("a pipe into xargs")
+    );
+    assert!(steer
+        .details
+        .get("example")
+        .is_some_and(|example| example.contains("xargs")));
 
     let printf = host
         .runtime()
-        .execute(request("find . -printf '%s\\n'", workspace.path(), state.path()))
+        .execute(request(
+            "find . -printf '%s\\n'",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     let error = printf.runtime_error.as_ref().expect("formatting refusal");
@@ -751,7 +851,10 @@ async fn find_policy_and_formatting_refusals_carry_the_reference_steers() {
     assert!(error.message.contains("deferred"), "{error:?}");
     let steer = error.steer.as_ref().expect("formatting steer");
     assert_eq!(steer.kind, "formatting");
-    assert!(steer.details.get("use").is_some_and(|use_instead| use_instead.contains("ls -l")));
+    assert!(steer
+        .details
+        .get("use")
+        .is_some_and(|use_instead| use_instead.contains("ls -l")));
 }
 
 #[tokio::test]
@@ -817,43 +920,76 @@ async fn an_outside_junction_child_fails_the_find_walk_closed() {
     assert_eq!(result.outcome, ExecutionOutcome::Denied);
 }
 
-
 #[tokio::test]
 async fn p206_find_output_is_native_byte_exact_and_only_emits_on_the_taken_branch() {
-    let (workspace,state,host)=seeded_tree().await;
-    let p=workspace.path().join("sub").join("name space");
-    std::fs::write(&p,b"three").unwrap();
-    std::fs::File::options().write(true).open(&p).unwrap()
-        .set_modified(SystemTime::UNIX_EPOCH + Duration::new(1_009_843_200,123_456_700)).unwrap();
+    let (workspace, state, host) = seeded_tree().await;
+    let p = workspace.path().join("sub").join("name space");
+    std::fs::write(&p, b"three").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::new(1_009_843_200, 123_456_700))
+        .unwrap();
     let future = workspace.path().join("future");
-    std::fs::write(&future,b"x").unwrap();
-    std::fs::File::options().write(true).open(&future).unwrap()
-        .set_modified(SystemTime::now()+Duration::from_secs(86_400)).unwrap();
-    for (cmd,want) in [
-        ("find 'sub/name space' future -newermt '1 hour ago' -print0","future\0"),
-        ("find 'sub/name space' future -newermt '1 hour'","future\n"),
-        ("find 'sub/name space' -print0","sub/name space\0"),
-        (r"find sub -name 'name space' -printf '%f\n'", "name space\n"),
-        (r"find sub -name 'name space' -printf '%s\t%p\n'", "5\tsub/name space\n"),
-        (r"find sub -name 'name space' -printf '%T@ %p\n'", "1009843200.1234567000 sub/name space\n"),
-        ("find sub -name nope -print0 -o -type f",""),
-        ("find sub -name sub -prune -o -print0",""),
+    std::fs::write(&future, b"x").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&future)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(86_400))
+        .unwrap();
+    for (cmd, want) in [
+        (
+            "find 'sub/name space' future -newermt '1 hour ago' -print0",
+            "future\0",
+        ),
+        ("find 'sub/name space' future -newermt '1 hour'", "future\n"),
+        ("find 'sub/name space' -print0", "sub/name space\0"),
+        (
+            r"find sub -name 'name space' -printf '%f\n'",
+            "name space\n",
+        ),
+        (
+            r"find sub -name 'name space' -printf '%s\t%p\n'",
+            "5\tsub/name space\n",
+        ),
+        (
+            r"find sub -name 'name space' -printf '%T@ %p\n'",
+            "1009843200.1234567000 sub/name space\n",
+        ),
+        ("find sub -name nope -print0 -o -type f", ""),
+        ("find sub -name sub -prune -o -print0", ""),
     ] {
-        let result=host.runtime().execute(request(cmd,workspace.path(),state.path())).await.unwrap();
-        assert_eq!(result.outcome,ExecutionOutcome::Completed,"{cmd}");
-        assert_eq!(result.stdout.retained,want.as_bytes(),"{cmd}");
+        let result = host
+            .runtime()
+            .execute(request(cmd, workspace.path(), state.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, ExecutionOutcome::Completed, "{cmd}");
+        assert_eq!(result.stdout.retained, want.as_bytes(), "{cmd}");
     }
 }
-
 
 #[cfg(windows)]
 #[tokio::test]
 async fn p206_find_reparse_size_is_not_reported_as_zero_or_target_size() {
-    let (workspace,state,host)=seeded_tree().await;
-    let link=workspace.path().join("alias");
-    let target=workspace.path().join("sub");
-    create_test_junction(link.to_str().unwrap(),target.to_str().unwrap());
-    let r=host.runtime().execute(request(r"find alias -maxdepth 0 -printf '%s\t%p\n'",workspace.path(),state.path())).await.unwrap();
+    let (workspace, state, host) = seeded_tree().await;
+    let link = workspace.path().join("alias");
+    let target = workspace.path().join("sub");
+    create_test_junction(link.to_str().unwrap(), target.to_str().unwrap());
+    let r = host
+        .runtime()
+        .execute(request(
+            r"find alias -maxdepth 0 -printf '%s\t%p\n'",
+            workspace.path(),
+            state.path(),
+        ))
+        .await
+        .unwrap();
     assert!(r.stdout.retained.is_empty());
-    assert!(r.runtime_error.as_ref().is_some_and(|e|e.code==ErrorCode::ExecutionFailed));
+    assert!(r
+        .runtime_error
+        .as_ref()
+        .is_some_and(|e| e.code == ErrorCode::ExecutionFailed));
 }

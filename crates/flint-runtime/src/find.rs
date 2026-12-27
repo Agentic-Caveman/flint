@@ -903,7 +903,9 @@ impl FindEval<'_> {
             // STRICTLY newer: a file stamped at the exact threshold instant is
             // not selected, matching the reference on the boundary. An entry
             // whose modification time is unknowable selects nothing.
-            FindPredicate::NewerElapsed(offset) => offset.newer_than(signed_age_nanos(self.entry.modified, self.now)),
+            FindPredicate::NewerElapsed(offset) => {
+                offset.newer_than(signed_age_nanos(self.entry.modified, self.now))
+            }
             FindPredicate::NewerMt(threshold) => self
                 .entry
                 .modified
@@ -1102,8 +1104,10 @@ fn walk(
         eval.out.push(b'\n');
     }
     if eval.missing_output_metadata {
-        return Err(FlintError::new(ErrorCode::ExecutionFailed,
-            format!("find: '{display}': entry metadata unavailable for output")));
+        return Err(FlintError::new(
+            ErrorCode::ExecutionFailed,
+            format!("find: '{display}': entry metadata unavailable for output"),
+        ));
     }
     if !is_dir || eval.pruned {
         return Ok(());

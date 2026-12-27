@@ -1,8 +1,8 @@
 use crate::builtins::{
     interpret_builtin_effects_with_home, interpret_builtin_effects_with_shell, parse_timeout_plan,
-    plan_exit, plan_xargs, run_builtin_with_output_budget, run_sleep_interruptible,
-    BuiltinEffects, BuiltinOutput, DuEntrySnapshot, DuPlan, DuTargetSnapshot, DuTraversalSnapshot,
-    ExitPlan, FOUNDATION_BUILTINS, XARGS_CHILD_FAILURE_STATUS,
+    plan_exit, plan_xargs, run_builtin_with_output_budget, run_sleep_interruptible, BuiltinEffects,
+    BuiltinOutput, DuEntrySnapshot, DuPlan, DuTargetSnapshot, DuTraversalSnapshot, ExitPlan,
+    FOUNDATION_BUILTINS, XARGS_CHILD_FAILURE_STATUS,
 };
 use crate::evidence::{EvidenceEvent, OperationIdentity};
 use crate::host::{
@@ -499,7 +499,9 @@ impl ExecutionHandle {
             if let Some(sender) = sender.take() {
                 // Publish immediately: a synchronous builtin must not wait for
                 // Tokio to schedule a second task before it can observe Stop.
-                let _ = self.cancel_reason.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+                let _ =
+                    self.cancel_reason
+                        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
                 let _ = sender.send(());
             }
         }
@@ -1435,7 +1437,8 @@ async fn execute_request(
                 }
                 // Expansion diagnostics are now pending output of this stage,
                 // separate from the substitutions' own capture accounting.
-                let buffered_output = buffered_output.saturating_add(substitution_stderr.len() as u64);
+                let buffered_output =
+                    buffered_output.saturating_add(substitution_stderr.len() as u64);
                 let mut shell_logical = None;
                 let (result, command_kind) = if dispatch_shell {
                     let input_override =
@@ -1810,7 +1813,9 @@ async fn execute_request(
                         &pipeline_cwd,
                         &filesystem,
                         &budget.cancel_reason,
-                    ).await {
+                    )
+                    .await
+                    {
                         return Ok(failed_result_with_evidence(
                             id,
                             interruption_outcome(&error, ExecutionOutcome::Failed),
@@ -1887,9 +1892,8 @@ async fn execute_request(
                     if name == "uniq" {
                         if let Some(plan) = effects.uniq_plan.as_ref() {
                             if let [input_path, output_path] = plan.paths.as_slice() {
-                                let pseudo = |path: &str| {
-                                    matches!(path, "-" | "/dev/stdin" | "/dev/null")
-                                };
+                                let pseudo =
+                                    |path: &str| matches!(path, "-" | "/dev/stdin" | "/dev/null");
                                 if !pseudo(input_path)
                                     && !pseudo(output_path)
                                     && input_path != output_path
@@ -1907,7 +1911,10 @@ async fn execute_request(
                                                     flint_core::IoFailure::NotFound
                                                         | flint_core::IoFailure::NotADirectory
                                                 )
-                                            ) => false,
+                                            ) =>
+                                        {
+                                            false
+                                        }
                                         Err(error) => {
                                             return Ok(failed_result_with_evidence(
                                                 id,
@@ -1925,10 +1932,8 @@ async fn execute_request(
                                     if aliases {
                                         let authorization = AuthorizationRequest::FileWrite {
                                             execution_id: id.clone(),
-                                            path: filesystem.lexical(
-                                                &pipeline_cwd,
-                                                Path::new(input_path),
-                                            ),
+                                            path: filesystem
+                                                .lexical(&pipeline_cwd, Path::new(input_path)),
                                         };
                                         let permitted = permitted_effect(&authorization);
                                         let decision = services
@@ -2095,7 +2100,10 @@ async fn execute_request(
                             &pipeline_cwd,
                             &filesystem,
                             &command_input,
-                            budget.remaining_output_bytes(request.limits.combined_observed_bytes, buffered_output),
+                            budget.remaining_output_bytes(
+                                request.limits.combined_observed_bytes,
+                                buffered_output,
+                            ),
                             ChildContext {
                                 id: &id,
                                 request: &request,
@@ -2123,7 +2131,11 @@ async fn execute_request(
                     } else {
                         None
                     };
-                    let result = if let Some(plan) = effects.ls_plan.as_ref().filter(|plan| plan.needs_descendants()) {
+                    let result = if let Some(plan) = effects
+                        .ls_plan
+                        .as_ref()
+                        .filter(|plan| plan.needs_descendants())
+                    {
                         match run_host_ls(
                             &name,
                             plan,
@@ -2301,19 +2313,36 @@ async fn execute_request(
                         let limits = request.limits.clone();
                         let fs = filesystem.clone();
                         let reason = cancel_reason.clone();
-                        let archive = tokio::task::spawn_blocking(move || run_archive_builtin(
-                            &archive_plan, &cwd, &limits, &fs, archive_collection.as_ref(), Some(&reason),
-                        )).await.map_err(|e| FlintError::new(ErrorCode::InternalError, format!("native archive task failed: {e}")))?;
+                        let archive = tokio::task::spawn_blocking(move || {
+                            run_archive_builtin(
+                                &archive_plan,
+                                &cwd,
+                                &limits,
+                                &fs,
+                                archive_collection.as_ref(),
+                                Some(&reason),
+                            )
+                        })
+                        .await
+                        .map_err(|e| {
+                            FlintError::new(
+                                ErrorCode::InternalError,
+                                format!("native archive task failed: {e}"),
+                            )
+                        })?;
                         match archive {
                             Ok(result) => result,
                             Err(error) => {
                                 return Ok(failed_result_with_evidence(
                                     id,
-                                    interruption_outcome(&error, if matches!(error.code, ErrorCode::PolicyDenied) {
-                                        ExecutionOutcome::Denied
-                                    } else {
-                                        ExecutionOutcome::Failed
-                                    }),
+                                    interruption_outcome(
+                                        &error,
+                                        if matches!(error.code, ErrorCode::PolicyDenied) {
+                                            ExecutionOutcome::Denied
+                                        } else {
+                                            ExecutionOutcome::Failed
+                                        },
+                                    ),
                                     error,
                                     &request.limits,
                                     evidence,
@@ -2361,7 +2390,8 @@ async fn execute_request(
                                     filesystem: &filesystem,
                                     input: &[],
                                     deadline: None,
-                                    buffered_output: buffered_output.saturating_add(combined.output_bytes()),
+                                    buffered_output: buffered_output
+                                        .saturating_add(combined.output_bytes()),
                                     context: ChildContext {
                                         id: &id,
                                         request: &request,
@@ -2848,10 +2878,21 @@ async fn execute_request(
                         }
                     } else {
                         match run_native_builtin(
-                            &name, &args, command_input, &pipeline_cwd, &filesystem,
-                            effects, &cancel_reason, None,
-                            budget.remaining_output_bytes(request.limits.combined_observed_bytes, buffered_output),
-                        ).await {
+                            &name,
+                            &args,
+                            command_input,
+                            &pipeline_cwd,
+                            &filesystem,
+                            effects,
+                            &cancel_reason,
+                            None,
+                            budget.remaining_output_bytes(
+                                request.limits.combined_observed_bytes,
+                                buffered_output,
+                            ),
+                        )
+                        .await
+                        {
                             Ok(result) => result,
                             Err(error)
                                 if matches!(
@@ -3289,7 +3330,9 @@ impl CommandSubstitution for RuntimeSubstitution<'_> {
             self.body_index += 1;
             // A previous capture already charged its stderr, but any pending
             // forwarding is a separate emission by this enclosing frame.
-            let pending = self.buffered_output.saturating_add(self.stderr.len() as u64);
+            let pending = self
+                .buffered_output
+                .saturating_add(self.stderr.len() as u64);
             match run_command_substitution(
                 body,
                 self.id,
@@ -4568,9 +4611,8 @@ async fn prepare_recursive_remove_effects(
         let mut targets = Vec::new();
         let mut deletes = Vec::new();
         for path in paths {
-            let entries = filesystem.recursive_delete_targets_with_check(
-                &cwd, Path::new(&path), &check,
-            )?;
+            let entries =
+                filesystem.recursive_delete_targets_with_check(&cwd, Path::new(&path), &check)?;
             for entry in &entries {
                 check()?;
                 deletes.push(entry.to_string_lossy().into_owned());
@@ -4579,9 +4621,14 @@ async fn prepare_recursive_remove_effects(
         }
         check()?;
         Ok::<_, FlintError>((targets, deletes))
-    }).await.map_err(|error| FlintError::new(
-        ErrorCode::InternalError, format!("recursive remove preparation task failed: {error}"),
-    ))??;
+    })
+    .await
+    .map_err(|error| {
+        FlintError::new(
+            ErrorCode::InternalError,
+            format!("recursive remove preparation task failed: {error}"),
+        )
+    })??;
     check_cancellation(Some(cancel))?;
     effects.deletes = deletes;
     plan.recursive_targets = targets;
@@ -4754,7 +4801,14 @@ async fn run_directory_diff_pair(
     tokio::task::spawn_blocking(move || {
         check_cancellation(Some(&reason))?;
         crate::builtins::diff_files(&plan, &filesystem, &cwd, &input, Some(&reason), available)
-    }).await.map_err(|e| FlintError::new(ErrorCode::InternalError, format!("native diff task failed: {e}")))?
+    })
+    .await
+    .map_err(|e| {
+        FlintError::new(
+            ErrorCode::InternalError,
+            format!("native diff task failed: {e}"),
+        )
+    })?
 }
 
 async fn compare_directories(
@@ -4778,11 +4832,14 @@ async fn compare_directories(
         operation,
     } = context;
     let classify = |error: FlintError| ChildRefusal {
-        outcome: interruption_outcome(&error, if matches!(error.code, ErrorCode::IoDenied | ErrorCode::PolicyDenied) {
-            ExecutionOutcome::Denied
-        } else {
-            ExecutionOutcome::Failed
-        }),
+        outcome: interruption_outcome(
+            &error,
+            if matches!(error.code, ErrorCode::IoDenied | ErrorCode::PolicyDenied) {
+                ExecutionOutcome::Denied
+            } else {
+                ExecutionOutcome::Failed
+            },
+        ),
         error,
     };
     let inspect = |operand: &str, tree_entry: bool| -> Result<Option<bool>, ChildRefusal> {
@@ -4846,7 +4903,8 @@ async fn compare_directories(
         inspect(&peer, true)?;
         let mut files = plan.clone();
         files.operands[usize::from(!left_dir)] = peer;
-        return run_directory_diff_pair(files, filesystem, cwd, input, budget, available).await
+        return run_directory_diff_pair(files, filesystem, cwd, input, budget, available)
+            .await
             .map(Some)
             .map_err(classify);
     }
@@ -4924,7 +4982,9 @@ async fn compare_directories(
                         names.entry(name).or_insert((false, false)).1 = true;
                     }
                     for (name, sides) in names.into_iter().rev() {
-                        if plan.flags.excludes(&name) { continue; }
+                        if plan.flags.excludes(&name) {
+                            continue;
+                        }
                         pending.push(match sides {
                             (true, true) => Item::Compare(
                                 child_name(&left, &name),
@@ -4954,8 +5014,16 @@ async fn compare_directories(
                 } else {
                     let mut files = plan.clone();
                     files.operands = vec![left.clone(), right.clone()];
-                    let pair = run_directory_diff_pair(files, filesystem, cwd, &[], budget, available.saturating_sub(result.output_bytes())).await
-                        .map_err(classify)?;
+                    let pair = run_directory_diff_pair(
+                        files,
+                        filesystem,
+                        cwd,
+                        &[],
+                        budget,
+                        available.saturating_sub(result.output_bytes()),
+                    )
+                    .await
+                    .map_err(classify)?;
                     if pair.code == 1
                         && plan.mode != crate::builtins::DiffMode::Brief
                         && !pair.stdout.starts_with(b"Binary files ")
@@ -4975,9 +5043,7 @@ async fn compare_directories(
                 }
             }
         }
-        if result.stdout.len().saturating_add(result.stderr.len()) as u64
-            > available
-        {
+        if result.stdout.len().saturating_add(result.stderr.len()) as u64 > available {
             return Err(classify(FlintError::new(
                 ErrorCode::OutputLimitExceeded,
                 "combined output limit exceeded",
@@ -5202,9 +5268,12 @@ fn read_authorized_archive_entries(
             AuthorizedArchiveEntry::Directory(name) => {
                 Ok(crate::archive::ArchiveEntry::Directory(name.clone()))
             }
-            AuthorizedArchiveEntry::File { source, name } => Ok(
-                crate::archive::ArchiveEntry::File(name.clone(), filesystem.read_interruptible(cwd, source, None, cancel)?),
-            ),
+            AuthorizedArchiveEntry::File { source, name } => {
+                Ok(crate::archive::ArchiveEntry::File(
+                    name.clone(),
+                    filesystem.read_interruptible(cwd, source, None, cancel)?,
+                ))
+            }
         })
         .collect()
 }
@@ -5991,7 +6060,8 @@ fn run_archive_builtin(
                     "archive inputs were not authorized",
                 )
             })?;
-            let entries = read_authorized_archive_entries(authorized_sources, cwd, filesystem, cancel)?;
+            let entries =
+                read_authorized_archive_entries(authorized_sources, cwd, filesystem, cancel)?;
             let bytes = crate::archive::create_zip(entries, cancel)?;
             validate_archive_entry_set(authorized_sources, cwd, filesystem, cancel)?;
             // Publication is the commit point. Never abandon it halfway or
@@ -6009,7 +6079,8 @@ fn run_archive_builtin(
             destination,
             list,
         } => {
-            let bytes = filesystem.read_interruptible(cwd, std::path::Path::new(source), None, cancel)?;
+            let bytes =
+                filesystem.read_interruptible(cwd, std::path::Path::new(source), None, cancel)?;
             if *list {
                 result.stdout = crate::archive::list_zip(&bytes, limits.archive_entries, cancel)?
                     .iter()
@@ -6029,7 +6100,8 @@ fn run_archive_builtin(
                 filesystem.commit_entries(cwd, std::path::Path::new(destination), &entries)?;
         }
         ArchivePlan::TarList { source, gzip } => {
-            let bytes = filesystem.read_interruptible(cwd, std::path::Path::new(source), None, cancel)?;
+            let bytes =
+                filesystem.read_interruptible(cwd, std::path::Path::new(source), None, cancel)?;
             let names = crate::archive::list_tar(
                 &bytes,
                 *gzip || (bytes.len() >= 2 && bytes[..2] == [0x1f, 0x8b]),
@@ -6049,7 +6121,8 @@ fn run_archive_builtin(
                     "archive inputs were not authorized",
                 )
             })?;
-            let entries = read_authorized_archive_entries(authorized_sources, cwd, filesystem, cancel)?;
+            let entries =
+                read_authorized_archive_entries(authorized_sources, cwd, filesystem, cancel)?;
             let bytes = crate::archive::create_tar(entries, *gzip, cancel)?;
             validate_archive_entry_set(authorized_sources, cwd, filesystem, cancel)?;
             // Publication is the commit point. Never abandon it halfway or
@@ -6067,7 +6140,8 @@ fn run_archive_builtin(
             destination,
             gzip,
         } => {
-            let bytes = filesystem.read_interruptible(cwd, std::path::Path::new(source), None, cancel)?;
+            let bytes =
+                filesystem.read_interruptible(cwd, std::path::Path::new(source), None, cancel)?;
             let entries = crate::archive::extract_tar(
                 &bytes,
                 *gzip,
@@ -6321,8 +6395,13 @@ async fn run_builtin_child(
         Err(error) => return Err(failed(error)),
     };
     prepare_recursive_remove_effects(
-        &mut child_effects, pipeline_cwd, filesystem, &budget.cancel_reason,
-    ).await.map_err(failed)?;
+        &mut child_effects,
+        pipeline_cwd,
+        filesystem,
+        &budget.cancel_reason,
+    )
+    .await
+    .map_err(failed)?;
     let authorizations =
         builtin_authorizations(id, command, &child_effects, pipeline_cwd, filesystem)
             .map_err(failed)?;
@@ -6415,14 +6494,21 @@ async fn run_builtin_child(
                 } else {
                     ExecutionOutcome::Failed
                 };
-                return Err(ChildRefusal { outcome: interruption_outcome(&error, outcome), error });
+                return Err(ChildRefusal {
+                    outcome: interruption_outcome(&error, outcome),
+                    error,
+                });
             }
         }
     }
     if timed_out() {
         return Ok(wrapper_output(124, pipeline_cwd));
     }
-    if let Some(plan) = child_effects.ls_plan.as_ref().filter(|plan| plan.needs_descendants()) {
+    if let Some(plan) = child_effects
+        .ls_plan
+        .as_ref()
+        .filter(|plan| plan.needs_descendants())
+    {
         let actual = run_host_ls(
             command,
             plan,
@@ -6534,9 +6620,19 @@ async fn run_builtin_child(
             |name| services.capabilities.approved_executable_path(name),
         ));
     }
-    run_native_builtin(command, invocation, input.to_vec(), pipeline_cwd, filesystem,
-        child_effects, &budget.cancel_reason, deadline,
-        budget.remaining_output_bytes(request.limits.combined_observed_bytes, buffered_output)).await.map_err(failed)
+    run_native_builtin(
+        command,
+        invocation,
+        input.to_vec(),
+        pipeline_cwd,
+        filesystem,
+        child_effects,
+        &budget.cancel_reason,
+        deadline,
+        budget.remaining_output_bytes(request.limits.combined_observed_bytes, buffered_output),
+    )
+    .await
+    .map_err(failed)
 }
 
 /// Already-authorized synchronous builtin body. Join it: never detach native
@@ -6564,9 +6660,25 @@ async fn run_native_builtin(
         if name == "sleep" {
             run_sleep_interruptible(&args, deadline, &cwd, Some(&reason))
         } else {
-            run_builtin_with_output_budget(&name, &args, &input, &cwd, &filesystem, &effects, Some(&reason), output_budget)
+            run_builtin_with_output_budget(
+                &name,
+                &args,
+                &input,
+                &cwd,
+                &filesystem,
+                &effects,
+                Some(&reason),
+                output_budget,
+            )
         }
-    }).await.map_err(|e| FlintError::new(ErrorCode::InternalError, format!("native builtin task failed: {e}")))?
+    })
+    .await
+    .map_err(|e| {
+        FlintError::new(
+            ErrorCode::InternalError,
+            format!("native builtin task failed: {e}"),
+        )
+    })?
 }
 
 fn wrapper_output(code: i32, cwd: &Path) -> BuiltinOutput {

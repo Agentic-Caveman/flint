@@ -13,13 +13,19 @@ impl Options {
         match arg {
             "--number" => next.number = true,
             "--show-nonprinting" => next.visible = true,
-            "--show-all" => { next.all = true; next.visible = true; }
+            "--show-all" => {
+                next.all = true;
+                next.visible = true;
+            }
             short if short.starts_with('-') && short.len() > 1 => {
                 for flag in short[1..].bytes() {
                     match flag {
                         b'n' => next.number = true,
                         b'v' => next.visible = true,
-                        b'A' => { next.all = true; next.visible = true; }
+                        b'A' => {
+                            next.all = true;
+                            next.visible = true;
+                        }
                         _ => return false,
                     }
                 }
@@ -30,7 +36,9 @@ impl Options {
         true
     }
 
-    pub(super) fn plain(self) -> bool { self == Self::default() }
+    pub(super) fn plain(self) -> bool {
+        self == Self::default()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -41,7 +49,11 @@ pub(super) struct Formatter {
 }
 impl Formatter {
     pub(super) fn new(options: Options) -> Self {
-        Self { options, next_line: 1, at_start: true }
+        Self {
+            options,
+            next_line: 1,
+            at_start: true,
+        }
     }
 
     pub(super) fn append(&mut self, input: &[u8], out: &mut Vec<u8>) {
@@ -60,7 +72,9 @@ impl Formatter {
             self.at_start = byte == b'\n';
             match byte {
                 b'\n' => {
-                    if self.options.all { out.push(b'$'); }
+                    if self.options.all {
+                        out.push(b'$');
+                    }
                     out.push(byte);
                 }
                 b'\t' if self.options.all => out.extend_from_slice(b"^I"),
@@ -69,7 +83,9 @@ impl Formatter {
                     let low = if byte & 0x80 != 0 {
                         out.extend_from_slice(b"M-");
                         byte & 0x7f
-                    } else { byte };
+                    } else {
+                        byte
+                    };
                     match low {
                         0..=31 => out.extend_from_slice(&[b'^', low + 64]),
                         127 => out.extend_from_slice(b"^?"),

@@ -79,11 +79,9 @@ mod tests {
                 .as_deref(),
             Some("0\tf\n")
         );
-        assert!(
-            FindOutput::ModifiedPathLine
-                .record("f", Some(1), None)
-                .is_none()
-        );
+        assert!(FindOutput::ModifiedPathLine
+            .record("f", Some(1), None)
+            .is_none());
         assert!(FindOutput::SizePathLine.record("f", None, None).is_none());
         let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(123456700);
         assert_eq!(

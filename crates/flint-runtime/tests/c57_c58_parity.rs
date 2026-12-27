@@ -373,7 +373,11 @@ async fn c57_sed_rows_match_the_executed_reference() {
         "c57-26",
         "sed 's/one/ONE/' a.txt lines.txt",
         &[("a.txt", A), ("lines.txt", LINES)],
-        Expect::Ok {status: 0, stdout: "ONE\ntwo\nthree\nL1\nL2\nL3\nL4\nL5\n", stderr: ""},
+        Expect::Ok {
+            status: 0,
+            stdout: "ONE\ntwo\nthree\nL1\nL2\nL3\nL4\nL5\n",
+            stderr: "",
+        },
     )
     .await;
     check(
@@ -528,42 +532,90 @@ async fn c57_sed_relative_second_address_matches_gnu() {
         ("end-skipped", "sed -n '3d;/2/,+1p' f", "2\n4\n"),
         ("absolute-missed-end", "sed -n '3,+0d;/1/,3p' f", "1\n2\n"),
         ("absolute-missed-start", "sed -n '2,+0d;2,/4/p' f", "3\n4\n"),
-        ("absolute-missed-start-last", "sed -n '2,+0d;2,$p' f", "3\n4\n5\n6\n"),
+        (
+            "absolute-missed-start-last",
+            "sed -n '2,+0d;2,$p' f",
+            "3\n4\n5\n6\n",
+        ),
         ("legacy-absolute-only", "sed -n '2d;2,/4/p' f", ""),
-        ("repeat-no-overlap", "sed -n '/[2346]/,+1p' f", "2\n3\n4\n5\n6\n"),
+        (
+            "repeat-no-overlap",
+            "sed -n '/[2346]/,+1p' f",
+            "2\n3\n4\n5\n6\n",
+        ),
         ("last", "sed -n '$,+2p' f", "6\n"),
         ("empty", "sed -n '2,+0p' empty", ""),
         ("missing-start", "sed -n '12,+4p' f", ""),
         ("space", "sed -n '3, + 002 p' f", "3\n4\n5\n"),
         ("bare-count", "sed -n '3,+p' f", "3\n"),
-        ("unsigned-wrap", "sed -n '3,+18446744073709551615p' f", "3\n4\n"),
-        ("substitute", "sed '/2/,+2s/[0-9]/X/' f", "1\nX\nX\nX\n5\n6\n"),
+        (
+            "unsigned-wrap",
+            "sed -n '3,+18446744073709551615p' f",
+            "3\n4\n",
+        ),
+        (
+            "substitute",
+            "sed '/2/,+2s/[0-9]/X/' f",
+            "1\nX\nX\nX\n5\n6\n",
+        ),
         ("stream-across-files", "cat f f | sed -n '6,+1p'", "6\n1\n"),
         ("stdin", "cat f | sed -n '3,+0p'", "3\n"),
     ] {
-        check(id, script, &[("f", b"1\n2\n3\n4\n5\n6\n"), ("empty", b"")],
-            Expect::Ok {status: 0, stdout, stderr: ""}).await;
+        check(
+            id,
+            script,
+            &[("f", b"1\n2\n3\n4\n5\n6\n"), ("empty", b"")],
+            Expect::Ok {
+                status: 0,
+                stdout,
+                stderr: "",
+            },
+        )
+        .await;
     }
 }
 
 #[tokio::test]
 async fn c57_sed_relative_in_place_preserves_backup_and_bad_addresses_never_write() {
-    for script in ["sed -n '2,+1p2p' f", "sed -n '2p2,+1p' f", "sed -n '2,+1p 3,+0p' f", "sed -n '2,+1p;2p3p' f"] {
+    for script in [
+        "sed -n '2,+1p2p' f",
+        "sed -n '2p2,+1p' f",
+        "sed -n '2,+1p 3,+0p' f",
+        "sed -n '2,+1p;2p3p' f",
+    ] {
         check("missing-separator", script, &[("f", b"1\n2\n3")], Expect::Refusal {
             message: "Flint does not support sed missing command separator; rewrite using the supported batch-shell subset",
         }).await;
     }
     let initial = b"1\n2\n3";
-    let (dir, _) = check("single-file-backup", "sed -i.bak '2,+0d' f", &[("f", initial)],
-        Expect::Ok {status: 0, stdout: "", stderr: ""}).await;
+    let (dir, _) = check(
+        "single-file-backup",
+        "sed -i.bak '2,+0d' f",
+        &[("f", initial)],
+        Expect::Ok {
+            status: 0,
+            stdout: "",
+            stderr: "",
+        },
+    )
+    .await;
     assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), b"1\n3");
     assert_eq!(std::fs::read(dir.path().join("f.bak")).unwrap(), initial);
     let (dir, _) = check("invalid-in-place", "sed -i.bak '2,++2d' f", &[("f", initial)],
         Expect::Refusal {message: "Flint does not support this sed expression; rewrite using the supported batch-shell subset"}).await;
     assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), initial);
     assert!(!dir.path().join("f.bak").exists());
-    let (dir, _) = check("multi-file-independent-addresses", "sed -i '2,+1d' f g", &[("f", initial), ("g", initial)],
-        Expect::Ok {status: 0, stdout: "", stderr: ""}).await;
+    let (dir, _) = check(
+        "multi-file-independent-addresses",
+        "sed -i '2,+1d' f g",
+        &[("f", initial), ("g", initial)],
+        Expect::Ok {
+            status: 0,
+            stdout: "",
+            stderr: "",
+        },
+    )
+    .await;
     for name in ["f", "g"] {
         assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"1\n");
     }
@@ -918,7 +970,11 @@ async fn c58_awk_rows_match_the_executed_reference() {
         "c58-29",
         "awk '{print}' records.txt nums.txt",
         &[("records.txt", RECORDS), ("nums.txt", NUMS)],
-        Expect::Ok {status: 0, stdout: "alpha 12\nbeta 7\ngamma 25\n1\n2\n3\n4\n5\n", stderr: ""},
+        Expect::Ok {
+            status: 0,
+            stdout: "alpha 12\nbeta 7\ngamma 25\n1\n2\n3\n4\n5\n",
+            stderr: "",
+        },
     )
     .await;
     // c58-30 OBSERVED: `-v n=1` is silently skipped, so `n=1` becomes the

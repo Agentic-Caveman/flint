@@ -249,7 +249,11 @@ pub(crate) fn parse_sed_clauses(program: &str) -> Result<Vec<SedClause>, FlintEr
     }
     // Preserve the legacy grammar for older plans, but don't accept adjoining
     // commands such as '2,+1p3p' as new GNU relative-address syntax.
-    if missing_separator && clauses.iter().any(|c| matches!(c.address, Some(SedAddress::RelativeRange(_, _)))) {
+    if missing_separator
+        && clauses
+            .iter()
+            .any(|c| matches!(c.address, Some(SedAddress::RelativeRange(_, _))))
+    {
         return Err(sed_error("missing command separator"));
     }
     Ok(clauses)
@@ -445,12 +449,20 @@ fn range_matches(
             SedAtom::Regex(_) => true,
             _ => !atom_matches(regexes, end, line_number, total_lines, line),
         };
-        *state = if active { SedRangeState::AbsoluteActive } else { SedRangeState::Finished };
+        *state = if active {
+            SedRangeState::AbsoluteActive
+        } else {
+            SedRangeState::Finished
+        };
     }
     starts
 }
 
-pub(crate) fn run_sed<'a>(plan: &'a SedPlan, input: &[u8], cancel_reason: Option<&std::sync::atomic::AtomicU8>) -> Result<Vec<u8>, FlintError> {
+pub(crate) fn run_sed<'a>(
+    plan: &'a SedPlan,
+    input: &[u8],
+    cancel_reason: Option<&std::sync::atomic::AtomicU8>,
+) -> Result<Vec<u8>, FlintError> {
     run_sed_files(plan, &[input], cancel_reason)
 }
 
@@ -473,7 +485,9 @@ pub(crate) fn run_sed_files<'a>(
         };
         match &clause.address {
             None => {}
-            Some(SedAddress::Atom(atom) | SedAddress::RelativeRange(atom, _)) => compile_atom(atom)?,
+            Some(SedAddress::Atom(atom) | SedAddress::RelativeRange(atom, _)) => {
+                compile_atom(atom)?
+            }
             Some(SedAddress::Range(start, end)) => {
                 compile_atom(start)?;
                 compile_atom(end)?;
@@ -506,7 +520,10 @@ pub(crate) fn run_sed_files<'a>(
     let mut out = Vec::new();
     // Only newly accepted +N programs adopt GNU's skipped-address behavior
     // in adjacent absolute clauses. Preserve the previously qualified subset.
-    let relative_program = plan.clauses.iter().any(|c| matches!(c.address, Some(SedAddress::RelativeRange(_, _))));
+    let relative_program = plan
+        .clauses
+        .iter()
+        .any(|c| matches!(c.address, Some(SedAddress::RelativeRange(_, _))));
     let mut range_states = vec![SedRangeState::default(); plan.clauses.len()];
     let mut previous_unterminated = false;
     for (index, record) in records.enumerate() {
@@ -1547,7 +1564,9 @@ impl AwkInvocation {
     /// A BEGIN-only program does not open any input files. Keep effect
     /// declaration and execution on the same interpretation.
     pub(crate) fn reads_input(&self) -> bool {
-        self.rules.iter().any(|rule| !matches!(rule, AwkRule::Begin(_)))
+        self.rules
+            .iter()
+            .any(|rule| !matches!(rule, AwkRule::Begin(_)))
     }
 }
 
@@ -1565,7 +1584,11 @@ pub(crate) fn parse_sed_args(args: &[String]) -> Result<SedInvocation, FlintErro
         if options && arg == "--" {
             options = false;
         } else if !options || arg == "-" {
-            if program.is_none() { program = Some(arg.clone()); } else { files.push(arg.clone()); }
+            if program.is_none() {
+                program = Some(arg.clone());
+            } else {
+                files.push(arg.clone());
+            }
         } else if arg == "-n" || arg == "--quiet" || arg == "--silent" {
             quiet = true;
         } else if arg == "-i" || arg == "--in-place" {
@@ -1622,7 +1645,11 @@ pub(crate) fn parse_awk_args(args: &[String]) -> Result<AwkInvocation, FlintErro
         if options && arg == "--" {
             options = false;
         } else if !options {
-            if program.is_none() { program = Some(arg.clone()); } else { files.push(arg.clone()); }
+            if program.is_none() {
+                program = Some(arg.clone());
+            } else {
+                files.push(arg.clone());
+            }
         } else if arg == "-F" {
             // Paired spelling: the next token is the separator value.
             index += 1;

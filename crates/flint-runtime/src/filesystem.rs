@@ -712,7 +712,9 @@ impl FileSystem {
         loop {
             crate::api::check_cancellation(cancel)?;
             let size = limit.map_or(chunk.len(), |max| {
-                chunk.len().min(max.saturating_sub(bytes.len()).saturating_add(1))
+                chunk
+                    .len()
+                    .min(max.saturating_sub(bytes.len()).saturating_add(1))
             });
             let n = match file.read(&mut chunk[..size]) {
                 Ok(n) => n,
@@ -724,7 +726,10 @@ impl FileSystem {
             }
             if let Some(max) = limit {
                 if n > max.saturating_sub(bytes.len()) {
-                    return Err(FlintError::new(ErrorCode::ExecutionFailed, format!("input exceeds {max} bytes")));
+                    return Err(FlintError::new(
+                        ErrorCode::ExecutionFailed,
+                        format!("input exceeds {max} bytes"),
+                    ));
                 }
             }
             bytes.extend_from_slice(&chunk[..n]);
@@ -732,12 +737,20 @@ impl FileSystem {
     }
 
     /// Open the same authorized, redirect-aware source as ordinary reads.
-    pub(crate) fn open_operand(&self, cwd: &Path, path: &Path) -> Result<Option<fs::File>, FlintError> {
-        let Some(target) = self.read_source(cwd, path)? else { return Ok(None); };
+    pub(crate) fn open_operand(
+        &self,
+        cwd: &Path,
+        path: &Path,
+    ) -> Result<Option<fs::File>, FlintError> {
+        let Some(target) = self.read_source(cwd, path)? else {
+            return Ok(None);
+        };
         if fs::metadata(&target).map_err(io_error)?.is_dir() {
             return Err(io_error(io::Error::from(io::ErrorKind::IsADirectory)));
         }
-        fs::File::open(&target).map(Some).map_err(|e| io_error_for_path(&target, e))
+        fs::File::open(&target)
+            .map(Some)
+            .map_err(|e| io_error_for_path(&target, e))
     }
 
     fn read_source(&self, cwd: &Path, path: &Path) -> Result<Option<PathBuf>, FlintError> {
@@ -2710,19 +2723,36 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("input");
         std::fs::write(&path, vec![b'a'; 8192]).unwrap();
-        let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(&path).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(&path)
+            .unwrap();
         let plan = crate::du_usage::parse(&["-x".into()]).unwrap();
         let before = crate::du_usage::from_file(&file, &plan).unwrap();
         let id = crate::process::volume_file_id(&file).unwrap();
         std::fs::rename(&path, temp.path().join("original")).unwrap();
         std::fs::write(&path, b"new").unwrap();
-        let replacement = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(&path).unwrap();
+        let replacement = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(&path)
+            .unwrap();
         assert_ne!(id, crate::process::volume_file_id(&replacement).unwrap());
         assert_eq!(id, crate::process::volume_file_id(&file).unwrap());
-        assert_eq!(before.bytes, crate::du_usage::from_file(&file, &plan).unwrap().bytes);
+        assert_eq!(
+            before.bytes,
+            crate::du_usage::from_file(&file, &plan).unwrap().bytes
+        );
         let logical = crate::du_usage::parse(&["-b".into()]).unwrap();
-        assert_eq!(crate::du_usage::from_file(&file, &logical).unwrap().bytes, 8192);
-        assert_eq!(crate::du_usage::from_file(&replacement, &logical).unwrap().bytes, 3);
+        assert_eq!(
+            crate::du_usage::from_file(&file, &logical).unwrap().bytes,
+            8192
+        );
+        assert_eq!(
+            crate::du_usage::from_file(&replacement, &logical)
+                .unwrap()
+                .bytes,
+            3
+        );
     }
 
     use super::*;
@@ -2917,7 +2947,9 @@ mod recursive_prepare_stop_test {
             assert_eq!(error.cleanup_complete, Some(true));
             assert_eq!(calls.get(), 9);
             assert_eq!(
-                filesystem.recursive_delete_targets(root, Path::new("tree")).unwrap(),
+                filesystem
+                    .recursive_delete_targets(root, Path::new("tree"))
+                    .unwrap(),
                 expected,
             );
         }

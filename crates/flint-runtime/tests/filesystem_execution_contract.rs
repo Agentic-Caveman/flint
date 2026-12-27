@@ -295,7 +295,11 @@ async fn du_sh_reports_recursive_workspace_size_in_human_readable_form() {
 
     let result = host
         .runtime()
-        .execute(request("du --apparent-size -sh .", workspace.path(), state.path()))
+        .execute(request(
+            "du --apparent-size -sh .",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
 
@@ -339,7 +343,11 @@ async fn du_defaults_to_postorder_and_summarizes_multiple_targets() {
 
     let tree = host
         .runtime()
-        .execute(request("du --apparent-size", workspace.path(), state.path()))
+        .execute(request(
+            "du --apparent-size",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     assert_eq!(tree.outcome, ExecutionOutcome::Completed, "{tree:?}");
@@ -350,7 +358,11 @@ async fn du_defaults_to_postorder_and_summarizes_multiple_targets() {
 
     let summary = host
         .runtime()
-        .execute(request("du --apparent-size -s Alpha Beta", workspace.path(), state.path()))
+        .execute(request(
+            "du --apparent-size -s Alpha Beta",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
     assert_eq!(summary.outcome, ExecutionOutcome::Completed, "{summary:?}");
@@ -477,7 +489,11 @@ async fn du_denies_a_descendant_before_running_the_builtin() {
         .unwrap();
 
     let result = runtime
-        .execute(request("du -m -x -d 0 tree", workspace.path(), state.path()))
+        .execute(request(
+            "du -m -x -d 0 tree",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
 
@@ -517,7 +533,11 @@ async fn du_executes_the_authorized_size_snapshot_without_rewalking() {
         .unwrap();
 
     let result = runtime
-        .execute(request("du --apparent-size -s tree", workspace.path(), state.path()))
+        .execute(request(
+            "du --apparent-size -s tree",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
 
@@ -550,7 +570,11 @@ async fn du_does_not_follow_in_workspace_junctions() {
 
     let result = host
         .runtime()
-        .execute(request("du --apparent-size tree", workspace.path(), state.path()))
+        .execute(request(
+            "du --apparent-size tree",
+            workspace.path(),
+            state.path(),
+        ))
         .await
         .unwrap();
 

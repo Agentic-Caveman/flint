@@ -375,7 +375,8 @@ impl<'a> Interpreter<'a> {
             self.budget.clone(),
             prefix,
             self.operation.id.clone(),
-            self.inherited_buffered_output.saturating_add(self.output.output_bytes()),
+            self.inherited_buffered_output
+                .saturating_add(self.output.output_bytes()),
             self.prior,
             self.scope.exports.clone(),
             self.scope.logical.clone(),
@@ -461,7 +462,9 @@ impl<'a> Interpreter<'a> {
             word_index: self.expansion_index,
             body_index: 0,
             // RuntimeSubstitution adds self.output.stderr when each body starts.
-            buffered_output: self.inherited_buffered_output.saturating_add(self.output.stdout.len() as u64),
+            buffered_output: self
+                .inherited_buffered_output
+                .saturating_add(self.output.stdout.len() as u64),
             cwd: &self.scope.cwd,
             logical_cwd: &self.scope.logical,
             exports: &self.scope.exports,
@@ -598,7 +601,9 @@ impl<'a> Interpreter<'a> {
                                 filesystem: self.filesystem,
                                 input: &[],
                                 deadline: None,
-                                buffered_output: self.inherited_buffered_output.saturating_add(self.output.output_bytes()),
+                                buffered_output: self
+                                    .inherited_buffered_output
+                                    .saturating_add(self.output.output_bytes()),
                                 context,
                             })
                             .await
